@@ -11,4 +11,6 @@ pub enum CoreError {
     CallNotFound(String),
     #[error("invalid address-of-record `{0}`")]
     InvalidAor(String),
+    #[error("internal error: {0}")]
+    Internal(String),
 }

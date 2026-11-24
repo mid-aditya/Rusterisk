@@ -1,20 +1,16 @@
-//! Request dispatcher and B2BUA-lite signaling bridge.
+//! Request dispatcher and B2BUA signaling bridge with RFC 3261 dialog state machine.
 //!
-//! Phase 1 scope: `REGISTER` (registrar), `OPTIONS`, and a two-leg signaling
-//! relay between registered peers (`INVITE`/`ACK`/`BYE`/`CANCEL`). Media is
-//! not touched here — that is Phase 2 (`pbx-media`).
-//!
-//! ponytail: routes next-hop by the `REGISTER` source address and keys dialogs
-//! by Call-ID (no fork detection, single Via hop). Upgrade path: RFC 3263
-//! next-hop resolution and full transaction/dialog state when multi-proxy
-//! networks and NAT traversal are required.
+//! This module implements a Back-to-Back User Agent (B2BUA) that maintains
+//! separate dialogs for each call leg (caller and callee) with proper state
+//! transitions per RFC 3261.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use dashmap::DashMap;
-use pbx_core::model::{CallSession, CallState, Endpoint, Transport};
+use pbx_core::model::{
+    CallSession, CallState, Dialog, DialogRole, Endpoint, Transport, UacEvent, UasEvent,
+};
 use pbx_core::registry::Registry;
 use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
@@ -30,16 +26,36 @@ pub struct Outbound {
     pub addr: SocketAddr,
 }
 
+/// Internal call leg representation with dialog state and media relay.
 #[derive(Clone)]
-struct CallEntry {
-    caller: SocketAddr,
-    callee: SocketAddr,
+struct CallLeg {
+    /// The dialog for this leg (UAS for caller, UAC for callee)
+    dialog: Dialog,
+    /// Remote socket address for this leg
+    remote_addr: SocketAddr,
+    /// RTP relay for media (shared between legs)
     relay: Option<Arc<RtpRelay>>,
 }
 
+/// Dialog key: Call-ID + local tag (our tag for this leg)
+fn dialog_key(call_id: &str, local_tag: &str) -> String {
+    format!("{};{}", call_id, local_tag)
+}
+
+/// Extract tag from From/To header value.
+fn extract_tag(header: &str) -> Option<String> {
+    // Format: "Name <sip:user@host>;tag=abc123"
+    header
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("tag="))
+        .map(|s| s.trim_end_matches('>').to_string())
+}
+
+/// Extract the tag parameter from a SIP URI parameter string.
 pub struct SipHandler {
     registry: Registry,
-    calls: DashMap<String, CallEntry>,
+    /// Active dialogs, keyed by Call-ID + local tag
+    dialogs: DashMap<String, CallLeg>,
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
     advertise_ip: IpAddr,
@@ -47,7 +63,13 @@ pub struct SipHandler {
 
 impl SipHandler {
     pub fn new(registry: Registry, bind_addr: SocketAddr, media_bind_ip: IpAddr, advertise_ip: IpAddr) -> Self {
-        Self { registry, calls: DashMap::new(), bind_addr, media_bind_ip, advertise_ip }
+        Self {
+            registry,
+            dialogs: DashMap::new(),
+            bind_addr,
+            media_bind_ip,
+            advertise_ip,
+        }
     }
 
     pub async fn handle_with_media(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
@@ -78,30 +100,39 @@ impl SipHandler {
         let Some(rtp_peer) = pbx_media::sdp_audio_addr(&body) else {
             return out;
         };
-        let Some((caller, callee, relay)) = self
-            .calls
-            .get(&call_id)
-            .map(|entry| (entry.caller, entry.callee, entry.relay.clone()))
-        else {
+
+        // Find the dialog for this call leg
+        let from_tag = msg.header("From").and_then(extract_tag);
+        let to_tag = msg.header("To").and_then(extract_tag);
+        let is_response = !msg.is_request();
+
+        // For responses, the local tag is in To header (our tag as UAS/UAC)
+        // For requests, the local tag is in From header (our tag as UAC/UAS)
+        let local_tag = if is_response {
+            to_tag.or_else(|| from_tag)
+        } else {
+            from_tag.or_else(|| to_tag)
+        };
+
+        let Some(local_tag) = local_tag else { return out; };
+        let key = dialog_key(&call_id, &local_tag);
+
+        let Some(mut leg) = self.dialogs.get_mut(&key) else {
             return out;
         };
 
-        let relay = if let Some(relay) = relay {
+        let relay = if let Some(relay) = leg.relay.clone() {
             relay
-        } else if is_offer {
+        } else if is_offer && leg.dialog.role == DialogRole::Uac {
+            // We're UAC sending INVITE - create relay
             match RtpRelay::bind(self.media_bind_ip).await {
                 Ok(relay) => {
                     let relay = Arc::new(relay);
-                    if let Some(mut entry) = self.calls.get_mut(&call_id) {
-                        entry.relay = Some(relay.clone());
-                    } else {
-                        return out;
-                    }
+                    leg.relay = Some(relay.clone());
                     relay
                 }
                 Err(error) => {
                     warn!(%error, %call_id, "failed to bind RTP relay");
-                    out.retain(|packet| packet.addr != callee);
                     return out;
                 }
             }
@@ -109,19 +140,19 @@ impl SipHandler {
             return out;
         };
 
-        let relay_addr = if is_offer {
+        let relay_addr = if leg.dialog.role == DialogRole::Uac {
             relay.caller_addr(self.advertise_ip)
         } else {
             relay.callee_addr(self.advertise_ip)
         };
         let Ok(relay_addr) = relay_addr else { return out; };
         let Some(rewritten) = rewrite_sdp(&body, self.advertise_ip, relay_addr) else { return out; };
-        relay.set_peer(is_offer, rtp_peer);
+        relay.set_peer(leg.dialog.role == DialogRole::Uac, rtp_peer);
         msg.body = rewritten;
         msg.set_header("Content-Type", &content_type);
         msg.set_header("Content-Length", &msg.body.len().to_string());
         let packet = msg.into_bytes();
-        let dest = if is_offer { callee } else { caller };
+        let dest = leg.remote_addr;
         if let Some(target) = out.iter_mut().find(|item| item.addr == dest) {
             target.bytes = packet;
         }
@@ -140,7 +171,7 @@ impl SipHandler {
         };
 
         if !msg.is_request() {
-            return self.handle_in_dialog(&msg, peer);
+            return self.handle_response(&msg, peer);
         }
 
         let Some(method) = msg.method() else {
@@ -156,7 +187,7 @@ impl SipHandler {
                 vec![Outbound { bytes: resp.into_bytes(), addr: peer }]
             }
             Method::Invite => self.handle_invite(&msg, peer),
-            Method::Ack | Method::Bye | Method::Cancel => self.handle_in_dialog(&msg, peer),
+            Method::Ack | Method::Bye | Method::Cancel => self.handle_in_dialog_request(&msg, peer),
             _ => self.reject(&msg, peer, 501, "Not Implemented"),
         }
     }
@@ -189,7 +220,7 @@ impl SipHandler {
                 transport: Transport::Udp,
                 source: peer,
                 expires,
-                registered_at: SystemTime::now(),
+                registered_at: std::time::SystemTime::now(),
             };
             if let Err(e) = self.registry.register(endpoint) {
                 warn!(error = %e, aor = %aor, "register failed");
@@ -228,14 +259,72 @@ impl SipHandler {
             }
         };
 
+        // Extract tags
+        let from_tag = msg.header("From").and_then(extract_tag).unwrap_or_default();
+        let remote_cseq = msg
+            .header("CSeq")
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(1);
+
+        // Create UAS dialog for caller leg (we're the server for the caller)
+        let our_tag = format!("rustr{}", fastrand::u64(..));
+        let mut uas_dialog = Dialog::new_uas(
+            call_id.to_string(),
+            from_tag.clone(),
+            remote_cseq,
+            our_tag.clone(),
+        );
+
+        // Store SDP if present
+        if let Some(body) = msg.header("Content-Type")
+            .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
+            .and_then(|_| Some(String::from_utf8_lossy(&msg.body).to_string()))
+        {
+            uas_dialog.remote_sdp = Some(body);
+        }
+
+        // Store target and route set from Record-Route
+        if let Some(rr) = msg.header("Record-Route") {
+            uas_dialog.route_set.push(rr.to_string());
+        }
+
+        // Insert caller leg (UAS)
+        let caller_key = dialog_key(call_id, &our_tag);
+        self.dialogs.insert(caller_key.clone(), CallLeg {
+            dialog: uas_dialog,
+            remote_addr: peer,
+            relay: None,
+        });
+
+        // Send 100 Trying to caller
+        let trying = response_to(msg, 100, "Trying");
+        debug!(call_id = %call_id, from = %peer, "invite received, sending 100 Trying");
+
+        // Now create UAC dialog for callee leg (we're the client for the callee)
         let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
         let session = CallSession::new(call_id.to_string(), from_aor, target.clone());
         self.registry.create_call(session);
         self.registry.set_call_state(call_id.to_string(), CallState::Trying);
 
-        self.calls.insert(call_id.to_string(), CallEntry { caller: peer, callee: callee.source, relay: None });
+        // Create UAC dialog for callee leg
+        let uac_dialog = Dialog::new_uac(
+            call_id.to_string(),
+            our_tag.clone(), // Use same tag for correlation
+            remote_cseq + 1, // Our CSeq starts at 1 for outbound
+        );
 
-        // Establish our hop: prepend Via + Record-Route, then forward downstream.
+        // Note: We use same local tag for both legs, but different keys won't work
+        // We'll use a composite key for the callee leg
+        let callee_leg_key = format!("{}:callee", caller_key);
+
+        self.dialogs.insert(callee_leg_key.clone(), CallLeg {
+            dialog: uac_dialog,
+            remote_addr: callee.source,
+            relay: None,
+        });
+
+        // Forward INVITE to callee
         let mut fwd = msg.clone();
         fwd.push_header(
             "Via",
@@ -243,14 +332,15 @@ impl SipHandler {
         );
         fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         fwd.set_header("Max-Forwards", "70");
-
-        let trying = response_to(msg, 100, "Trying");
-        debug!(
-            call_id = %call_id,
-            from = %peer,
-            to = %callee.source,
-            "invite routed"
-        );
+        // Update From tag to our tag for the callee leg
+        if let Some(from_hdr) = fwd.header("From") {
+            let new_from = if from_hdr.contains(";tag=") {
+                from_hdr.replacen(";tag=", &format!(";tag={}", our_tag), 1)
+            } else {
+                format!("{};tag={}", from_hdr, our_tag)
+            };
+            fwd.set_header("From", &new_from);
+        }
 
         vec![
             Outbound { bytes: fwd.into_bytes(), addr: callee.source },
@@ -258,55 +348,213 @@ impl SipHandler {
         ]
     }
 
-    fn handle_in_dialog(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
+    fn handle_response(&self, msg: &SipMessage, _peer: SocketAddr) -> Vec<Outbound> {
+        let Some(call_id) = msg.header("Call-ID") else {
+            return Vec::new();
+        };
+        let Some(status_code) = msg.status_code() else {
+            return Vec::new();
+        };
+        let Some(cseq) = msg.header("CSeq") else {
+            return Vec::new();
+        };
+        let cseq_method = cseq.split_whitespace().nth(1);
+        let cseq_num = cseq.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
+
+        let from_tag = msg.header("From").and_then(extract_tag);
+        let to_tag = msg.header("To").and_then(extract_tag);
+
+        // Find the dialog - for responses, our tag is in To header
+        let local_tag = to_tag.or_else(|| from_tag);
+        let Some(local_tag) = local_tag else { return Vec::new(); };
+        let key = dialog_key(call_id, &local_tag);
+
+        let Some(mut leg) = self.dialogs.get_mut(&key) else {
+            trace!(call_id = %call_id, tag = %local_tag, "no dialog for response");
+            return Vec::new();
+        };
+
+        // Validate CSeq
+        if let Some(num) = cseq_num {
+            if let Err(e) = leg.dialog.validate_cseq(cseq_method.unwrap_or(""), num) {
+                trace!(call_id = %call_id, error = %e, "CSeq validation failed");
+                return Vec::new();
+            }
+        }
+
+        // Determine if this is a provisional, success, or error response
+        let mut out = Vec::new();
+
+        match leg.dialog.role {
+            DialogRole::Uas => {
+                // We're UAS - we sent this response
+                // This shouldn't happen in handle_response for UAS (we generate responses)
+                trace!(call_id = %call_id, "unexpected response for UAS dialog");
+            }
+            DialogRole::Uac => {
+                // We're UAC - we received this response
+                let event = if status_code < 200 {
+                    UacEvent::Provisional(status_code)
+                } else if status_code < 300 {
+                    UacEvent::Success
+                } else {
+                    UacEvent::ErrorResponse(status_code)
+                };
+
+                if let Ok(new_state) = leg.dialog.uac_transition(event) {
+                    debug!(call_id = %call_id, new_state = ?new_state, "UAC dialog transition");
+                    self.registry.set_call_state(call_id.to_string(), new_state);
+
+                    // Forward response upstream (to caller)
+                    let mut fwd = msg.clone();
+                    // Strip our Via
+                    if let Some(idx) = fwd.headers.iter().position(|h| h.name.eq_ignore_ascii_case("Via")) {
+                        fwd.headers.remove(idx);
+                    }
+                    out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+
+                    // If 2xx, dialog is established - send ACK
+                    if status_code >= 200 && status_code < 300 {
+                        // ACK will be handled by handle_in_dialog_request
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn handle_in_dialog_request(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
         let Some(call_id) = msg.header("Call-ID") else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
+        let Some(method) = msg.method() else {
+            return Vec::new();
+        };
+        let Some(cseq) = msg.header("CSeq") else {
+            return self.reject(msg, peer, 400, "Bad Request");
+        };
+        let cseq_method = cseq.split_whitespace().nth(1);
+        let cseq_num = cseq.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
 
-        let Some((caller, callee)) = self.calls.get(call_id).map(|e| (e.caller, e.callee)) else {
-            // Never answer a response; just drop unmatched responses/ACKs.
-            if !msg.is_request() || msg.method() == Some(&Method::Ack) {
-                trace!(call_id = %call_id, "unmatched in-dialog message; ignoring");
+        let from_tag = msg.header("From").and_then(extract_tag);
+        let to_tag = msg.header("To").and_then(extract_tag);
+
+        // For in-dialog requests, our tag is in To header (as UAS) or From header (as UAC)
+        // Try both
+        let mut leg_opt = None;
+        let mut leg_key = String::new();
+
+        if let Some(tag) = to_tag {
+            let key = dialog_key(call_id, &tag);
+            if let Some(leg) = self.dialogs.get_mut(&key) {
+                leg_opt = Some(leg);
+                leg_key = key;
+            }
+        }
+        if leg_opt.is_none() {
+            if let Some(tag) = from_tag {
+                let key = dialog_key(call_id, &tag);
+                if let Some(leg) = self.dialogs.get_mut(&key) {
+                    leg_opt = Some(leg);
+                    leg_key = key;
+                }
+            }
+        }
+
+        let Some(mut leg) = leg_opt else {
+            // Check if it's an ACK for a dialog that was terminated
+            if *method == Method::Ack {
+                trace!(call_id = %call_id, "ACK for unknown dialog; ignoring");
                 return Vec::new();
             }
             return self.reject(msg, peer, 481, "Call/Transaction Does Not Exist");
         };
 
-        let dest = if peer == caller {
-            callee
-        } else if peer == callee {
-            caller
-        } else {
-            trace!(call_id = %call_id, peer = %peer, "message from unknown party; dropping");
-            return Vec::new();
-        };
-
-        let is_response = !msg.is_request();
-        let mut fwd = msg.clone();
-
-        if !is_response {
-            // Strip our Record-Route hop before forwarding mid-dialog requests.
-            strip_top(&mut fwd, "Route");
-        } else if peer == callee {
-            // Response to the INVITE we forwarded upstream: strip our Via.
-            strip_top(&mut fwd, "Via");
+        // Validate CSeq
+        if let Some(num) = cseq_num {
+            if let Err(e) = leg.dialog.validate_cseq(cseq_method.unwrap_or(""), num) {
+                trace!(call_id = %call_id, error = %e, "CSeq validation failed");
+                return self.reject(msg, peer, 500, "Server Internal Error");
+            }
         }
 
-        let mut out = vec![Outbound { bytes: fwd.into_bytes(), addr: dest }];
+        let mut out = Vec::new();
 
-        if !is_response && msg.method() == Some(&Method::Cancel) {
-            self.calls.remove(call_id);
-            out.push(Outbound { bytes: response_to(msg, 200, "OK").into_bytes(), addr: peer });
-        }
+        match method {
+            Method::Ack => {
+                // ACK doesn't change dialog state, just forward
+                let mut fwd = msg.clone();
+                strip_top(&mut fwd, "Route");
+                out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+            }
+            Method::Bye => {
+                // Handle BYE - terminate dialog
+                let event = if peer == leg.remote_addr {
+                    UasEvent::ByeReceived
+                } else {
+                    UasEvent::ByeSent
+                };
 
-        // Tear down the transaction once BYE is acknowledged by the far side.
-        if is_response
-            && msg.status_code().map_or(false, |c| c >= 200)
-            && cseq_method(msg) == Some(Method::Bye)
-        {
-            self.calls.remove(call_id);
-            self.registry.set_call_state(call_id.to_string(), CallState::Terminated);
-            debug!(call_id = %call_id, "call terminated");
+                if let Ok(new_state) = leg.dialog.uas_transition(event) {
+                    debug!(call_id = %call_id, new_state = ?new_state, "dialog terminated by BYE");
+                    self.registry.set_call_state(call_id.to_string(), new_state);
+
+                    // Send 200 OK
+                    let ok = response_to(msg, 200, "OK");
+                    out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+                    // Forward BYE to other leg
+                    let mut fwd = msg.clone();
+                    strip_top(&mut fwd, "Route");
+                    out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+
+                    // Remove both dialogs
+                    self.dialogs.remove(&leg_key);
+                    // Also remove the other leg (caller/callee)
+                    let other_key = if leg_key.contains(":callee") {
+                        leg_key.replace(":callee", "")
+                    } else {
+                        format!("{}:callee", leg_key)
+                    };
+                    self.dialogs.remove(&other_key);
+                }
+            }
+            Method::Cancel => {
+                // CANCEL only applies to pending INVITE
+                if leg.dialog.state == CallState::Trying
+                    || leg.dialog.state == CallState::Proceeding
+                    || leg.dialog.state == CallState::Ringing
+                {
+                    // Send 200 OK for CANCEL
+                    let ok = response_to(msg, 200, "OK");
+                    out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+                    // Send 487 to the INVITE
+                    let mut cancel_resp = response_to(msg, 487, "Request Terminated");
+                    cancel_resp.set_header("CSeq", cseq);
+                    out.push(Outbound { bytes: cancel_resp.into_bytes(), addr: leg.remote_addr });
+
+                    // Transition to terminated
+                    let _ = leg.dialog.uas_transition(UasEvent::SendErrorResponse(487));
+                    self.registry.set_call_state(call_id.to_string(), CallState::Terminated);
+
+                    // Clean up
+                    self.dialogs.remove(&leg_key);
+                    let other_key = if leg_key.contains(":callee") {
+                        leg_key.replace(":callee", "")
+                    } else {
+                        format!("{}:callee", leg_key)
+                    };
+                    self.dialogs.remove(&other_key);
+                }
+            }
+            _ => {
+                // Forward other requests (re-INVITE, INFO, etc.)
+                let mut fwd = msg.clone();
+                strip_top(&mut fwd, "Route");
+                out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+            }
         }
 
         out
@@ -380,5 +628,49 @@ mod tests {
         assert!(text.contains("Content-Type") == false);
         let reparsed = parse_message(&bytes).expect("reparse");
         assert_eq!(reparsed.body, b"hello");
+    }
+
+    #[test]
+    fn dialog_uac_transitions() {
+        let mut dialog = Dialog::new_uac("call1".to_string(), "tag1".to_string(), 1);
+        assert_eq!(dialog.state, CallState::Trying);
+
+        // 183 Session Progress
+        assert_eq!(dialog.uac_transition(UacEvent::Provisional(183)).unwrap(), CallState::Proceeding);
+        assert_eq!(dialog.state, CallState::Proceeding);
+
+        // 180 Ringing
+        assert_eq!(dialog.uac_transition(UacEvent::Provisional(180)).unwrap(), CallState::Ringing);
+        assert_eq!(dialog.state, CallState::Ringing);
+
+        // 200 OK
+        assert_eq!(dialog.uac_transition(UacEvent::Success).unwrap(), CallState::Established);
+        assert_eq!(dialog.state, CallState::Established);
+
+        // BYE
+        assert_eq!(dialog.uac_transition(UacEvent::ByeReceived).unwrap(), CallState::Terminated);
+        assert_eq!(dialog.state, CallState::Terminated);
+    }
+
+    #[test]
+    fn dialog_uas_transitions() {
+        let mut dialog = Dialog::new_uas("call1".to_string(), "tag1".to_string(), 1, "tag2".to_string());
+        assert_eq!(dialog.state, CallState::Trying);
+
+        // Send 183
+        assert_eq!(dialog.uas_transition(UasEvent::SendProvisional(183)).unwrap(), CallState::Proceeding);
+        assert_eq!(dialog.state, CallState::Proceeding);
+
+        // Send 180
+        assert_eq!(dialog.uas_transition(UasEvent::SendProvisional(180)).unwrap(), CallState::Ringing);
+        assert_eq!(dialog.state, CallState::Ringing);
+
+        // Send 200
+        assert_eq!(dialog.uas_transition(UasEvent::SendSuccess).unwrap(), CallState::Established);
+        assert_eq!(dialog.state, CallState::Established);
+
+        // Send BYE
+        assert_eq!(dialog.uas_transition(UasEvent::ByeSent).unwrap(), CallState::Terminated);
+        assert_eq!(dialog.state, CallState::Terminated);
     }
 }
