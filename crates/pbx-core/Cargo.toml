@@ -1,0 +1,11 @@
+[package]
+name = "pbx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+dashmap = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }

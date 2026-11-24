@@ -1,0 +1,196 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+pub struct RtpRelay {
+    caller: Arc<UdpSocket>,
+    callee: Arc<UdpSocket>,
+    caller_task: JoinHandle<()>,
+    callee_task: JoinHandle<()>,
+    caller_peer: watch::Sender<Option<SocketAddr>>,
+    callee_peer: watch::Sender<Option<SocketAddr>>,
+}
+
+impl RtpRelay {
+    pub async fn bind(bind_ip: IpAddr) -> std::io::Result<Self> {
+        let caller_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+        let callee_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+        let (caller_peer, caller_rx) = watch::channel(None);
+        let (callee_peer, callee_rx) = watch::channel(None);
+
+        let caller_task = relay(caller_socket.clone(), callee_socket.clone(), caller_rx.clone(), callee_rx.clone());
+        let callee_task = relay(callee_socket.clone(), caller_socket.clone(), callee_rx, caller_rx);
+
+        Ok(Self { caller: caller_socket, callee: callee_socket, caller_task, callee_task, caller_peer, callee_peer })
+    }
+
+    pub fn caller_addr(&self, advertise_ip: IpAddr) -> std::io::Result<SocketAddr> {
+        Ok(SocketAddr::new(advertise_ip, self.caller.local_addr()?.port()))
+    }
+
+    pub fn callee_addr(&self, advertise_ip: IpAddr) -> std::io::Result<SocketAddr> {
+        Ok(SocketAddr::new(advertise_ip, self.callee.local_addr()?.port()))
+    }
+
+    pub fn set_peer(&self, caller: bool, peer: SocketAddr) {
+        let _ = if caller { self.caller_peer.send(Some(peer)) } else { self.callee_peer.send(Some(peer)) };
+    }
+}
+
+impl Drop for RtpRelay {
+    fn drop(&mut self) {
+        self.caller_task.abort();
+        self.callee_task.abort();
+    }
+}
+
+fn relay(
+    incoming: Arc<UdpSocket>,
+    outgoing: Arc<UdpSocket>,
+    mut expected_source: watch::Receiver<Option<SocketAddr>>,
+    mut destination: watch::Receiver<Option<SocketAddr>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let Ok((len, source)) = incoming.recv_from(&mut buf).await else {
+                break;
+            };
+            let Some(expected_source) = *expected_source.borrow_and_update() else {
+                continue;
+            };
+            if source.ip() != expected_source.ip() {
+                continue;
+            }
+            let Some(destination) = *destination.borrow_and_update() else {
+                continue;
+            };
+            if outgoing.send_to(&buf[..len], destination).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Rewrite the first SDP audio media line and its session-level connection IP.
+pub fn sdp_audio_addr(body: &[u8]) -> Option<SocketAddr> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut session_connection = None;
+    let mut audio_connection = None;
+    let mut audio_port = None;
+    let mut in_audio = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("m=") {
+            in_audio = line.starts_with("m=audio ");
+            if in_audio {
+                audio_port = line.strip_prefix("m=audio ")?.split_whitespace().next()?.parse::<u16>().ok();
+            }
+        } else if let Some(value) = line.strip_prefix("c=IN IP4 ").or_else(|| line.strip_prefix("c=IN IP6 ")) {
+            let ip = value.parse::<IpAddr>().ok()?;
+            if in_audio {
+                audio_connection = Some(ip);
+            } else if session_connection.is_none() {
+                session_connection = Some(ip);
+            }
+        }
+    }
+    Some(SocketAddr::new(audio_connection.or(session_connection)?, audio_port?))
+}
+
+pub fn rewrite_sdp(body: &[u8], advertise_ip: IpAddr, relay_addr: SocketAddr) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut found_audio = false;
+    let mut found_connection = false;
+    let mut in_audio = false;
+    let mut lines = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("m=") {
+            in_audio = line.starts_with("m=audio ");
+            if in_audio && !found_audio {
+                let mut fields = line.split_whitespace();
+                let media = fields.next()?;
+                let _port = fields.next()?;
+                let rest = fields.collect::<Vec<_>>().join(" ");
+                lines.push(format!("{media} {} {rest}", relay_addr.port()));
+                found_audio = true;
+                continue;
+            }
+        }
+        if (line.starts_with("c=IN IP4 ") || line.starts_with("c=IN IP6 ")) && (!found_audio || in_audio) {
+            let family = if advertise_ip.is_ipv4() { "IP4" } else { "IP6" };
+            lines.push(format!("c=IN {family} {advertise_ip}"));
+            found_connection = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+
+    if !found_audio {
+        return None;
+    }
+    if !found_connection {
+        let family = if advertise_ip.is_ipv4() { "IP4" } else { "IP6" };
+        if let Some(pos) = lines.iter().position(|line| line.starts_with("m=audio ")) {
+            lines.insert(pos, format!("c=IN {family} {advertise_ip}"));
+        }
+    }
+
+    Some(lines.join("\r\n").into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rewrite_sdp, sdp_audio_addr, RtpRelay};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::net::UdpSocket;
+    use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn rewrites_audio_port_and_session_connection() {
+        let sdp = b"v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0 8\r\n";
+        let relay = SocketAddr::from(([127, 0, 0, 1], 40000));
+        let result = rewrite_sdp(sdp, IpAddr::V4(Ipv4Addr::LOCALHOST), relay).expect("valid audio SDP");
+        let result = String::from_utf8(result).expect("UTF-8 SDP");
+        assert!(result.contains("c=IN IP4 127.0.0.1"));
+        assert!(result.contains("m=audio 40000 RTP/AVP 0 8"));
+    }
+
+    #[tokio::test]
+    async fn relays_packets_in_both_directions() {
+        let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("caller socket");
+        let callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST)).await.expect("relay sockets");
+        relay.set_peer(true, caller.local_addr().expect("caller address"));
+        relay.set_peer(false, callee.local_addr().expect("callee address"));
+
+        let caller_payload = b"caller-rtp";
+        let caller_relay_addr = relay.caller_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)).expect("caller relay address");
+        caller.send_to(caller_payload, caller_relay_addr).await.expect("send caller RTP");
+        let mut buffer = [0u8; 64];
+        let (len, _) = timeout(Duration::from_secs(1), callee.recv_from(&mut buffer)).await.expect("callee timeout").expect("callee receive");
+        assert_eq!(&buffer[..len], caller_payload);
+
+        let callee_payload = b"callee-rtp";
+        callee.send_to(callee_payload, relay.callee_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)).expect("callee relay address")).await.expect("send callee RTP");
+        let (len, _) = timeout(Duration::from_secs(1), caller.recv_from(&mut buffer)).await.expect("caller timeout").expect("caller receive");
+        assert_eq!(&buffer[..len], callee_payload);
+    }
+
+    #[test]
+    fn reads_audio_address_from_media_connection_line() {
+        let sdp = b"v=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 4000 RTP/AVP 0\r\nc=IN IP4 192.0.2.2\r\nm=video 5000 RTP/AVP 96\r\nc=IN IP4 192.0.2.3\r\n";
+        assert_eq!(sdp_audio_addr(sdp), Some(SocketAddr::from(([192, 0, 2, 2], 4000))));
+    }
+
+    #[test]
+    fn rejects_sdp_without_audio() {
+        let sdp = b"v=0\r\ns=-\r\nt=0 0\r\nm=video 4000 RTP/AVP 96\r\n";
+        let relay = SocketAddr::from(([127, 0, 0, 1], 40000));
+        assert!(rewrite_sdp(sdp, IpAddr::V4(Ipv4Addr::LOCALHOST), relay).is_none());
+    }
+}

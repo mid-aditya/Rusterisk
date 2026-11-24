@@ -1,0 +1,15 @@
+//! `pbx-sip` — sans-I/O SIP message model + parser/serializer, UDP transport,
+//! and a registrar/B2BUA-lite handler wired to `pbx-core`.
+
+pub mod error;
+pub mod handler;
+pub mod message;
+pub mod transport;
+
+pub use error::SipError;
+pub use handler::{Outbound, SipHandler};
+pub use message::{
+    cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
+    SIP_VERSION,
+};
+pub use transport::UdpTransport;
