@@ -109,9 +109,9 @@ impl SipHandler {
         // For responses, the local tag is in To header (our tag as UAS/UAC)
         // For requests, the local tag is in From header (our tag as UAC/UAS)
         let local_tag = if is_response {
-            to_tag.or_else(|| from_tag)
+            to_tag.or(from_tag)
         } else {
-            from_tag.or_else(|| to_tag)
+            from_tag.or(to_tag)
         };
 
         let Some(local_tag) = local_tag else { return out; };
@@ -279,7 +279,7 @@ impl SipHandler {
         // Store SDP if present
         if let Some(body) = msg.header("Content-Type")
             .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
-            .and_then(|_| Some(String::from_utf8_lossy(&msg.body).to_string()))
+            .map(|_| String::from_utf8_lossy(&msg.body).to_string())
         {
             uas_dialog.remote_sdp = Some(body);
         }
@@ -365,7 +365,7 @@ impl SipHandler {
         let to_tag = msg.header("To").and_then(extract_tag);
 
         // Find the dialog - for responses, our tag is in To header
-        let local_tag = to_tag.or_else(|| from_tag);
+        let local_tag = to_tag.or(from_tag);
         let Some(local_tag) = local_tag else { return Vec::new(); };
         let key = dialog_key(call_id, &local_tag);
 
@@ -414,7 +414,7 @@ impl SipHandler {
                     out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
 
                     // If 2xx, dialog is established - send ACK
-                    if status_code >= 200 && status_code < 300 {
+                    if (200..300).contains(&status_code) {
                         // ACK will be handled by handle_in_dialog_request
                     }
                 }
@@ -481,7 +481,14 @@ impl SipHandler {
 
         let mut out = Vec::new();
 
+        // Check if this is a re-INVITE (INVITE within an established dialog)
+        let is_reinvite = *method == Method::Invite && leg.dialog.state == CallState::Established;
+
         match method {
+            Method::Invite if is_reinvite => {
+                // Handle re-INVITE (hold/resume, codec renegotiation)
+                out.extend(self.handle_reinvite(&mut leg, msg, peer, &leg_key));
+            }
             Method::Ack => {
                 // ACK doesn't change dialog state, just forward
                 let mut fwd = msg.clone();
@@ -558,6 +565,123 @@ impl SipHandler {
         }
 
         out
+    }
+
+    /// Handle re-INVITE for hold/resume and codec renegotiation.
+    fn handle_reinvite(
+        &self,
+        leg: &mut CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        _leg_key: &str,
+    ) -> Vec<Outbound> {
+        let call_id = leg.dialog.call_id.clone();
+        let mut out = Vec::new();
+
+        // Check if SDP is present
+        let has_sdp = msg.header("Content-Type")
+            .map(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
+            .unwrap_or(false);
+
+        if has_sdp {
+            // Parse SDP for hold/resume detection
+            let body = String::from_utf8_lossy(&msg.body);
+            let hold_state = Self::detect_hold_state(&body);
+
+            debug!(call_id = %call_id, hold_state = ?hold_state, "re-INVITE received");
+
+            // Update local SDP in dialog
+            leg.dialog.local_sdp = Some(body.to_string());
+
+            // Generate SDP answer based on hold state
+            let answer_sdp = Self::generate_sdp_answer(&body, hold_state, &leg.dialog);
+            leg.dialog.remote_sdp = Some(answer_sdp.clone());
+
+            // Create 200 OK with SDP answer
+            let mut ok = response_to(msg, 200, "OK");
+            ok.set_header("Content-Type", "application/sdp");
+            ok.body = answer_sdp.into_bytes();
+            ok.set_header("Content-Length", &ok.body.len().to_string());
+            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+            // Forward re-INVITE to other leg
+            let mut fwd = msg.clone();
+            strip_top(&mut fwd, "Route");
+            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+        } else {
+            // re-INVITE without SDP - reject with 488
+            debug!(call_id = %call_id, "re-INVITE without SDP rejected");
+            let err = response_to(msg, 488, "Not Acceptable Here");
+            out.push(Outbound { bytes: err.into_bytes(), addr: peer });
+        }
+
+        out
+    }
+
+    /// Detect hold state from SDP.
+    /// Returns: None = normal, Some(true) = hold (sendonly/inactive), Some(false) = resume (sendrecv/recvonly)
+    fn detect_hold_state(sdp: &str) -> Option<bool> {
+        // Check media-level a= lines for sendonly, recvonly, inactive, sendrecv
+        for line in sdp.lines() {
+            let line = line.trim();
+            if line.starts_with("a=sendonly") || line.starts_with("a=inactive") {
+                return Some(true);  // Hold
+            } else if line.starts_with("a=sendrecv") || line.starts_with("a=recvonly") {
+                return Some(false); // Resume (or receive only)
+            }
+        }
+        // Also check session-level attributes
+        for line in sdp.lines() {
+            let line = line.trim();
+            if line.starts_with("a=sendonly") || line.starts_with("a=inactive") {
+                return Some(true);
+            } else if line.starts_with("a=sendrecv") || line.starts_with("a=recvonly") {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Generate SDP answer for re-INVITE.
+    fn generate_sdp_answer(offer_sdp: &str, hold_state: Option<bool>, _dialog: &Dialog) -> String {
+        let mut answer = String::new();
+        let mut in_media = false;
+
+        for line in offer_sdp.lines() {
+            let line = line.trim();
+
+            if line.starts_with("m=") {
+                in_media = true;
+                answer.push_str(line);
+                answer.push('\n');
+            } else if in_media && line.starts_with("a=") {
+                // Replace or add direction attribute based on hold state
+                if line.starts_with("a=sendonly") || line.starts_with("a=recvonly")
+                    || line.starts_with("a=sendrecv") || line.starts_with("a=inactive") {
+                    // Replace with our direction
+                    let direction = match hold_state {
+                        Some(true) => "a=recvonly",   // We receive only (they're on hold)
+                        Some(false) => "a=sendrecv",  // Normal two-way
+                        None => "a=sendrecv",         // Default
+                    };
+                    answer.push_str(direction);
+                    answer.push('\n');
+                } else {
+                    answer.push_str(line);
+                    answer.push('\n');
+                }
+            } else if in_media && line.is_empty() {
+                // End of media section
+                in_media = false;
+                answer.push_str(line);
+                answer.push('\n');
+            } else {
+                answer.push_str(line);
+                answer.push('\n');
+            }
+        }
+
+        answer
     }
 
     fn reject(&self, msg: &SipMessage, peer: SocketAddr, code: u16, reason: &str) -> Vec<Outbound> {
