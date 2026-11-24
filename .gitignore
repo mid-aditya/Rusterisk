@@ -15,6 +15,7 @@ Thumbs.db
 
 # Local config (not committed)
 config.toml
+.flyenv
 
 # Build artifacts
 *.dll
