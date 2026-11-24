@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use fastrand;
 use pbx_core::model::{
     CallSession, CallState, Dialog, DialogRole, Endpoint, Transport, UacEvent, UasEvent,
 };
@@ -187,7 +188,7 @@ impl SipHandler {
                 vec![Outbound { bytes: resp.into_bytes(), addr: peer }]
             }
             Method::Invite => self.handle_invite(&msg, peer),
-            Method::Ack | Method::Bye | Method::Cancel => self.handle_in_dialog_request(&msg, peer),
+            Method::Ack | Method::Bye | Method::Cancel | Method::Refer => self.handle_in_dialog_request(&msg, peer),
             _ => self.reject(&msg, peer, 501, "Not Implemented"),
         }
     }
@@ -556,6 +557,10 @@ impl SipHandler {
                     self.dialogs.remove(&other_key);
                 }
             }
+            Method::Refer => {
+                // Handle REFER (RFC 3515) - blind transfer
+                out.extend(self.handle_refer(&mut leg, msg, peer, &leg_key));
+            }
             _ => {
                 // Forward other requests (re-INVITE, INFO, etc.)
                 let mut fwd = msg.clone();
@@ -614,6 +619,104 @@ impl SipHandler {
             let err = response_to(msg, 488, "Not Acceptable Here");
             out.push(Outbound { bytes: err.into_bytes(), addr: peer });
         }
+
+        out
+    }
+
+    /// Handle REFER (RFC 3515) - blind transfer.
+    /// Extracts Refer-To header, sends 202 Accepted, and initiates new INVITE to target.
+    fn handle_refer(
+        &self,
+        leg: &mut CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        _leg_key: &str,
+    ) -> Vec<Outbound> {
+        let call_id = leg.dialog.call_id.clone();
+        let mut out = Vec::new();
+
+        // Extract Refer-To header
+        let Some(refer_to) = msg.header("Refer-To") else {
+            debug!(call_id = %call_id, "REFER without Refer-To header");
+            let err = response_to(msg, 400, "Bad Request");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        };
+
+        // Parse target from Refer-To (format: <sip:user@host> or sip:user@host)
+        let target_uri = refer_to.trim();
+        let target_uri = target_uri.strip_prefix('<').unwrap_or(target_uri);
+        let target_uri = target_uri.strip_suffix('>').unwrap_or(target_uri);
+        let Some(target_aor) = crate::message::uri_user(target_uri) else {
+            debug!(call_id = %call_id, refer_to = %refer_to, "Invalid Refer-To URI");
+            let err = response_to(msg, 400, "Bad Request");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        };
+
+        // Look up target endpoint
+        let target_ep = match self.registry.lookup(&target_aor) {
+            Ok(ep) => ep,
+            Err(pbx_core::CoreError::EndpointNotFound(_)) => {
+                debug!(call_id = %call_id, target = %target_aor, "Transfer target not registered");
+                let err = response_to(msg, 404, "Not Found");
+                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            }
+            Err(e) => {
+                warn!(error = %e, "Target lookup failed");
+                let err = response_to(msg, 500, "Server Internal Error");
+                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            }
+        };
+
+        // Send 202 Accepted to referrer
+        let accepted = response_to(msg, 202, "Accepted");
+        out.push(Outbound { bytes: accepted.into_bytes(), addr: peer });
+
+        // Create new INVITE to transfer target (blind transfer)
+        // We act as UAC for the new call leg
+        let new_call_id = crate::message::new_branch(); // Use branch as call-id for simplicity
+        let our_tag = format!("rustr{}", fastrand::u64(..));
+        let uac_dialog = pbx_core::model::Dialog::new_uac(
+            new_call_id.clone(),
+            our_tag.clone(),
+            1,
+        );
+
+        let new_leg_key = format!("{}:transfer", new_call_id);
+        self.dialogs.insert(new_leg_key.clone(), CallLeg {
+            dialog: uac_dialog,
+            remote_addr: target_ep.source,
+            relay: None,
+        });
+
+        // Build INVITE
+        let mut invite = crate::message::SipMessage::new_request(
+            crate::message::Method::Invite,
+            &format!("sip:{}@{}", target_aor, self.bind_addr),
+        );
+        invite.push_header(
+            "Via",
+            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+        );
+        invite.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
+        invite.set_header("Max-Forwards", "70");
+        let from_user = leg.dialog.remote_tag.as_deref().unwrap_or("unknown");
+        invite.set_header("From", &format!("<sip:{}@{};tag={}>", from_user, self.bind_addr, our_tag));
+        invite.set_header("To", &format!("<sip:{}@{}>", target_aor, self.bind_addr));
+        invite.set_header("Call-ID", &new_call_id);
+        invite.set_header("CSeq", "1 INVITE");
+        invite.set_header("Contact", &format!("<sip:{}@{}>", from_user, self.bind_addr));
+        invite.set_header("Refer-To", refer_to);
+        invite.set_header("Referred-By", &format!("<sip:{}@{}>", from_user, self.bind_addr));
+        // Copy SDP from original call if available
+        if let Some(sdp) = &leg.dialog.remote_sdp {
+            invite.set_header("Content-Type", "application/sdp");
+            invite.body = sdp.as_bytes().to_vec();
+        }
+
+        out.push(Outbound { bytes: invite.into_bytes(), addr: target_ep.source });
+
+        // Update call state
+        self.registry.set_call_state(call_id, pbx_core::model::CallState::Established);
 
         out
     }
