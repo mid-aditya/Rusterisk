@@ -96,4 +96,9 @@ impl Registry {
         let key = format!("{call_id};{local_tag}");
         self.subscriptions.remove(&key).map(|(_, s)| s)
     }
+
+    /// Send an event on the event bus.
+    pub fn send_event(&self, event: Event) {
+        let _ = self.tx.send(event);
+    }
 }

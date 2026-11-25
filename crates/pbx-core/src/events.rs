@@ -11,4 +11,11 @@ pub enum Event {
     SubscriptionCreated(Subscription),
     SubscriptionStateChanged { call_id: CallId, local_tag: String, state: SubscriptionState },
     SubscriptionTerminated { call_id: CallId, local_tag: String },
+    /// DTMF digit received via SIP INFO (RFC 4733)
+    DtmfReceived {
+        call_id: CallId,
+        digit: char,
+        duration_ms: Option<u16>,
+        volume: Option<u8>,
+    },
 }

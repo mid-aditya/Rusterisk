@@ -12,6 +12,7 @@ use fastrand;
 use pbx_core::model::{
     CallSession, CallState, Dialog, DialogRole, Endpoint, Transport, UacEvent, UasEvent,
 };
+use pbx_core::events::Event;
 use pbx_core::registry::Registry;
 use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
@@ -561,6 +562,10 @@ impl SipHandler {
                 // Handle REFER (RFC 3515) - blind transfer
                 out.extend(self.handle_refer(&mut leg, msg, peer, &leg_key));
             }
+            Method::Info => {
+                // Handle SIP INFO for DTMF (RFC 4733)
+                out.extend(self.handle_info(&mut leg, msg, peer, call_id));
+            }
             _ => {
                 // Forward other requests (re-INVITE, INFO, etc.)
                 let mut fwd = msg.clone();
@@ -792,6 +797,91 @@ impl SipHandler {
         notify.set_header("Content-Length", &notify.body.len().to_string());
 
         vec![Outbound { bytes: notify.into_bytes(), addr: dest }]
+    }
+
+    /// Handle SIP INFO for DTMF (RFC 4733).
+    /// Parses application/dtmf-relay body and emits DtmfReceived event.
+    fn handle_info(
+        &self,
+        _leg: &mut CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+    ) -> Vec<Outbound> {
+        let mut out = Vec::new();
+
+        // Check Content-Type for application/dtmf-relay
+        let content_type = msg.header("Content-Type").unwrap_or("");
+        if !content_type.to_ascii_lowercase().contains("application/dtmf-relay") {
+            debug!(call_id = %call_id, content_type = %content_type, "INFO with unsupported content type");
+            let err = response_to(msg, 415, "Unsupported Media Type");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        // Parse DTMF body (format: Signal=X\r\nDuration=Y\r\nVolume=Z\r\n)
+        let body_str = String::from_utf8_lossy(&msg.body);
+        let mut digit: Option<char> = None;
+        let mut duration_ms: Option<u16> = None;
+        let mut volume: Option<u8> = None;
+
+        for line in body_str.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once('=') {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "signal" => {
+                        if let Ok(d) = value.trim().parse::<u8>() {
+                            // DTMF signals: 0-9, 10=*, 11=#, 12=A, 13=B, 14=C, 15=D
+                            digit = match d {
+                                0..=9 => Some((b'0' + d) as char),
+                                10 => Some('*'),
+                                11 => Some('#'),
+                                12 => Some('A'),
+                                13 => Some('B'),
+                                14 => Some('C'),
+                                15 => Some('D'),
+                                _ => None,
+                            };
+                        }
+                    }
+                    "duration" => {
+                        if let Ok(d) = value.trim().parse::<u16>() {
+                            duration_ms = Some(d);
+                        }
+                    }
+                    "volume" => {
+                        if let Ok(v) = value.trim().parse::<u8>() {
+                            volume = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(d) = digit {
+            // Emit DTMF event on the event bus
+            let event = Event::DtmfReceived {
+                call_id: call_id.to_string(),
+                digit: d,
+                duration_ms,
+                volume,
+            };
+            self.registry.send_event(event);
+            debug!(call_id = %call_id, digit = %d, duration = ?duration_ms, volume = ?volume, "DTMF received");
+        } else {
+            debug!(call_id = %call_id, "INFO with no valid Signal parameter");
+        }
+
+        // Respond with 200 OK
+        let ok = response_to(msg, 200, "OK");
+        out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+        // Forward INFO to the other leg
+        let mut fwd = msg.clone();
+        strip_top(&mut fwd, "Route");
+        out.push(Outbound { bytes: fwd.into_bytes(), addr: _leg.remote_addr });
+
+        out
     }
 
     /// Detect hold state from SDP.
