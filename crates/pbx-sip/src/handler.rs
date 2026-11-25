@@ -566,6 +566,14 @@ impl SipHandler {
                 // Handle SIP INFO for DTMF (RFC 4733)
                 out.extend(self.handle_info(&mut leg, msg, peer, call_id));
             }
+            Method::Update => {
+                // Handle UPDATE (RFC 4028) - session refresh
+                out.extend(self.handle_update(&mut leg, msg, peer, call_id));
+            }
+            Method::Prack => {
+                // Handle PRACK (RFC 3262) - reliable provisional response acknowledgement
+                out.extend(self.handle_prack(&mut leg, msg, peer, call_id));
+            }
             _ => {
                 // Forward other requests (re-INVITE, INFO, etc.)
                 let mut fwd = msg.clone();
@@ -881,6 +889,128 @@ impl SipHandler {
         strip_top(&mut fwd, "Route");
         out.push(Outbound { bytes: fwd.into_bytes(), addr: _leg.remote_addr });
 
+        out
+    }
+
+    /// Handle UPDATE (RFC 4028) - session refresh.
+    /// UPDATE allows updating session parameters (e.g., SDP) without changing dialog state.
+    /// Typically used for session keepalive or media parameter changes.
+    fn handle_update(
+        &self,
+        leg: &mut CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+    ) -> Vec<Outbound> {
+        let mut out = Vec::new();
+
+        // Check if dialog is established
+        if leg.dialog.state != CallState::Established {
+            debug!(call_id = %call_id, state = ?leg.dialog.state, "UPDATE received in non-established dialog");
+            let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        // Check for SDP in body
+        let has_sdp = msg.header("Content-Type")
+            .map(|ct| ct.to_ascii_lowercase().contains("application/sdp"))
+            .unwrap_or(false);
+
+        if has_sdp {
+            // Parse and validate SDP offer
+            let body_str = String::from_utf8_lossy(&msg.body);
+            if let Err(e) = pbx_media::validate_sdp(&body_str) {
+                debug!(call_id = %call_id, error = %e, "Invalid SDP in UPDATE");
+                let err = response_to(msg, 488, "Not Acceptable Here");
+                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            }
+
+            // Generate SDP answer (similar to re-INVITE)
+            let hold_state = Self::detect_hold_state(&body_str);
+            let answer_sdp = Self::generate_sdp_answer(&body_str, hold_state, &leg.dialog);
+            leg.dialog.remote_sdp = Some(answer_sdp.clone());
+
+            // Create 200 OK with SDP answer
+            let mut ok = response_to(msg, 200, "OK");
+            ok.set_header("Content-Type", "application/sdp");
+            ok.body = answer_sdp.into_bytes();
+            ok.set_header("Content-Length", &ok.body.len().to_string());
+            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+            // Forward UPDATE to other leg with SDP
+            let mut fwd = msg.clone();
+            strip_top(&mut fwd, "Route");
+            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+        } else {
+            // UPDATE without SDP - just acknowledge session refresh
+            let ok = response_to(msg, 200, "OK");
+            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+            // Forward UPDATE to other leg
+            let mut fwd = msg.clone();
+            strip_top(&mut fwd, "Route");
+            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+        }
+
+        debug!(call_id = %call_id, has_sdp, "UPDATE handled");
+        out
+    }
+
+    /// Handle PRACK (RFC 3262) - reliable provisional response acknowledgement.
+    /// PRACK acknowledges a reliable provisional response (1xx with Require: 100rel).
+    /// It can carry SDP for early media negotiation.
+    fn handle_prack(
+        &self,
+        leg: &mut CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+    ) -> Vec<Outbound> {
+        let mut out = Vec::new();
+
+        // PRACK is only valid for early dialog state (before 2xx)
+        if leg.dialog.state == CallState::Terminated {
+            debug!(call_id = %call_id, "PRACK received for terminated dialog");
+            let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        // Check for RSeq header (required for PRACK)
+        let rseq = msg.header("RSeq").and_then(|v| v.parse::<u32>().ok());
+        if rseq.is_none() {
+            debug!(call_id = %call_id, "PRACK without RSeq header");
+            let err = response_to(msg, 400, "Bad Request");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        // Check for SDP in body
+        let has_sdp = msg.header("Content-Type")
+            .map(|ct| ct.to_ascii_lowercase().contains("application/sdp"))
+            .unwrap_or(false);
+
+        if has_sdp {
+            // Parse and validate SDP
+            let body_str = String::from_utf8_lossy(&msg.body);
+            if let Err(e) = pbx_media::validate_sdp(&body_str) {
+                debug!(call_id = %call_id, error = %e, "Invalid SDP in PRACK");
+                let err = response_to(msg, 488, "Not Acceptable Here");
+                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            }
+
+            // Store remote SDP for early media
+            leg.dialog.remote_sdp = Some(body_str.to_string());
+        }
+
+        // Respond with 200 OK
+        let ok = response_to(msg, 200, "OK");
+        out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+
+        // Forward PRACK to other leg
+        let mut fwd = msg.clone();
+        strip_top(&mut fwd, "Route");
+        out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+
+        debug!(call_id = %call_id, rseq = ?rseq, has_sdp, "PRACK handled");
         out
     }
 

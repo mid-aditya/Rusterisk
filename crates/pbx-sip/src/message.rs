@@ -49,6 +49,8 @@ pub enum Method {
     Publish,
     Info,
     Refer,
+    Update,
+    Prack,
     Other(String),
 }
 
@@ -66,6 +68,8 @@ impl Method {
             Method::Publish => "PUBLISH",
             Method::Info => "INFO",
             Method::Refer => "REFER",
+            Method::Update => "UPDATE",
+            Method::Prack => "PRACK",
             Method::Other(s) => s.as_str(),
         }
     }
@@ -87,6 +91,8 @@ impl FromStr for Method {
             "PUBLISH" => Method::Publish,
             "INFO" => Method::Info,
             "REFER" => Method::Refer,
+            "UPDATE" => Method::Update,
+            "PRACK" => Method::Prack,
             other => Method::Other(other.to_string()),
         })
     }

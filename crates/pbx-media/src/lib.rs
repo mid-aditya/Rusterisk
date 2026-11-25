@@ -143,6 +143,49 @@ pub fn rewrite_sdp(body: &[u8], advertise_ip: IpAddr, relay_addr: SocketAddr) ->
     Some(lines.join("\r\n").into_bytes())
 }
 
+/// Validate that an SDP body contains the required elements for audio.
+/// Returns Ok(()) if valid, Err with description if invalid.
+pub fn validate_sdp(body: &str) -> Result<(), String> {
+    let mut has_version = false;
+    let mut has_origin = false;
+    let mut has_session_name = false;
+    let mut has_timing = false;
+    let mut has_audio = false;
+
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with("v=") {
+            has_version = true;
+        } else if line.starts_with("o=") {
+            has_origin = true;
+        } else if line.starts_with("s=") {
+            has_session_name = true;
+        } else if line.starts_with("t=") {
+            has_timing = true;
+        } else if line.starts_with("m=audio ") {
+            has_audio = true;
+        }
+    }
+
+    if !has_version {
+        return Err("missing version line (v=)".to_string());
+    }
+    if !has_origin {
+        return Err("missing origin line (o=)".to_string());
+    }
+    if !has_session_name {
+        return Err("missing session name (s=)".to_string());
+    }
+    if !has_timing {
+        return Err("missing timing line (t=)".to_string());
+    }
+    if !has_audio {
+        return Err("missing audio media line (m=audio)".to_string());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{rewrite_sdp, sdp_audio_addr, RtpRelay};
