@@ -4,6 +4,7 @@ members = [
     "crates/pbx-core",
     "crates/pbx-sip",
     "crates/pbx-media",
+    "crates/pbx-dialplan",
     "crates/pbx-server",
 ]
 
@@ -23,3 +24,5 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 anyhow = "1"
 fastrand = "2"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
