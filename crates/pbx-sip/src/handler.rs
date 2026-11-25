@@ -249,6 +249,11 @@ impl SipHandler {
             return self.reject(msg, peer, 484, "Address Incomplete");
         };
 
+        // Check for Replaces header (RFC 3891) - call pickup
+        if let Some(replaces) = msg.header("Replaces") {
+            return self.handle_replaces_invite(msg, peer, call_id, replaces);
+        }
+
         let callee = match self.registry.lookup(&target) {
             Ok(ep) => ep,
             Err(pbx_core::CoreError::EndpointNotFound(_)) => {
@@ -348,6 +353,202 @@ impl SipHandler {
             Outbound { bytes: fwd.into_bytes(), addr: callee.source },
             Outbound { bytes: trying.into_bytes(), addr: peer },
         ]
+    }
+
+    /// Handle INVITE with Replaces header (RFC 3891) - call pickup.
+    fn handle_replaces_invite(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+        replaces: &str,
+    ) -> Vec<Outbound> {
+        let mut out = Vec::new();
+
+        // Parse Replaces header: call-id;to-tag=xxx;from-tag=yyy
+        let mut replaces_call_id = String::new();
+        let mut to_tag = String::new();
+        let mut from_tag = String::new();
+
+        for part in replaces.split(';') {
+            let part = part.trim();
+            if part.starts_with("to-tag=") {
+                to_tag = part.strip_prefix("to-tag=").unwrap_or("").trim_matches('"').to_string();
+            } else if part.starts_with("from-tag=") {
+                from_tag = part.strip_prefix("from-tag=").unwrap_or("").trim_matches('"').to_string();
+            } else if replaces_call_id.is_empty() && !part.is_empty() {
+                replaces_call_id = part.to_string();
+            }
+        }
+
+        if replaces_call_id.is_empty() || to_tag.is_empty() || from_tag.is_empty() {
+            debug!(call_id = %call_id, replaces = %replaces, "Invalid Replaces header");
+            let err = response_to(msg, 400, "Bad Request");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        let target_key = dialog_key(&replaces_call_id, &to_tag);
+        let Some(target_leg) = self.dialogs.get(&target_key) else {
+            debug!(replaces_call_id = %replaces_call_id, to_tag = %to_tag, "Dialog to replace not found");
+            let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        };
+
+        if target_leg.dialog.remote_tag.as_deref() != Some(&from_tag) {
+            debug!(expected_from_tag = %from_tag, actual_from_tag = ?target_leg.dialog.remote_tag, "Replaces from-tag mismatch");
+            let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        if target_leg.dialog.state == CallState::Terminated {
+            debug!(replaces_call_id = %replaces_call_id, "Cannot replace terminated dialog");
+            let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
+            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+        }
+
+        // Send BYE to remote party of picked-up call
+        let mut bye = crate::message::SipMessage::new_request(
+            crate::message::Method::Bye,
+            target_leg.dialog.target.as_deref().unwrap_or("sip:unknown"),
+        );
+        bye.push_header(
+            "Via",
+            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+        );
+        bye.set_header("Max-Forwards", "70");
+        bye.set_header("From", &format!("<sip:{}@{};tag={}>",
+            target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, target_leg.dialog.local_tag));
+        bye.set_header("To", &format!("<sip:{}@{};tag={}>",
+            target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, target_leg.dialog.remote_tag.as_deref().unwrap_or("")));
+        bye.set_header("Call-ID", &target_leg.dialog.call_id);
+        bye.set_header("CSeq", &format!("{} BYE", target_leg.dialog.local_cseq + 1));
+
+        out.push(Outbound { bytes: bye.into_bytes(), addr: target_leg.remote_addr });
+
+        let other_key = if target_key.contains(":callee") {
+            target_key.replace(":callee", "")
+        } else {
+            format!("{}:callee", target_key)
+        };
+        if let Some(other_leg) = self.dialogs.get(&other_key) {
+            let mut bye2 = crate::message::SipMessage::new_request(
+                crate::message::Method::Bye,
+                other_leg.dialog.target.as_deref().unwrap_or("sip:unknown"),
+            );
+            bye2.push_header(
+                "Via",
+                &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+            );
+            bye2.set_header("Max-Forwards", "70");
+            bye2.set_header("From", &format!("<sip:{}@{};tag={}>",
+                other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, other_leg.dialog.local_tag));
+            bye2.set_header("To", &format!("<sip:{}@{};tag={}>",
+                other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, other_leg.dialog.remote_tag.as_deref().unwrap_or("")));
+            bye2.set_header("Call-ID", &other_leg.dialog.call_id);
+            bye2.set_header("CSeq", &format!("{} BYE", other_leg.dialog.local_cseq + 1));
+
+            out.push(Outbound { bytes: bye2.into_bytes(), addr: other_leg.remote_addr });
+            self.dialogs.remove(&other_key);
+        }
+
+        self.dialogs.remove(&target_key);
+
+        // Handle new INVITE as normal call
+        let Some(request_uri) = msg.request_uri() else {
+            return self.reject(msg, peer, 400, "Bad Request");
+        };
+        let Some(target) = uri_user(request_uri) else {
+            return self.reject(msg, peer, 484, "Address Incomplete");
+        };
+
+        let callee = match self.registry.lookup(&target) {
+            Ok(ep) => ep,
+            Err(pbx_core::CoreError::EndpointNotFound(_)) => {
+                debug!(target = %target, "callee not registered");
+                return self.reject(msg, peer, 404, "Not Found");
+            }
+            Err(e) => {
+                warn!(error = %e, "callee lookup failed");
+                return self.reject(msg, peer, 500, "Server Internal Error");
+            }
+        };
+
+        let from_tag_new = msg.header("From").and_then(extract_tag).unwrap_or_default();
+        let remote_cseq = msg
+            .header("CSeq")
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(1);
+
+        let our_tag = format!("rustr{}", fastrand::u64(..));
+        let mut uas_dialog = Dialog::new_uas(
+            call_id.to_string(),
+            from_tag_new.clone(),
+            remote_cseq,
+            our_tag.clone(),
+        );
+
+        if let Some(body) = msg.header("Content-Type")
+            .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
+            .map(|_| String::from_utf8_lossy(&msg.body).to_string())
+        {
+            uas_dialog.remote_sdp = Some(body);
+        }
+
+        if let Some(rr) = msg.header("Record-Route") {
+            uas_dialog.route_set.push(rr.to_string());
+        }
+
+        let caller_key = dialog_key(call_id, &our_tag);
+        self.dialogs.insert(caller_key.clone(), CallLeg {
+            dialog: uas_dialog,
+            remote_addr: peer,
+            relay: None,
+        });
+
+        let trying = response_to(msg, 100, "Trying");
+        debug!(call_id = %call_id, from = %peer, "replaces invite received, sending 100 Trying");
+
+        let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let session = CallSession::new(call_id.to_string(), from_aor, target.clone());
+        self.registry.create_call(session);
+        self.registry.set_call_state(call_id.to_string(), CallState::Trying);
+
+        let uac_dialog = Dialog::new_uac(
+            call_id.to_string(),
+            our_tag.clone(),
+            remote_cseq + 1,
+        );
+
+        let callee_leg_key = format!("{}:callee", caller_key);
+
+        self.dialogs.insert(callee_leg_key.clone(), CallLeg {
+            dialog: uac_dialog,
+            remote_addr: callee.source,
+            relay: None,
+        });
+
+        let mut fwd = msg.clone();
+        fwd.push_header(
+            "Via",
+            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+        );
+        fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
+        fwd.set_header("Max-Forwards", "70");
+        if let Some(from_hdr) = fwd.header("From") {
+            let new_from = if from_hdr.contains(";tag=") {
+                from_hdr.replacen(";tag=", &format!(";tag={}", our_tag), 1)
+            } else {
+                format!("{}{};tag={}", from_hdr, "", our_tag)
+            };
+            fwd.set_header("From", &new_from);
+        }
+
+        out.push(Outbound { bytes: trying.into_bytes(), addr: peer });
+        out.push(Outbound { bytes: fwd.into_bytes(), addr: callee.source });
+
+        debug!(call_id = %call_id, replaces_call_id = %replaces_call_id, "Call pickup (Replaces) handled");
+        out
     }
 
     fn handle_response(&self, msg: &SipMessage, _peer: SocketAddr) -> Vec<Outbound> {
