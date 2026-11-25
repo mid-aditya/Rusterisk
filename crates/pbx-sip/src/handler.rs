@@ -623,8 +623,9 @@ impl SipHandler {
         out
     }
 
-    /// Handle REFER (RFC 3515) - blind transfer.
+    /// Handle REFER (RFC 3515) - blind or attended transfer.
     /// Extracts Refer-To header, sends 202 Accepted, and initiates new INVITE to target.
+    /// If Refer-Sub header indicates attended transfer, creates a subscription and sends NOTIFY.
     fn handle_refer(
         &self,
         leg: &mut CallLeg,
@@ -641,6 +642,12 @@ impl SipHandler {
             let err = response_to(msg, 400, "Bad Request");
             return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
         };
+
+        // Check for Refer-Sub header (RFC 3515 Section 4.1)
+        // If absent or "false", implicit subscription is created for attended transfer
+        // If "true", no subscription (blind transfer)
+        let refer_sub = msg.header("Refer-Sub").unwrap_or("false");
+        let attended_transfer = !refer_sub.eq_ignore_ascii_case("true");
 
         // Parse target from Refer-To (format: <sip:user@host> or sip:user@host)
         let target_uri = refer_to.trim();
@@ -671,7 +678,7 @@ impl SipHandler {
         let accepted = response_to(msg, 202, "Accepted");
         out.push(Outbound { bytes: accepted.into_bytes(), addr: peer });
 
-        // Create new INVITE to transfer target (blind transfer)
+        // Create new INVITE to transfer target
         // We act as UAC for the new call leg
         let new_call_id = crate::message::new_branch(); // Use branch as call-id for simplicity
         let our_tag = format!("rustr{}", fastrand::u64(..));
@@ -682,11 +689,42 @@ impl SipHandler {
         );
 
         let new_leg_key = format!("{}:transfer", new_call_id);
+        let from_user = leg.dialog.remote_tag.as_deref().unwrap_or("unknown");
         self.dialogs.insert(new_leg_key.clone(), CallLeg {
             dialog: uac_dialog,
             remote_addr: target_ep.source,
             relay: None,
         });
+
+        // If attended transfer, create a subscription for NOTIFY messages
+        let _sub_leg_key = if attended_transfer {
+            let sub_call_id = format!("{}:refer", call_id);
+            let sub_tag = format!("rustr{}", fastrand::u64(..));
+            let subscription = pbx_core::model::Subscription {
+                call_id: sub_call_id.clone(),
+                local_tag: sub_tag.clone(),
+                remote_tag: leg.dialog.local_tag.clone(),
+                event: "refer".to_string(),
+                state: pbx_core::model::SubscriptionState::Pending,
+                expires: 3600,
+                remote_contact: format!("<sip:{}@{}>", from_user, self.bind_addr),
+            };
+            self.registry.store_subscription(subscription);
+
+            // Send initial NOTIFY (trying)
+            out.extend(self.send_refer_notify(
+                &sub_call_id,
+                &sub_tag,
+                &leg.dialog.local_tag,
+                100,
+                "Trying",
+                peer,
+            ));
+
+            Some((sub_call_id, sub_tag))
+        } else {
+            None
+        };
 
         // Build INVITE
         let mut invite = crate::message::SipMessage::new_request(
@@ -699,7 +737,6 @@ impl SipHandler {
         );
         invite.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         invite.set_header("Max-Forwards", "70");
-        let from_user = leg.dialog.remote_tag.as_deref().unwrap_or("unknown");
         invite.set_header("From", &format!("<sip:{}@{};tag={}>", from_user, self.bind_addr, our_tag));
         invite.set_header("To", &format!("<sip:{}@{}>", target_aor, self.bind_addr));
         invite.set_header("Call-ID", &new_call_id);
@@ -719,6 +756,42 @@ impl SipHandler {
         self.registry.set_call_state(call_id, pbx_core::model::CallState::Established);
 
         out
+    }
+
+    /// Send a NOTIFY for a refer subscription.
+    fn send_refer_notify(
+        &self,
+        sub_call_id: &str,
+        sub_local_tag: &str,
+        sub_remote_tag: &str,
+        status_code: u16,
+        status_reason: &str,
+        dest: SocketAddr,
+    ) -> Vec<Outbound> {
+        let mut notify = crate::message::SipMessage::new_request(
+            crate::message::Method::Notify,
+            &format!("sip:{}@{}", sub_remote_tag, self.bind_addr),
+        );
+        notify.push_header(
+            "Via",
+            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+        );
+        notify.set_header("Max-Forwards", "70");
+        notify.set_header("From", &format!("<sip:{}@{};tag={}>", sub_remote_tag, self.bind_addr, sub_local_tag));
+        notify.set_header("To", &format!("<sip:{}@{};tag={}>", sub_remote_tag, self.bind_addr, sub_remote_tag));
+        notify.set_header("Call-ID", sub_call_id);
+        notify.set_header("CSeq", "1 NOTIFY");
+        notify.set_header("Event", "refer");
+        notify.set_header("Subscription-State", "active;expires=3600");
+        notify.set_header("Content-Type", "message/sipfrag");
+
+        // Body is a SIP response fragment
+        let body = format!("SIP/2.0 {} {}
+", status_code, status_reason);
+        notify.body = body.into_bytes();
+        notify.set_header("Content-Length", &notify.body.len().to_string());
+
+        vec![Outbound { bytes: notify.into_bytes(), addr: dest }]
     }
 
     /// Detect hold state from SDP.

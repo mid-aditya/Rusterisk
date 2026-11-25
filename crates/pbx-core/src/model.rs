@@ -243,6 +243,29 @@ pub enum UasEvent {
     ByeReceived,            // Remote BYE received
 }
 
+/// Subscription state per RFC 3265 (SIP Events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubscriptionState {
+    /// Subscription is pending (awaiting NOTIFY)
+    Pending,
+    /// Subscription is active
+    Active,
+    /// Subscription was terminated
+    Terminated,
+}
+
+/// Subscription dialog for SIP Events (e.g., REFER attended transfer).
+#[derive(Debug, Clone)]
+pub struct Subscription {
+    pub call_id: CallId,
+    pub local_tag: String,
+    pub remote_tag: String,
+    pub event: String,        // e.g., "refer"
+    pub state: SubscriptionState,
+    pub expires: u32,
+    pub remote_contact: String,
+}
+
 /// Dialog state machine errors.
 #[derive(Debug, thiserror::Error)]
 pub enum DialogError {

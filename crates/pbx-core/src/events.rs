@@ -1,4 +1,4 @@
-use crate::model::{CallId, CallSession, CallState, Endpoint};
+use crate::model::{CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState};
 
 /// Events emitted on the core event bus. Sent best-effort; a missing subscriber
 /// is never an error.
@@ -8,4 +8,7 @@ pub enum Event {
     EndpointUnregistered { aor: String },
     CallCreated(CallSession),
     CallStateChanged { call_id: CallId, state: CallState },
+    SubscriptionCreated(Subscription),
+    SubscriptionStateChanged { call_id: CallId, local_tag: String, state: SubscriptionState },
+    SubscriptionTerminated { call_id: CallId, local_tag: String },
 }
