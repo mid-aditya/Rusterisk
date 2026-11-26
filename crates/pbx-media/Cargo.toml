@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 tokio = { workspace = true }
+str0m = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+fastrand = { workspace = true }

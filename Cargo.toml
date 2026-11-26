@@ -26,3 +26,9 @@ anyhow = "1"
 fastrand = "2"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
+# WebRTC & WebSocket
+str0m = { version = "0.26", features = ["rust-crypto"] }
+tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+tungstenite = { version = "0.21", features = ["native-tls"] }
+bytes = "1"
+futures-util = "0.3"

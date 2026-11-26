@@ -12,3 +12,7 @@ thiserror = { workspace = true }
 fastrand = { workspace = true }
 pbx-core = { path = "../pbx-core" }
 pbx-media = { path = "../pbx-media" }
+tokio-tungstenite = { workspace = true }
+tungstenite = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }

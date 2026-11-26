@@ -12,4 +12,4 @@ pub use message::{
     cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
     SIP_VERSION,
 };
-pub use transport::UdpTransport;
+pub use transport::{UdpTransport, WsTransport};

@@ -12,4 +12,6 @@ pub enum SipError {
     Core(#[from] pbx_core::CoreError),
     #[error("no route to `{0}`")]
     NoRoute(String),
+    #[error("transport error: {0}")]
+    Transport(String),
 }
