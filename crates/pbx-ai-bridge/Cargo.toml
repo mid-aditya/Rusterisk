@@ -1,0 +1,22 @@
+[package]
+name = "pbx-ai-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+pbx-core = { path = "../pbx-core" }
+pbx-media = { path = "../pbx-media" }
+bytes = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+opus = { workspace = true }
+tokio-tungstenite = { workspace = true }
+dashmap = { workspace = true }
+async-trait = { workspace = true }
+tungstenite = { workspace = true }

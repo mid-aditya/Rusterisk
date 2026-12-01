@@ -1,0 +1,23 @@
+[package]
+name = "pbx-fax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+dashmap = { workspace = true }
+pbx-core = { path = "../pbx-core" }
+pbx-sip = { path = "../pbx-sip" }
+pbx-media = { path = "../pbx-media" }
+bytes = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+image = { workspace = true }
+printpdf = { workspace = true }
+tiff = { workspace = true }
+sqlx = { workspace = true }

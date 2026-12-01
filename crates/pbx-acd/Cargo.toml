@@ -1,0 +1,23 @@
+[package]
+name = "pbx-acd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+dashmap = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+pbx-core = { path = "../pbx-core" }
+pbx-media = { path = "../pbx-media" }
+sqlx = { workspace = true }
+futures-util = { workspace = true }
+tokio-util = { workspace = true }
+metrics = { workspace = true }
+hound = { workspace = true }
+symphonia = { workspace = true }
+regex = { workspace = true }
