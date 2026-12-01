@@ -21,3 +21,5 @@ config.toml
 *.dll
 *.exe
 *.pdb
+build_output.txt
+cargo_check_output.txt
