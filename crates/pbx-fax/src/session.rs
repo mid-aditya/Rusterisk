@@ -94,14 +94,14 @@ pub struct FaxSession {
     id: FaxSessionId,
     call_id: Uuid,
     config: FaxSessionConfig,
-    state: Mutex<FaxState>,
+    state: Arc<Mutex<FaxState>>,
     udptl: Arc<UdptlTransport>,
     event_tx: mpsc::UnboundedSender<FaxEvent>,
-    current_page: Mutex<Option<FaxImage>>,
-    pages: Mutex<Vec<FaxImage>>,
+    current_page: Arc<Mutex<Option<FaxImage>>>,
+    pages: Arc<Mutex<Vec<FaxImage>>>,
     start_time: Instant,
-    last_activity: Mutex<Instant>,
-    stats: Mutex<FaxStats>,
+    last_activity: Arc<Mutex<Instant>>,
+    stats: Arc<Mutex<FaxStats>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,14 +136,14 @@ impl FaxSession {
             id,
             call_id,
             config,
-            state: Mutex::new(FaxState::Pending),
+            state: Arc::new(Mutex::new(FaxState::Pending)),
             udptl,
             event_tx,
-            current_page: Mutex::new(None),
-            pages: Mutex::new(Vec::new()),
+            current_page: Arc::new(Mutex::new(None)),
+            pages: Arc::new(Mutex::new(Vec::new())),
             start_time: Instant::now(),
-            last_activity: Mutex::new(Instant::now()),
-            stats: Mutex::new(FaxStats::default()),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
+            stats: Arc::new(Mutex::new(FaxStats::default())),
         };
 
         // Create output directory
@@ -286,6 +286,9 @@ impl FaxSession {
                 // For multi-page PDF, we'd accumulate and save at the end
                 image.save_tiff(&path.with_extension("tiff")).await.ok();
             }
+            ImageFormat::Png => {
+                image.save_png(&path).await.ok();
+            }
         }
 
         path.to_string_lossy().to_string()
@@ -299,15 +302,29 @@ impl FaxSession {
         if page_count > 1 && self.config.output_format == ImageFormat::Pdf {
             let pdf_path = std::path::Path::new(&self.config.output_path)
                 .join(format!("fax_{}.pdf", self.call_id));
-            if let Err(e) = FaxImage::save_multi_page_pdf(&pages, &pdf_path).await {
-                warn!(session_id = %self.id, error = %e, "Failed to save multi-page PDF");
-            } else {
-                let _ = self.event_tx.send(FaxEvent::PageSaved {
-                    session_id: self.id,
-                    page_num: page_count,
-                    path: pdf_path.to_string_lossy().to_string(),
+            let pages_clone = pages.clone();
+            let pdf_path_clone = pdf_path.clone();
+            let session_id = self.id;
+            let event_tx = self.event_tx.clone();
+            let page_count_clone = page_count;
+            
+            // Use spawn_blocking since PdfDocument uses Rc<RefCell> which is not Send
+            tokio::task::spawn_blocking(move || {
+                // We need to run the async save in a blocking context
+                // Since save_multi_page_pdf is async, we'll use block_on
+                let rt = tokio::runtime::Handle::current();
+                rt.block_on(async {
+                    if let Err(e) = FaxImage::save_multi_page_pdf(&pages_clone, &pdf_path_clone).await {
+                        warn!(session_id = %session_id, error = %e, "Failed to save multi-page PDF");
+                    } else {
+                        let _ = event_tx.send(FaxEvent::PageSaved {
+                            session_id: session_id,
+                            page_num: page_count_clone,
+                            path: pdf_path_clone.to_string_lossy().to_string(),
+                        });
+                    }
                 });
-            }
+            }).await.ok();
         }
 
         let mut stats = self.stats.lock().await;
@@ -373,6 +390,99 @@ struct FaxSessionTask {
     start_time: Instant,
     last_activity: Arc<Mutex<Instant>>,
     stats: Arc<Mutex<FaxStats>>,
+}
+
+impl FaxSessionTask {
+    async fn set_state(&self, new_state: FaxState) {
+        let old_state = *self.state.lock().await;
+        if old_state != new_state {
+            *self.state.lock().await = new_state;
+            *self.last_activity.lock().await = Instant::now();
+            debug!(session_id = %self.id, old = ?old_state, new = ?new_state, "Fax state changed");
+            let _ = self.event_tx.send(FaxEvent::StateChanged {
+                session_id: self.id,
+                old_state,
+                new_state,
+            });
+        }
+    }
+
+    async fn save_page(&self, image: &FaxImage, page_num: u32) -> String {
+        let filename = format!("fax_{}_{:03}.{}", self.call_id, page_num, image.format.extension());
+        let path = std::path::Path::new(&self.config.output_path).join(&filename);
+
+        // Save based on format
+        match self.config.output_format {
+            ImageFormat::Tiff => {
+                image.save_tiff(&path).await.ok();
+            }
+            ImageFormat::Pdf => {
+                // For multi-page PDF, we'd accumulate and save at the end
+                image.save_tiff(&path.with_extension("tiff")).await.ok();
+            }
+            ImageFormat::Png => {
+                image.save_png(&path).await.ok();
+            }
+        }
+
+        path.to_string_lossy().to_string()
+    }
+
+    async fn complete(&self) {
+        let pages = self.pages.lock().await.clone();
+        let page_count = pages.len() as u32;
+
+        // Save final PDF if multiple pages
+        if page_count > 1 && self.config.output_format == ImageFormat::Pdf {
+            let pdf_path = std::path::Path::new(&self.config.output_path)
+                .join(format!("fax_{}.pdf", self.call_id));
+            let pages_clone = pages.clone();
+            let pdf_path_clone = pdf_path.clone();
+            let session_id = self.id;
+            let event_tx = self.event_tx.clone();
+            let page_count_clone = page_count;
+            
+            // Use spawn_blocking since PdfDocument uses Rc<RefCell> which is not Send
+            tokio::task::spawn_blocking(move || {
+                // We need to run the async save in a blocking context
+                // Since save_multi_page_pdf is async, we'll use block_on
+                let rt = tokio::runtime::Handle::current();
+                rt.block_on(async {
+                    if let Err(e) = FaxImage::save_multi_page_pdf(&pages_clone, &pdf_path_clone).await {
+                        warn!(session_id = %session_id, error = %e, "Failed to save multi-page PDF");
+                    } else {
+                        let _ = event_tx.send(FaxEvent::PageSaved {
+                            session_id: session_id,
+                            page_num: page_count_clone,
+                            path: pdf_path_clone.to_string_lossy().to_string(),
+                        });
+                    }
+                });
+            }).await.ok();
+        }
+
+        let mut stats = self.stats.lock().await;
+        stats.duration_secs = self.start_time.elapsed().as_secs();
+        stats.pages_received = page_count;
+
+        self.set_state(FaxState::Completed).await;
+
+        let path = if page_count > 1 && self.config.output_format == ImageFormat::Pdf {
+            format!("{}/fax_{}.pdf", self.config.output_path, self.call_id)
+        } else if page_count == 1 {
+            format!("{}/fax_{}_001.tiff", self.config.output_path, self.call_id)
+        } else {
+            self.config.output_path.clone()
+        };
+
+        let _ = self.event_tx.send(FaxEvent::SessionCompleted {
+            session_id: self.id,
+            pages: page_count,
+            path,
+        });
+
+        info!(session_id = %self.id, pages = page_count, "Fax session completed");
+    }
 }
 
 #[cfg(test)]

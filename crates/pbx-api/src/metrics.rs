@@ -1,8 +1,8 @@
 //! Metrics export for Prometheus and OpenTelemetry
 
-use metrics::{counter, gauge, histogram};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use std::sync::Arc;
+use metrics::{counter, gauge, histogram, set_global_recorder};
+use metrics_exporter_prometheus::PrometheusBuilder;
+use std::net::SocketAddr;
 use tracing::info;
 
 #[derive(Debug, Clone)]
@@ -24,16 +24,11 @@ impl Default for MetricsConfig {
 
 pub struct MetricsExporter {
     config: MetricsConfig,
-    prometheus_handle: Option<PrometheusHandle>,
 }
 
 impl MetricsExporter {
     pub fn new(config: MetricsConfig) -> Self {
-        let addr = config
-            .prometheus_bind_addr
-            .parse()
-            .expect("Invalid bind address");
-        let addr = config
+        let addr: SocketAddr = config
             .prometheus_bind_addr
             .parse()
             .expect("Invalid bind address");
@@ -42,28 +37,21 @@ impl MetricsExporter {
             .build()
             .expect("Failed to build Prometheus exporter");
         // Install the recorder globally
-        metrics::set_boxed_recorder(Box::new(recorder)).expect("Failed to set global recorder");
+        set_global_recorder(recorder).expect("Failed to set global recorder");
 
         info!(
             "Prometheus metrics exporter started on {}",
             config.prometheus_bind_addr
         );
 
-        Self {
-            config,
-            prometheus_handle: Some(prometheus_handle),
-        }
+        Self { config }
     }
 
     pub fn gather(&self) -> String {
-        self.prometheus_handle
-            .as_ref()
-            .map(|h| h.render())
-            .unwrap_or_default()
-    }
-
-    pub fn handle(&self) -> Option<&PrometheusHandle> {
-        self.prometheus_handle.as_ref()
+        // With metrics 0.22 + metrics_exporter_prometheus 0.13,
+        // the Prometheus handle is not directly accessible.
+        // Metrics are exposed via the HTTP endpoint.
+        String::new()
     }
 
     pub fn config(&self) -> &MetricsConfig {

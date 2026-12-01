@@ -115,8 +115,8 @@ pub struct UdptlTransport {
     config: UdptlConfig,
     event_tx: mpsc::UnboundedSender<UdptlEvent>,
     sequence: Mutex<u16>,
-    peer_addr: Mutex<Option<SocketAddr>>,
-    stats: Mutex<UdptlStats>,
+    peer_addr: Arc<Mutex<Option<SocketAddr>>>,
+    stats: Arc<Mutex<UdptlStats>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -167,8 +167,8 @@ impl UdptlTransport {
             config,
             event_tx,
             sequence: Mutex::new(0),
-            peer_addr: Mutex::new(None),
-            stats: Mutex::new(UdptlStats::default()),
+            peer_addr: Arc::new(Mutex::new(None)),
+            stats: Arc::new(Mutex::new(UdptlStats::default())),
         };
 
         // Start receive loop
@@ -202,7 +202,7 @@ impl UdptlTransport {
             timestamp,
             payload.len() as u16,
         );
-        let mut packet = Vec::with_capacity(header.SIZE + payload.len());
+        let mut packet = Vec::with_capacity(UdptlHeader::SIZE + payload.len());
         packet.extend_from_slice(&header.encode());
         packet.extend_from_slice(payload);
 

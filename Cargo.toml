@@ -5,6 +5,10 @@ members = [
     "crates/pbx-sip",
     "crates/pbx-media",
     "crates/pbx-dialplan",
+    "crates/pbx-acd",
+    "crates/pbx-ai-bridge",
+    "crates/pbx-api",
+    "crates/pbx-fax",
     "crates/pbx-server",
 ]
 
@@ -16,7 +20,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 dashmap = "6"
-uuid = { version = "1", features = ["v7"] }
+async-trait = "0.1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -25,10 +29,50 @@ toml = "0.8"
 anyhow = "1"
 fastrand = "2"
 regex = "1"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+jsonwebtoken = "9"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 # WebRTC & WebSocket
 str0m = { version = "0.26", features = ["rust-crypto"] }
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 tungstenite = { version = "0.21", features = ["native-tls"] }
 bytes = "1"
 futures-util = "0.3"
+
+# Phase 4: API, ACD, AI Bridge, Fax
+axum = { version = "0.7", features = ["ws", "json", "multipart", "macros"] }
+tower = { version = "0.5", features = ["util", "full"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-native-tls", "postgres", "sqlite", "uuid", "chrono", "json"], default-features = false }
+tokio-util = { version = "0.7", features = ["codec", "time"] }
+tonic = { version = "0.10", features = ["tls", "transport"] }
+
+# Audio
+opus = { version = "0.4.0" }
+hound = "3.5"
+symphonia = { version = "0.6", features = ["vorbis", "mp3", "flac", "wav", "aac", "isomp4"] }
+
+# gRPC
+prost = { version = "0.14", features = ["std"] }
+prost-types = "0.12"
+
+# Metrics
+prometheus = { version = "0.13", features = ["process"] }
+metrics = "0.22"
+metrics-exporter-prometheus = "0.13"
+opentelemetry = { version = "0.27", features = ["trace"] }
+opentelemetry_sdk = { version = "0.27", features = ["trace"] }
+opentelemetry-otlp = { version = "0.27", features = ["tonic"] }
+
+# Fax
+tiff = "0.7"
+image = "0.24"
+printpdf = "0.4"
+
+# Config
+config = "0.13"
+figment = { version = "0.10", features = ["toml", "env"] }
+
+[patch.crates-io]
+tower = { path = "patches/tower-0.4.13" }

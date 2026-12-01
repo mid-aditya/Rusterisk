@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket};
 use axum::{
     body::Body,
     extract::{Path, Query, State, WebSocketUpgrade},
@@ -14,14 +15,13 @@ use axum::{
     routing::{delete, get, post, put},
     Router,
 };
-use axum::extract::ws::{Message, WebSocket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::auth::{AuthManager, Claims};
+use crate::auth::AuthManager;
 use crate::metrics::MetricsExporter;
 use crate::webhook::WebhookManager;
 use crate::ws::WsEvent;
@@ -104,7 +104,6 @@ impl RestApi {
             // Health check
             .route("/health", get(health_check))
             .route("/ready", get(readiness_check))
-
             // Call control
             .route("/api/v1/calls", get(list_calls))
             .route("/api/v1/calls", post(originate_call))
@@ -116,7 +115,6 @@ impl RestApi {
             .route("/api/v1/calls/:call_id/record", post(start_recording))
             .route("/api/v1/calls/:call_id/record", delete(stop_recording))
             .route("/api/v1/calls/:call_id/dtmf", post(send_dtmf))
-
             // Queue management
             .route("/api/v1/queues", get(list_queues))
             .route("/api/v1/queues", post(create_queue))
@@ -126,7 +124,6 @@ impl RestApi {
             .route("/api/v1/queues/:queue_id/stats", get(queue_stats))
             .route("/api/v1/queues/:queue_id/calls", get(queue_calls))
             .route("/api/v1/queues/:queue_id/agents", get(queue_agents))
-
             // Agent management
             .route("/api/v1/agents", get(list_agents))
             .route("/api/v1/agents", post(create_agent))
@@ -135,16 +132,13 @@ impl RestApi {
             .route("/api/v1/agents/:agent_id", delete(delete_agent))
             .route("/api/v1/agents/:agent_id/state", put(set_agent_state))
             .route("/api/v1/agents/:agent_id/stats", get(agent_stats))
-
             // CDR/CEL
             .route("/api/v1/cdrs", get(list_cdrs))
             .route("/api/v1/cdrs/:cdr_id", get(get_cdr))
             .route("/api/v1/cel", get(list_cel))
-
             // Configuration
             .route("/api/v1/config", get(get_config))
             .route("/api/v1/config", put(update_config))
-
             // Webhooks
             .route("/api/v1/webhooks", get(list_webhooks))
             .route("/api/v1/webhooks", post(create_webhook))
@@ -152,13 +146,10 @@ impl RestApi {
             .route("/api/v1/webhooks/:webhook_id", put(update_webhook))
             .route("/api/v1/webhooks/:webhook_id", delete(delete_webhook))
             .route("/api/v1/webhooks/:webhook_id/test", post(test_webhook))
-
             // Metrics
             .route("/metrics", get(prometheus_metrics))
-
             // WebSocket for real-time events
             .route("/api/v1/events", get(websocket_events))
-
             .with_state(state);
 
         // Add authentication middleware
@@ -207,20 +198,24 @@ impl RestApi {
 }
 
 // Health check endpoints
+#[axum::debug_handler]
 async fn health_check() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "healthy" }))
 }
 
+#[axum::debug_handler]
 async fn readiness_check() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ready" }))
 }
 
 // Call control handlers
+#[axum::debug_handler]
 async fn list_calls(State(_state): State<Arc<RestState>>) -> impl IntoResponse {
     // Return list of active calls
     Json(serde_json::json!({ "calls": [] }))
 }
 
+#[axum::debug_handler]
 async fn originate_call(
     State(state): State<Arc<RestState>>,
     Json(payload): Json<OriginateCallRequest>,
@@ -233,6 +228,7 @@ async fn originate_call(
     })
 }
 
+#[axum::debug_handler]
 async fn get_call(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -240,6 +236,7 @@ async fn get_call(
     Json(serde_json::json!({ "call_id": call_id }))
 }
 
+#[axum::debug_handler]
 async fn hangup_call(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -248,6 +245,7 @@ async fn hangup_call(
     StatusCode::NO_CONTENT
 }
 
+#[axum::debug_handler]
 async fn hold_call(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -256,6 +254,7 @@ async fn hold_call(
     Json(serde_json::json!({ "call_id": call_id, "held": true }))
 }
 
+#[axum::debug_handler]
 async fn unhold_call(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -264,6 +263,7 @@ async fn unhold_call(
     Json(serde_json::json!({ "call_id": call_id, "held": false }))
 }
 
+#[axum::debug_handler]
 async fn transfer_call(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -273,6 +273,7 @@ async fn transfer_call(
     Json(serde_json::json!({ "call_id": call_id, "transferred_to": payload.target }))
 }
 
+#[axum::debug_handler]
 async fn start_recording(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -282,6 +283,7 @@ async fn start_recording(
     Json(serde_json::json!({ "call_id": call_id, "recording_id": Uuid::new_v4() }))
 }
 
+#[axum::debug_handler]
 async fn stop_recording(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -290,6 +292,7 @@ async fn stop_recording(
     Json(serde_json::json!({ "call_id": call_id, "stopped": true }))
 }
 
+#[axum::debug_handler]
 async fn send_dtmf(
     State(_state): State<Arc<RestState>>,
     Path(call_id): Path<Uuid>,
@@ -300,18 +303,23 @@ async fn send_dtmf(
 }
 
 // Queue handlers
+#[axum::debug_handler]
 async fn list_queues(State(_state): State<Arc<RestState>>) -> impl IntoResponse {
     Json(serde_json::json!({ "queues": [] }))
 }
 
+#[axum::debug_handler]
 async fn create_queue(
     State(_state): State<Arc<RestState>>,
     Json(payload): Json<CreateQueueRequest>,
 ) -> impl IntoResponse {
     debug!("Create queue: {:?}", payload);
-    Json(CreateQueueResponse { queue_id: Uuid::new_v4() })
+    Json(CreateQueueResponse {
+        queue_id: Uuid::new_v4(),
+    })
 }
 
+#[axum::debug_handler]
 async fn get_queue(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -319,6 +327,7 @@ async fn get_queue(
     Json(serde_json::json!({ "queue_id": queue_id }))
 }
 
+#[axum::debug_handler]
 async fn update_queue(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -328,6 +337,7 @@ async fn update_queue(
     Json(serde_json::json!({ "queue_id": queue_id, "updated": true }))
 }
 
+#[axum::debug_handler]
 async fn delete_queue(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -336,6 +346,7 @@ async fn delete_queue(
     StatusCode::NO_CONTENT
 }
 
+#[axum::debug_handler]
 async fn queue_stats(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -343,6 +354,7 @@ async fn queue_stats(
     Json(serde_json::json!({ "queue_id": queue_id, "stats": {} }))
 }
 
+#[axum::debug_handler]
 async fn queue_calls(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -350,6 +362,7 @@ async fn queue_calls(
     Json(serde_json::json!({ "queue_id": queue_id, "calls": [] }))
 }
 
+#[axum::debug_handler]
 async fn queue_agents(
     State(_state): State<Arc<RestState>>,
     Path(queue_id): Path<Uuid>,
@@ -358,18 +371,23 @@ async fn queue_agents(
 }
 
 // Agent handlers
+#[axum::debug_handler]
 async fn list_agents(State(_state): State<Arc<RestState>>) -> impl IntoResponse {
     Json(serde_json::json!({ "agents": [] }))
 }
 
+#[axum::debug_handler]
 async fn create_agent(
     State(_state): State<Arc<RestState>>,
     Json(payload): Json<CreateAgentRequest>,
 ) -> impl IntoResponse {
     debug!("Create agent: {:?}", payload);
-    Json(CreateAgentResponse { agent_id: Uuid::new_v4() })
+    Json(CreateAgentResponse {
+        agent_id: Uuid::new_v4(),
+    })
 }
 
+#[axum::debug_handler]
 async fn get_agent(
     State(_state): State<Arc<RestState>>,
     Path(agent_id): Path<Uuid>,
@@ -377,6 +395,7 @@ async fn get_agent(
     Json(serde_json::json!({ "agent_id": agent_id }))
 }
 
+#[axum::debug_handler]
 async fn update_agent(
     State(_state): State<Arc<RestState>>,
     Path(agent_id): Path<Uuid>,
@@ -386,6 +405,7 @@ async fn update_agent(
     Json(serde_json::json!({ "agent_id": agent_id, "updated": true }))
 }
 
+#[axum::debug_handler]
 async fn delete_agent(
     State(_state): State<Arc<RestState>>,
     Path(agent_id): Path<Uuid>,
@@ -394,6 +414,7 @@ async fn delete_agent(
     StatusCode::NO_CONTENT
 }
 
+#[axum::debug_handler]
 async fn set_agent_state(
     State(_state): State<Arc<RestState>>,
     Path(agent_id): Path<Uuid>,
@@ -403,6 +424,7 @@ async fn set_agent_state(
     Json(serde_json::json!({ "agent_id": agent_id, "state": payload.state }))
 }
 
+#[axum::debug_handler]
 async fn agent_stats(
     State(_state): State<Arc<RestState>>,
     Path(agent_id): Path<Uuid>,
@@ -411,6 +433,7 @@ async fn agent_stats(
 }
 
 // CDR/CEL handlers
+#[axum::debug_handler]
 async fn list_cdrs(
     State(_state): State<Arc<RestState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -418,6 +441,7 @@ async fn list_cdrs(
     Json(serde_json::json!({ "cdrs": [], "params": params }))
 }
 
+#[axum::debug_handler]
 async fn get_cdr(
     State(_state): State<Arc<RestState>>,
     Path(cdr_id): Path<Uuid>,
@@ -425,6 +449,7 @@ async fn get_cdr(
     Json(serde_json::json!({ "cdr_id": cdr_id }))
 }
 
+#[axum::debug_handler]
 async fn list_cel(
     State(_state): State<Arc<RestState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -433,10 +458,12 @@ async fn list_cel(
 }
 
 // Config handlers
+#[axum::debug_handler]
 async fn get_config(State(_state): State<Arc<RestState>>) -> impl IntoResponse {
     Json(serde_json::json!({}))
 }
 
+#[axum::debug_handler]
 async fn update_config(
     State(_state): State<Arc<RestState>>,
     Json(payload): Json<Value>,
@@ -446,18 +473,23 @@ async fn update_config(
 }
 
 // Webhook handlers
+#[axum::debug_handler]
 async fn list_webhooks(State(_state): State<Arc<RestState>>) -> impl IntoResponse {
     Json(serde_json::json!({ "webhooks": [] }))
 }
 
+#[axum::debug_handler]
 async fn create_webhook(
     State(_state): State<Arc<RestState>>,
     Json(payload): Json<CreateWebhookRequest>,
 ) -> impl IntoResponse {
     debug!("Create webhook: {:?}", payload);
-    Json(CreateWebhookResponse { webhook_id: Uuid::new_v4() })
+    Json(CreateWebhookResponse {
+        webhook_id: Uuid::new_v4(),
+    })
 }
 
+#[axum::debug_handler]
 async fn get_webhook(
     State(_state): State<Arc<RestState>>,
     Path(webhook_id): Path<Uuid>,
@@ -465,6 +497,7 @@ async fn get_webhook(
     Json(serde_json::json!({ "webhook_id": webhook_id }))
 }
 
+#[axum::debug_handler]
 async fn update_webhook(
     State(_state): State<Arc<RestState>>,
     Path(webhook_id): Path<Uuid>,
@@ -474,6 +507,7 @@ async fn update_webhook(
     Json(serde_json::json!({ "webhook_id": webhook_id, "updated": true }))
 }
 
+#[axum::debug_handler]
 async fn delete_webhook(
     State(_state): State<Arc<RestState>>,
     Path(webhook_id): Path<Uuid>,
@@ -482,6 +516,7 @@ async fn delete_webhook(
     StatusCode::NO_CONTENT
 }
 
+#[axum::debug_handler]
 async fn test_webhook(
     State(_state): State<Arc<RestState>>,
     Path(webhook_id): Path<Uuid>,
@@ -491,6 +526,7 @@ async fn test_webhook(
 }
 
 // Metrics
+#[axum::debug_handler]
 async fn prometheus_metrics(State(state): State<Arc<RestState>>) -> impl IntoResponse {
     let metrics = state.metrics.gather();
     Response::builder()
@@ -500,10 +536,7 @@ async fn prometheus_metrics(State(state): State<Arc<RestState>>) -> impl IntoRes
 }
 
 // WebSocket for real-time events
-async fn websocket_events(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<RestState>>,
-) -> Response {
+async fn websocket_events(ws: WebSocketUpgrade, State(state): State<Arc<RestState>>) -> Response {
     ws.on_upgrade(|socket| handle_ws_events(socket, state))
 }
 
@@ -525,7 +558,9 @@ async fn handle_ws_events(mut socket: WebSocket, state: Arc<RestState>) {
 // Shutdown signal
 async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c().await.expect("Failed to install Ctrl+C handler");
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to install Ctrl+C handler");
     };
 
     #[cfg(unix)]
@@ -572,7 +607,7 @@ pub struct TransferCallRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RecordingRequest {
-    pub format: Option<String>, // wav, mp3
+    pub format: Option<String>,    // wav, mp3
     pub direction: Option<String>, // in, out, both
 }
 
