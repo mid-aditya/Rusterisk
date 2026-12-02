@@ -9,11 +9,16 @@
 pub mod gateway;
 pub mod image;
 pub mod session;
+pub mod t30;
 pub mod udptl;
 
 pub use gateway::{FaxGateway, FaxGatewayConfig};
-pub use image::{FaxImage, ImageFormat};
+use image::{FaxImage, ImageFormat};
 pub use session::{FaxSession, FaxSessionConfig, FaxSessionId, FaxState};
+pub use t30::{
+    constants, HdlcFrame, ModulationScheme, StationRole, T30Capabilities, T30Command, T30Phase,
+    T30Session,
+};
 pub use udptl::{UdptlConfig, UdptlTransport};
 
 use dashmap::DashMap;
@@ -41,7 +46,7 @@ impl FaxEngine {
     pub async fn handle_incoming(
         &self,
         call_id: Uuid,
-        remote_addr: std::net::SocketAddr,
+        _remote_addr: std::net::SocketAddr,
         config: FaxSessionConfig,
     ) -> Result<FaxSessionId, FaxError> {
         let session_id = FaxSessionId::new();

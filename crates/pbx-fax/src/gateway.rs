@@ -1,14 +1,13 @@
 //! Fax Gateway for outbound fax transmission and SIP T.38 negotiation
 
-use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::image::{FaxImage, ImageFormat};
-use crate::session::{FaxSession, FaxSessionConfig, FaxSessionId, FaxState};
+use crate::session::{FaxSession, FaxSessionConfig, FaxSessionId};
 use crate::udptl::{UdptlConfig, UdptlEvent, UdptlTransport};
 
 /// Fax Gateway configuration
@@ -95,10 +94,12 @@ pub enum FaxGatewayEvent {
 pub struct FaxGateway {
     config: FaxGatewayConfig,
     udptl: Arc<UdptlTransport>,
+    udptl_events: Mutex<Option<mpsc::UnboundedReceiver<UdptlEvent>>>,
     job_queue: Arc<Mutex<Vec<FaxJob>>>,
     active_sessions: Arc<dashmap::DashMap<FaxSessionId, Arc<FaxSession>>>,
     event_tx: mpsc::UnboundedSender<FaxGatewayEvent>,
     worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    udptl_handler_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl FaxGateway {
@@ -106,7 +107,7 @@ impl FaxGateway {
     pub async fn new(
         config: FaxGatewayConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<FaxGatewayEvent>), std::io::Error> {
-        let (udptl, _udptl_events) = UdptlTransport::new(config.udptl.clone()).await?;
+        let (udptl, udptl_events) = UdptlTransport::new(config.udptl.clone()).await?;
         let udptl = Arc::new(udptl);
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -114,10 +115,12 @@ impl FaxGateway {
         let gateway = Self {
             config,
             udptl,
+            udptl_events: Mutex::new(Some(udptl_events)),
             job_queue: Arc::new(Mutex::new(Vec::new())),
             active_sessions: Arc::new(dashmap::DashMap::new()),
             event_tx,
             worker_handle: Mutex::new(None),
+            udptl_handler_handle: Mutex::new(None),
         };
 
         Ok((gateway, event_rx))
@@ -125,6 +128,10 @@ impl FaxGateway {
 
     /// Start the gateway worker
     pub async fn start(&self) {
+        // Start UDPTL event handler
+        self.start_udptl_handler().await;
+
+        // Start fax job worker
         let gateway = self.clone_for_worker();
         let handle = tokio::spawn(async move {
             gateway.run_worker().await;
@@ -138,7 +145,62 @@ impl FaxGateway {
         if let Some(handle) = self.worker_handle.lock().await.take() {
             handle.abort();
         }
+        if let Some(handle) = self.udptl_handler_handle.lock().await.take() {
+            handle.abort();
+        }
         info!("Fax gateway worker stopped");
+    }
+
+    /// Start the UDPTL event handler to route packets to fax sessions
+    async fn start_udptl_handler(&self) {
+        let udptl_events = self.udptl_events.lock().await.take();
+        let Some(mut udptl_events) = udptl_events else {
+            warn!("UDPTL events already taken");
+            return;
+        };
+
+        let sessions = self.active_sessions.clone();
+        let udptl = self.udptl.clone();
+
+        let handle = tokio::spawn(async move {
+            info!("UDPTL event handler started");
+            while let Some(event) = udptl_events.recv().await {
+                match event {
+                    UdptlEvent::PacketReceived {
+                        from,
+                        data,
+                        header: _,
+                    } => {
+                        // Route packet to the appropriate session based on peer address
+                        // For now, broadcast to all active sessions (in real impl, match by call/peer)
+                        for session in sessions.iter() {
+                            // Check if this session's peer matches
+                            if let Some(peer_addr) = udptl.peer_addr().await {
+                                if peer_addr == from {
+                                    if let Err(e) = session.handle_udptl_packet(&data).await {
+                                        warn!(session_id = %session.id(), error = %e, "Failed to handle UDPTL packet");
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    UdptlEvent::PeerConnected { addr } => {
+                        info!(peer = %addr, "UDPTL peer connected");
+                    }
+                    UdptlEvent::PeerDisconnected { addr } => {
+                        info!(peer = %addr, "UDPTL peer disconnected");
+                    }
+                    UdptlEvent::Error { error } => {
+                        warn!(error = %error, "UDPTL error");
+                    }
+                    _ => {}
+                }
+            }
+            info!("UDPTL event handler stopped");
+        });
+
+        *self.udptl_handler_handle.lock().await = Some(handle);
     }
 
     /// Submit an outbound fax job
@@ -219,7 +281,7 @@ impl FaxGateway {
         &self,
         call_id: Uuid,
         from: String,
-        remote_addr: std::net::SocketAddr,
+        _remote_addr: std::net::SocketAddr,
     ) -> Result<FaxSessionId, FaxGatewayError> {
         let mut config = self.config.default_session_config.clone();
         config.remote_id = from.clone();
@@ -270,7 +332,7 @@ impl FaxGateway {
                 queue.pop()
             };
 
-            if let Some(mut job) = job {
+            if let Some(job) = job {
                 let job_id = job.id;
                 if let Err(e) = self.process_job(job).await {
                     warn!(job_id = %job_id, error = %e, "Fax job failed");
@@ -385,7 +447,7 @@ impl FaxGatewayWorker {
                 queue.pop()
             };
 
-            if let Some(mut job) = job {
+            if let Some(job) = job {
                 let job_id = job.id;
                 if let Err(e) = self.process_job(job).await {
                     warn!(job_id = %job_id, error = %e, "Fax job failed");

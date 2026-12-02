@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
-use bytes::Bytes;
+use uuid::Uuid;
 
-use crate::udptl::UdptlTransport;
 use crate::image::{FaxImage, ImageFormat};
+use crate::t30::{HdlcFrame, StationRole, T30Command, T30Session};
+use crate::udptl::UdptlTransport;
 
 /// Unique fax session identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ pub struct FaxSessionConfig {
     pub page_timeout_secs: u64,  // Timeout per page
     pub total_timeout_secs: u64, // Total session timeout
     pub output_format: ImageFormat,
-    pub output_path: String,     // Directory to save received faxes
+    pub output_path: String, // Directory to save received faxes
 }
 
 impl Default for FaxSessionConfig {
@@ -102,6 +102,7 @@ pub struct FaxSession {
     start_time: Instant,
     last_activity: Arc<Mutex<Instant>>,
     stats: Arc<Mutex<FaxStats>>,
+    t30: Arc<Mutex<T30Session>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,12 +116,34 @@ pub struct FaxStats {
 
 #[derive(Debug, Clone)]
 pub enum FaxEvent {
-    SessionStarted { session_id: FaxSessionId, call_id: Uuid },
-    StateChanged { session_id: FaxSessionId, old_state: FaxState, new_state: FaxState },
-    PageReceived { session_id: FaxSessionId, page_num: u32, image: FaxImage },
-    PageSaved { session_id: FaxSessionId, page_num: u32, path: String },
-    SessionCompleted { session_id: FaxSessionId, pages: u32, path: String },
-    SessionFailed { session_id: FaxSessionId, error: String },
+    SessionStarted {
+        session_id: FaxSessionId,
+        call_id: Uuid,
+    },
+    StateChanged {
+        session_id: FaxSessionId,
+        old_state: FaxState,
+        new_state: FaxState,
+    },
+    PageReceived {
+        session_id: FaxSessionId,
+        page_num: u32,
+        image: FaxImage,
+    },
+    PageSaved {
+        session_id: FaxSessionId,
+        page_num: u32,
+        path: String,
+    },
+    SessionCompleted {
+        session_id: FaxSessionId,
+        pages: u32,
+        path: String,
+    },
+    SessionFailed {
+        session_id: FaxSessionId,
+        error: String,
+    },
 }
 
 impl FaxSession {
@@ -131,6 +154,10 @@ impl FaxSession {
         udptl: Arc<UdptlTransport>,
     ) -> Result<Self, crate::FaxError> {
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
+
+        // Determine T.30 role based on call direction (simplified: assume receiver for incoming)
+        let t30_role = StationRole::Receiver;
+        let t30_session = T30Session::new(t30_role);
 
         let session = Self {
             id,
@@ -144,6 +171,7 @@ impl FaxSession {
             start_time: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             stats: Arc::new(Mutex::new(FaxStats::default())),
+            t30: Arc::new(Mutex::new(t30_session)),
         };
 
         // Create output directory
@@ -189,14 +217,40 @@ impl FaxSession {
     }
 
     pub async fn handle_udptl_packet(&self, data: &[u8]) -> Result<(), crate::FaxError> {
-        // Handle incoming UDPTL packets (T.38 IFP packets)
-        // This would parse T.38 fax protocol packets
+        // Handle incoming UDPTL packets (T.38 IFP packets containing HDLC frames)
         *self.last_activity.lock().await = Instant::now();
 
-        // For now, just log
-        debug!(session_id = %self.id, len = data.len(), "Received UDPTL packet");
+        if data.is_empty() {
+            return Ok(());
+        }
 
-        Ok(())
+        // Decode HDLC frame from UDPTL payload
+        match HdlcFrame::decode(data) {
+            Some(frame) => {
+                debug!(session_id = %self.id, frame_len = data.len(), cmd = ?frame.command(), "Processing HDLC frame");
+
+                // Process through T.30 state machine
+                let responses = {
+                    let mut t30 = self.t30.lock().await;
+                    t30.process_hdlc(frame)
+                };
+
+                // Send response frames back via UDPTL
+                for mut resp_frame in responses {
+                    let encoded = resp_frame.encode();
+                    if let Err(e) = self.udptl.send_ifp(&encoded, 0).await {
+                        warn!(session_id = %self.id, error = %e, "Failed to send T.30 response");
+                    } else {
+                        debug!(session_id = %self.id, cmd = ?resp_frame.command(), "Sent T.30 response");
+                    }
+                }
+                Ok(())
+            }
+            None => {
+                warn!(session_id = %self.id, "Failed to decode HDLC frame");
+                Ok(())
+            }
+        }
     }
 
     pub async fn start_reception(&self) -> Result<(), crate::FaxError> {
@@ -214,67 +268,21 @@ impl FaxSession {
     }
 
     async fn receive_pages(&self) {
-        // This would be the main T.38 receive loop
-        // For now, simulate page reception
-        tokio::spawn({
-            let session = self.clone_for_task();
-            async move {
-                // Simulate receiving pages
-                for page_num in 1..=3 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-
-                    if *session.state.lock().await == FaxState::Cancelled {
-                        break;
-                    }
-
-                    session.set_state(FaxState::ReceivingPage).await;
-
-                    // Create a mock page image
-                    let image = FaxImage::new(
-                        page_num,
-                        1728, // Standard fax width
-                        2200, // Standard fax height (A4 at 200 DPI)
-                        ImageFormat::Tiff,
-                    );
-
-                    {
-                        let mut current = session.current_page.lock().await;
-                        *current = Some(image.clone());
-                    }
-
-                    let _ = session.event_tx.send(FaxEvent::PageReceived {
-                        session_id: session.id,
-                        page_num,
-                        image: image.clone(),
-                    });
-
-                    session.set_state(FaxState::ProcessingPage).await;
-
-                    // Save the page
-                    let path = session.save_page(&image, page_num).await;
-
-                    let _ = session.event_tx.send(FaxEvent::PageSaved {
-                        session_id: session.id,
-                        page_num,
-                        path: path.clone(),
-                    });
-
-                    {
-                        let mut pages = session.pages.lock().await;
-                        pages.push(image);
-                    }
-
-                    session.set_state(FaxState::Active).await;
-                }
-
-                // Complete the session
-                session.complete().await;
-            }
+        // Use real T.30 protocol for fax reception
+        let session = self.clone_for_task();
+        tokio::spawn(async move {
+            // Process incoming UDPTL packets through T.30 state machine
+            session.run_t30_reception().await;
         });
     }
 
     async fn save_page(&self, image: &FaxImage, page_num: u32) -> String {
-        let filename = format!("fax_{}_{:03}.{}", self.call_id, page_num, image.format.extension());
+        let filename = format!(
+            "fax_{}_{:03}.{}",
+            self.call_id,
+            page_num,
+            image.format.extension()
+        );
         let path = std::path::Path::new(&self.config.output_path).join(&filename);
 
         // Save based on format
@@ -307,7 +315,7 @@ impl FaxSession {
             let session_id = self.id;
             let event_tx = self.event_tx.clone();
             let page_count_clone = page_count;
-            
+
             // Use spawn_blocking since PdfDocument uses Rc<RefCell> which is not Send
             tokio::task::spawn_blocking(move || {
                 // We need to run the async save in a blocking context
@@ -370,6 +378,7 @@ impl FaxSession {
             start_time: self.start_time,
             last_activity: self.last_activity.clone(),
             stats: self.stats.clone(),
+            t30: self.t30.clone(),
         }
     }
 
@@ -390,9 +399,18 @@ struct FaxSessionTask {
     start_time: Instant,
     last_activity: Arc<Mutex<Instant>>,
     stats: Arc<Mutex<FaxStats>>,
+    t30: Arc<Mutex<T30Session>>,
 }
 
 impl FaxSessionTask {
+    pub async fn cancel(&self, reason: String) {
+        self.set_state(FaxState::Cancelled).await;
+        let _ = self.event_tx.send(FaxEvent::SessionFailed {
+            session_id: self.id,
+            error: reason,
+        });
+    }
+
     async fn set_state(&self, new_state: FaxState) {
         let old_state = *self.state.lock().await;
         if old_state != new_state {
@@ -408,7 +426,12 @@ impl FaxSessionTask {
     }
 
     async fn save_page(&self, image: &FaxImage, page_num: u32) -> String {
-        let filename = format!("fax_{}_{:03}.{}", self.call_id, page_num, image.format.extension());
+        let filename = format!(
+            "fax_{}_{:03}.{}",
+            self.call_id,
+            page_num,
+            image.format.extension()
+        );
         let path = std::path::Path::new(&self.config.output_path).join(&filename);
 
         // Save based on format
@@ -441,7 +464,7 @@ impl FaxSessionTask {
             let session_id = self.id;
             let event_tx = self.event_tx.clone();
             let page_count_clone = page_count;
-            
+
             // Use spawn_blocking since PdfDocument uses Rc<RefCell> which is not Send
             tokio::task::spawn_blocking(move || {
                 // We need to run the async save in a blocking context
@@ -482,6 +505,86 @@ impl FaxSessionTask {
         });
 
         info!(session_id = %self.id, pages = page_count, "Fax session completed");
+    }
+
+    /// Run T.30 reception loop - initializes T.30 session, packet processing happens via handle_udptl_packet
+    async fn run_t30_reception(&self) {
+        self.set_state(FaxState::Negotiating).await;
+
+        // Start T.30 session (receiver role)
+        {
+            let mut t30 = self.t30.lock().await;
+            t30.start_transmission(0); // Will be updated as pages come in
+        }
+
+        self.set_state(FaxState::Active).await;
+
+        // The actual T.30 protocol processing is event-driven via handle_udptl_packet
+        // which is called when UDPTL packets arrive from the gateway.
+        // This task just keeps the session alive and handles timeouts.
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+
+            // Check for cancellation
+            if *self.state.lock().await == FaxState::Cancelled {
+                break;
+            }
+
+            // Check for session timeout
+            let elapsed = self.last_activity.lock().await.elapsed();
+            if elapsed > Duration::from_secs(self.config.total_timeout_secs) {
+                warn!(session_id = %self.id, "Fax session timed out");
+                self.cancel("Session timeout".to_string()).await;
+                break;
+            }
+
+            // Check if T.30 session is complete
+            let is_complete = {
+                let t30 = self.t30.lock().await;
+                t30.is_complete()
+            };
+            if is_complete {
+                info!(session_id = %self.id, "T.30 session complete");
+                self.complete().await;
+                break;
+            }
+        }
+    }
+
+    /// Simulate T.30 handshake for testing
+    async fn simulate_t30_handshake(&self) {
+        let mut t30 = self.t30.lock().await;
+
+        // Phase B: Send DIS (receiver capabilities)
+        let dis_frame = HdlcFrame::new_command(T30Command::DIS, &t30.local_caps.to_bytes());
+        let responses = t30.process_hdlc(dis_frame);
+
+        // Queue responses for transmission
+        for resp in responses {
+            t30.queue_frame(resp);
+        }
+
+        // Phase B: Transmitter sends DCS (simulated)
+        if let Some(modulation) = t30.negotiated_modulation {
+            debug!(modulation = ?modulation, "T.30 modulation negotiated");
+        }
+
+        // Phase C: Training check (TCF) - simulated
+        let tcf_frame = HdlcFrame::new_command(T30Command::TCF, &[]);
+        let responses = t30.process_hdlc(tcf_frame);
+        for resp in responses {
+            t30.queue_frame(resp);
+        }
+
+        // Phase C: Transmitter sends CFR (simulated)
+        let cfr_frame = HdlcFrame::new_command(T30Command::CFR, &[]);
+        let responses = t30.process_hdlc(cfr_frame);
+        for resp in responses {
+            t30.queue_frame(resp);
+        }
+
+        debug!(phase = ?t30.phase, "T.30 handshake simulation complete");
     }
 }
 
