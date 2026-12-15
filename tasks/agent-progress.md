@@ -62,7 +62,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
   - Skenario 14–17 di-unignore → 19/20 aktif; hanya skenario 19 (anti-hijack) tersisa.
   - Test baru di `tests/basic_call_flow.rs` (5): INFO forward dengan rewrite tag, INFO content-type tak didukung → 415, PRACK tanpa RSeq → 400, UPDATE SDP invalid → 488, re-INVITE tanpa SDP → 488.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **106 passed, 0 failed, 1 ignored**; baseline `--ignored` → 0 passed, 1 failed (19).
-- [ ] **R-106** Forking, Record-Route/Route, loop detection
+- [x] **R-106** Forking, Record-Route/Route, loop detection — 2026-12-15
+  - `pbx-core::registry`: bindings per AOR (`Vec<Endpoint>`) dengan upsert per Contact; `lookup_all` (evict expired) dan `lookup` kompatibel.
+  - `handler.rs`: INVITE paralel ke semua contact (`lookup_all`) dengan Via branch + local tag + `invite_request` per fork; response 1xx diteruskan, 2xx memilih winner + set `peer_key` caller + CANCEL cabang lain (2xx/6xx), kegagalan fork non-final diabsorpsi sampai branch terakhir; `pop_own_route` loose-routing memotong hop sendiri dan mempertahankan Route berikutnya; `Max-Forwards` diturunkan tiap forward; `handle()` menolak Via milik sendiri → 482 Loop Detected dan Max-Forwards 0 → 483 Too Many Hops; Record-Route dipertahankan di request/response; CANCEL memakai `build_cancel_from_invite` per fork.
+  - Test baru `tests/forking_routing.rs` (5): fork ke 2 contact dengan tag/branch unik + Max-Forwards 69, 200 winner cancel branch lain + ACK ke winner, Record-Route dua hop di request/response, ACK dengan Route memotong own hop + Max-Forwards 4, loop 482 & 483.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-core -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **111 passed, 0 failed, 1 ignored**; baseline `--ignored` → 0 passed, 1 failed (19).
 - [ ] **R-107** Registrar expiry multi-contact
 
 Gerbang Epic 1: 20/20 skenario lolos, SIPp dasar lolos, dua softphone LAN panggilan audio dua arah.

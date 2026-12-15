@@ -40,6 +40,8 @@ struct CallLeg {
     relay: Option<Arc<RtpRelay>>,
     /// Key of the opposite leg in `dialogs`
     peer_key: String,
+    /// Forwarded INVITE for UAC legs, used to build branch CANCEL on fork loss
+    invite_request: Option<SipMessage>,
 }
 
 /// Dialog key: Call-ID + local tag (our tag for this leg)
@@ -75,6 +77,33 @@ fn dialog_response(req: &SipMessage, code: u16, reason: &str, local_tag: &str) -
 
 fn b2bua_contact(bind_addr: SocketAddr) -> String {
     format!("<sip:rusterisk@{bind_addr}>")
+}
+
+fn max_forwards(msg: &SipMessage) -> u32 {
+    msg.header("Max-Forwards")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(70)
+}
+
+fn decremented_max_forwards(msg: &SipMessage) -> String {
+    max_forwards(msg).saturating_sub(1).to_string()
+}
+
+fn build_cancel_from_invite(invite: &SipMessage) -> Option<Vec<u8>> {
+    let request_uri = invite.request_uri()?;
+    let mut cancel = SipMessage::new_request(Method::Cancel, request_uri);
+    for header in &invite.headers {
+        match header.name.to_ascii_lowercase().as_str() {
+            "content-type" | "content-length" | "contact" | "record-route" => {}
+            "cseq" => {
+                let num = header.value.split_whitespace().next()?;
+                cancel.add_header("CSeq", &format!("{num} CANCEL"));
+            }
+            _ => cancel.add_header(&header.name, &header.value),
+        }
+    }
+    cancel.set_header("Max-Forwards", "70");
+    Some(cancel.into_bytes())
 }
 
 /// Extract tag from From/To header value.
@@ -142,13 +171,14 @@ impl SipHandler {
         let Some(rtp_peer) = pbx_media::sdp_audio_addr(&msg.body) else {
             return out;
         };
-        let Some((caller_key, callee_key)) = self.find_call_leg_keys(&call_id) else {
+        let Some(caller_key) = self.find_caller_key(&call_id) else {
             return out;
         };
+        let callee_keys = self.find_callee_keys(&call_id);
+        if callee_keys.is_empty() {
+            return out;
+        }
         let Some(caller_leg) = self.dialogs.get(&caller_key).map(|leg| leg.clone()) else {
-            return out;
-        };
-        let Some(callee_leg) = self.dialogs.get(&callee_key).map(|leg| leg.clone()) else {
             return out;
         };
 
@@ -157,10 +187,11 @@ impl SipHandler {
             if from_tag.as_deref() != caller_leg.dialog.remote_tag.as_deref() {
                 return out;
             }
-            let existing = caller_leg
-                .relay
-                .clone()
-                .or_else(|| callee_leg.relay.clone());
+            let existing = caller_leg.relay.clone().or_else(|| {
+                callee_keys
+                    .iter()
+                    .find_map(|key| self.dialogs.get(key).and_then(|leg| leg.relay.clone()))
+            });
             let relay = match existing {
                 Some(relay) => relay,
                 None => match RtpRelay::bind(self.media_bind_ip).await {
@@ -171,9 +202,11 @@ impl SipHandler {
                                 leg.relay = Some(relay.clone());
                             }
                         }
-                        if let Some(mut leg) = self.dialogs.get_mut(&callee_key) {
-                            if leg.relay.is_none() {
-                                leg.relay = Some(relay.clone());
+                        for key in &callee_keys {
+                            if let Some(mut leg) = self.dialogs.get_mut(key) {
+                                if leg.relay.is_none() {
+                                    leg.relay = Some(relay.clone());
+                                }
                             }
                         }
                         relay
@@ -191,8 +224,12 @@ impl SipHandler {
                 return out;
             };
             relay.set_peer(true, rtp_peer);
+            let callee_addrs: Vec<SocketAddr> = callee_keys
+                .iter()
+                .filter_map(|key| self.dialogs.get(key).map(|leg| leg.remote_addr))
+                .collect();
             for item in &mut out {
-                if item.addr != callee_leg.remote_addr {
+                if !callee_addrs.contains(&item.addr) {
                     continue;
                 }
                 let Ok(mut fwd) = parse_message(&item.bytes) else {
@@ -203,15 +240,22 @@ impl SipHandler {
                     fwd.set_header("Content-Type", &content_type);
                     fwd.set_header("Content-Length", &fwd.body.len().to_string());
                     item.bytes = fwd.into_bytes();
-                    break;
                 }
             }
         } else {
-            let Some(relay) = caller_leg
-                .relay
-                .clone()
-                .or_else(|| callee_leg.relay.clone())
-            else {
+            let from_tag = msg.header("From").and_then(extract_tag);
+            let winning_key = from_tag
+                .as_deref()
+                .map(|tag| dialog_key(&call_id, tag))
+                .filter(|key| self.dialogs.contains_key(key));
+            let winning_relay = winning_key
+                .as_ref()
+                .and_then(|key| self.dialogs.get(key).and_then(|leg| leg.relay.clone()));
+            let Some(relay) = caller_leg.relay.clone().or(winning_relay).or_else(|| {
+                callee_keys
+                    .iter()
+                    .find_map(|key| self.dialogs.get(key).and_then(|leg| leg.relay.clone()))
+            }) else {
                 return out;
             };
             let Ok(relay_addr) = relay.caller_addr(self.advertise_ip) else {
@@ -241,20 +285,25 @@ impl SipHandler {
         out
     }
 
-    fn find_call_leg_keys(&self, call_id: &str) -> Option<(String, String)> {
+    fn find_caller_key(&self, call_id: &str) -> Option<String> {
         let prefix = format!("{call_id};");
-        let mut caller = None;
-        let mut callee = None;
-        for entry in self.dialogs.iter() {
-            if !entry.key().starts_with(&prefix) {
-                continue;
-            }
-            match entry.value().dialog.role {
-                DialogRole::Uas => caller = Some(entry.key().clone()),
-                DialogRole::Uac => callee = Some(entry.key().clone()),
-            }
-        }
-        caller.zip(callee)
+        self.dialogs
+            .iter()
+            .find(|entry| {
+                entry.key().starts_with(&prefix) && entry.value().dialog.role == DialogRole::Uas
+            })
+            .map(|entry| entry.key().clone())
+    }
+
+    fn find_callee_keys(&self, call_id: &str) -> Vec<String> {
+        let prefix = format!("{call_id};");
+        self.dialogs
+            .iter()
+            .filter(|entry| {
+                entry.key().starts_with(&prefix) && entry.value().dialog.role == DialogRole::Uac
+            })
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 
     fn find_leg_by_remote_tag(&self, call_id: &str, remote_tag: &str) -> Option<String> {
@@ -291,9 +340,40 @@ impl SipHandler {
         None
     }
 
+    fn is_looped_request(&self, msg: &SipMessage) -> bool {
+        let own = self.bind_addr.to_string();
+        msg.header_all("Via").iter().any(|via| via.contains(&own))
+    }
+
+    fn pop_own_route(&self, msg: &mut SipMessage) {
+        let Some(index) = msg
+            .headers
+            .iter()
+            .position(|header| header.name.eq_ignore_ascii_case("Route"))
+        else {
+            return;
+        };
+        let own = self.bind_addr.to_string();
+        let value = msg.headers[index].value.clone();
+        let mut routes: Vec<String> = value
+            .split(',')
+            .map(|route| route.trim().to_string())
+            .filter(|route| !route.is_empty())
+            .collect();
+        if routes.first().is_some_and(|first| first.contains(&own)) {
+            routes.remove(0);
+            if routes.is_empty() {
+                msg.headers.remove(index);
+            } else {
+                msg.headers[index].value = routes.join(", ");
+            }
+        }
+    }
+
     fn forward_request_to_peer(&self, msg: &SipMessage, peer_leg: &CallLeg) -> Outbound {
         let mut fwd = msg.clone();
-        strip_top(&mut fwd, "Route");
+        self.pop_own_route(&mut fwd);
+        fwd.set_header("Max-Forwards", &decremented_max_forwards(msg));
         if let Some(from_hdr) = msg.header("From") {
             fwd.set_header("From", &replace_tag(from_hdr, &peer_leg.dialog.local_tag));
         }
@@ -366,6 +446,18 @@ impl SipHandler {
         let Some(method) = msg.method() else {
             return Vec::new();
         };
+        if self.is_looped_request(&msg) {
+            if *method == Method::Ack {
+                return Vec::new();
+            }
+            return self.reject(&msg, peer, 482, "Loop Detected");
+        }
+        if max_forwards(&msg) == 0 {
+            if *method == Method::Ack {
+                return Vec::new();
+            }
+            return self.reject(&msg, peer, 483, "Too Many Hops");
+        }
 
         match method {
             Method::Register => self.handle_register(&msg, peer),
@@ -468,8 +560,12 @@ impl SipHandler {
             return self.handle_replaces_invite(msg, peer, call_id, replaces);
         }
 
-        let callee = match self.registry.lookup(&target) {
-            Ok(ep) => ep,
+        let callees = match self.registry.lookup_all(&target) {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => {
+                debug!(target = %target, "callee not registered");
+                return self.reject(msg, peer, 404, "Not Found");
+            }
             Err(pbx_core::CoreError::EndpointNotFound(_)) => {
                 debug!(target = %target, "callee not registered");
                 return self.reject(msg, peer, 404, "Not Found");
@@ -488,9 +584,12 @@ impl SipHandler {
             .unwrap_or(1);
 
         let caller_tag = new_local_tag();
-        let callee_tag = new_local_tag();
         let caller_key = dialog_key(call_id, &caller_tag);
-        let callee_key = dialog_key(call_id, &callee_tag);
+        let callee_tags: Vec<String> = callees.iter().map(|_| new_local_tag()).collect();
+        let first_callee_peer = callee_tags
+            .first()
+            .map(|tag| dialog_key(call_id, tag))
+            .unwrap_or_default();
 
         // Caller-facing leg (we are UAS toward the caller).
         let mut uas_dialog = Dialog::new_uas(
@@ -506,13 +605,9 @@ impl SipHandler {
         {
             uas_dialog.remote_sdp = Some(body);
         }
-        if let Some(rr) = msg.header("Record-Route") {
+        for rr in msg.header_all("Record-Route") {
             uas_dialog.route_set.push(rr.to_string());
         }
-
-        // Callee-facing leg (we are UAC toward the callee) with its own local tag.
-        let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
-        uac_dialog.target = Some(request_uri.to_string());
 
         self.dialogs.insert(
             caller_key.clone(),
@@ -520,16 +615,8 @@ impl SipHandler {
                 dialog: uas_dialog,
                 remote_addr: peer,
                 relay: None,
-                peer_key: callee_key.clone(),
-            },
-        );
-        self.dialogs.insert(
-            callee_key.clone(),
-            CallLeg {
-                dialog: uac_dialog,
-                remote_addr: callee.source,
-                relay: None,
-                peer_key: caller_key.clone(),
+                peer_key: first_callee_peer,
+                invite_request: None,
             },
         );
 
@@ -543,34 +630,51 @@ impl SipHandler {
         self.registry
             .set_call_state(call_id.to_string(), CallState::Trying);
 
-        let mut fwd = msg.clone();
-        fwd.push_header(
-            "Via",
-            &format!(
-                "SIP/2.0/UDP {};branch={};rport",
-                self.bind_addr,
-                new_branch()
-            ),
-        );
-        fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
-        fwd.set_header("Max-Forwards", "70");
-        if let Some(from_hdr) = msg.header("From") {
-            fwd.set_header("From", &replace_tag(from_hdr, &callee_tag));
-        }
-        if fwd.header("Contact").is_some() {
-            fwd.set_header("Contact", &b2bua_contact(self.bind_addr));
-        }
+        let mut out = Vec::new();
+        for (callee, callee_tag) in callees.iter().zip(callee_tags.iter()) {
+            let callee_key = dialog_key(call_id, callee_tag);
+            let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
+            uac_dialog.target = Some(request_uri.to_string());
 
-        vec![
-            Outbound {
+            let mut fwd = msg.clone();
+            self.pop_own_route(&mut fwd);
+            fwd.push_header(
+                "Via",
+                &format!(
+                    "SIP/2.0/UDP {};branch={};rport",
+                    self.bind_addr,
+                    new_branch()
+                ),
+            );
+            fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
+            fwd.set_header("Max-Forwards", &decremented_max_forwards(msg));
+            if let Some(from_hdr) = msg.header("From") {
+                fwd.set_header("From", &replace_tag(from_hdr, callee_tag));
+            }
+            if fwd.header("Contact").is_some() {
+                fwd.set_header("Contact", &b2bua_contact(self.bind_addr));
+            }
+
+            self.dialogs.insert(
+                callee_key.clone(),
+                CallLeg {
+                    dialog: uac_dialog,
+                    remote_addr: callee.source,
+                    relay: None,
+                    peer_key: caller_key.clone(),
+                    invite_request: Some(fwd.clone()),
+                },
+            );
+            out.push(Outbound {
                 bytes: fwd.into_bytes(),
                 addr: callee.source,
-            },
-            Outbound {
-                bytes: trying.into_bytes(),
-                addr: peer,
-            },
-        ]
+            });
+        }
+        out.push(Outbound {
+            bytes: trying.into_bytes(),
+            addr: peer,
+        });
+        out
     }
 
     /// Handle INVITE with Replaces header (RFC 3891) - call pickup.
@@ -788,6 +892,7 @@ impl SipHandler {
                 remote_addr: peer,
                 relay: None,
                 peer_key: callee_key.clone(),
+                invite_request: None,
             },
         );
 
@@ -809,6 +914,7 @@ impl SipHandler {
                 remote_addr: callee.source,
                 relay: None,
                 peer_key: caller_key.clone(),
+                invite_request: None,
             },
         );
 
@@ -934,12 +1040,48 @@ impl SipHandler {
         } else {
             UasEvent::SendErrorResponse(status_code)
         };
+        let other_callee_keys: Vec<String> = self
+            .find_callee_keys(call_id)
+            .into_iter()
+            .filter(|key| key != &source_key)
+            .collect();
+        let forward_response =
+            status_code < 300 || status_code >= 600 || other_callee_keys.is_empty();
+        if !forward_response {
+            self.dialogs.remove(&source_key);
+            return Vec::new();
+        }
+
+        let mut cancellations = Vec::new();
+        let should_cancel = (200..300).contains(&status_code) || status_code >= 600;
+        if should_cancel {
+            for other_key in &other_callee_keys {
+                if let Some(other_leg) = self.dialogs.get(other_key).map(|leg| leg.clone()) {
+                    if let Some(invite) = other_leg.invite_request.as_ref() {
+                        if let Some(cancel_bytes) = build_cancel_from_invite(invite) {
+                            cancellations.push(Outbound {
+                                bytes: cancel_bytes,
+                                addr: other_leg.remote_addr,
+                            });
+                        }
+                    }
+                }
+                self.dialogs.remove(other_key);
+            }
+        }
+        if (200..300).contains(&status_code) {
+            if let Some(mut caller_leg) = self.dialogs.get_mut(&peer_key) {
+                caller_leg.peer_key = source_key.clone();
+            }
+        }
         let _ = self.transition_uas(&peer_key, uas_event);
         self.registry.set_call_state(call_id.to_string(), new_state);
 
         let fwd = self.forward_response_to_peer(msg, &peer_leg);
         debug!(call_id = %call_id, status = status_code, new_state = ?new_state, "response forwarded to peer leg");
-        vec![fwd]
+        let mut out = vec![fwd];
+        out.extend(cancellations);
+        out
     }
 
     fn handle_in_dialog_request(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
@@ -1043,20 +1185,20 @@ impl SipHandler {
                         bytes: terminated.into_bytes(),
                         addr: peer,
                     });
-                    if let Some(peer_leg) = &peer_leg {
-                        let mut fwd = msg.clone();
-                        strip_top(&mut fwd, "Route");
-                        if let Some(from_hdr) = msg.header("From") {
-                            fwd.set_header(
-                                "From",
-                                &replace_tag(from_hdr, &peer_leg.dialog.local_tag),
-                            );
+                    for callee_key in self.find_callee_keys(call_id) {
+                        if let Some(callee_leg) =
+                            self.dialogs.get(&callee_key).map(|leg| leg.clone())
+                        {
+                            if let Some(invite) = callee_leg.invite_request.as_ref() {
+                                if let Some(cancel_bytes) = build_cancel_from_invite(invite) {
+                                    out.push(Outbound {
+                                        bytes: cancel_bytes,
+                                        addr: callee_leg.remote_addr,
+                                    });
+                                }
+                            }
                         }
-                        fwd.set_header("Max-Forwards", "70");
-                        out.push(Outbound {
-                            bytes: fwd.into_bytes(),
-                            addr: peer_leg.remote_addr,
-                        });
+                        self.dialogs.remove(&callee_key);
                     }
                     let _ = self.transition_uas(&source_key, UasEvent::SendErrorResponse(487));
                     self.registry
@@ -1236,6 +1378,7 @@ impl SipHandler {
                 remote_addr: target_ep.source,
                 relay: None,
                 peer_key: String::new(),
+                invite_request: None,
             },
         );
 
