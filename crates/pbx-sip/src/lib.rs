@@ -4,6 +4,7 @@
 pub mod error;
 pub mod handler;
 pub mod message;
+pub mod transaction;
 pub mod transport;
 
 pub use error::SipError;
@@ -12,4 +13,5 @@ pub use message::{
     cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
     SIP_VERSION,
 };
+pub use transaction::{Received, TickResult, TimedOut, TransactionConfig, TransactionLayer};
 pub use transport::{UdpTransport, WsTransport};

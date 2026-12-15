@@ -23,6 +23,7 @@ use crate::message::{
 };
 
 /// A datagram to emit in response to a handled message.
+#[derive(Debug, Clone)]
 pub struct Outbound {
     pub bytes: Vec<u8>,
     pub addr: SocketAddr,

@@ -42,7 +42,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
   - Skenario SIP aktif naik 6/20 → 14/20: skenario 7–13 dan 18 di-unignore.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **77 passed, 0 failed, 6 ignored**; baseline `--ignored` → 0 passed, 6 failed (14–17, 19, 20).
   - Sisa ignored dipetakan ke: R-105 (14–17 INFO/UPDATE/PRACK/re-INVITE), R-202 (19 anti-hijack), R-103 (20 display name).
-- [ ] **R-102** Transaction layer RFC 3261 + timer + retransmisi
+- [x] **R-102** Transaction layer RFC 3261 + timer + retransmisi — 2026-12-15
+  - `crates/pbx-sip/src/transaction.rs`: sans-I/O `TransactionLayer` (key Via branch + sent-by + method; server tx Trying/Proceeding/Completed/Confirmed dengan Timer G/H/I/J; client tx Timer A/B/D/E/F/K; duplikat request diabsorpsi + cached response; duplikat response diabsorpsi; `receive/send/tick/next_deadline`).
+  - Integrasi `crates/pbx-server/src/main.rs`: `tokio::select!` antara recv UDP dan deadline timer; handler dibungkus `TransactionLayer`; `Outbound` derive `Debug, Clone`; export API di `pbx-sip/lib.rs`.
+  - Tes: 7 unit test di `transaction.rs` + 2 integration test di `tests/transaction_handler.rs` (duplikat REGISTER diabsorpsi dan 200 cached dikirim ulang; retransmisi INVITE Timer A berhenti setelah 180).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip -p pbx-server --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **86 passed, 0 failed, 6 ignored**.
 - [ ] **R-103** Parser compact header/display name/multi-contact
 - [ ] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487
 - [ ] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher

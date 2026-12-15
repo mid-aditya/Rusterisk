@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
-use pbx_sip::{SipHandler, UdpTransport};
+use pbx_sip::{SipHandler, TransactionLayer, UdpTransport};
 
 mod config;
 
@@ -43,11 +43,32 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
     });
 
+    let mut transactions = TransactionLayer::new();
+
     loop {
+        let timer_deadline = transactions
+            .next_deadline()
+            .map(tokio::time::Instant::from_std);
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("graceful shutdown");
                 break;
+            }
+            _ = async move {
+                match timer_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let tick = transactions.tick(std::time::Instant::now());
+                for timed_out in tick.timed_out {
+                    debug!(?timed_out, "SIP transaction timed out");
+                }
+                for outbound in tick.outbound {
+                    if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
+                        warn!(error = %e, addr = %outbound.addr, "send failed");
+                    }
+                }
             }
             res = transport.recv() => {
                 let (data, peer) = match res {
@@ -57,7 +78,19 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                         continue;
                     }
                 };
-                for outbound in handler.handle_with_media(&data, peer).await {
+                let now = std::time::Instant::now();
+                let received = transactions.receive(&data, peer, now);
+                for outbound in received.outbound {
+                    if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
+                        warn!(error = %e, addr = %outbound.addr, "send failed");
+                    }
+                }
+                let Some(deliver) = received.deliver else {
+                    continue;
+                };
+                let handler_out = handler.handle_with_media(&deliver, peer).await;
+                let send_now = std::time::Instant::now();
+                for outbound in transactions.send(handler_out, send_now) {
                     if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
                         warn!(error = %e, addr = %outbound.addr, "send failed");
                     }
