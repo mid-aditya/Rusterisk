@@ -1,9 +1,9 @@
 //! Permanent handler-level integration scenarios for the SIP dispatcher.
 //!
-//! Scenarios 1-13, 18, and 20 exercise behavior supported by the two-leg B2BUA
-//! handler and parser. Scenarios 14-17 and 19 encode remaining intended RFC
-//! 3261 / Asterisk-compatible behavior and are marked `#[ignore]` until their
-//! owning Epic 1/2 task lands.
+//! Scenarios 1-18 and 20 exercise behavior supported by the two-leg B2BUA
+//! handler, parser, and in-dialog dispatcher. Scenario 19 encodes the
+//! remaining anti-hijack behavior and is marked `#[ignore]` until R-202
+//! lands.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -472,7 +472,6 @@ fn scenario_13_cancel_returns_200_and_487() {
 }
 
 #[test]
-#[ignore = "R-105: INFO is rejected with 501 instead of handled as DTMF"]
 fn scenario_14_info_dtmf_returns_200_and_emits_event() {
     let (handler, mut events) = setup();
     let caller = loopback(5100);
@@ -509,7 +508,6 @@ fn scenario_14_info_dtmf_returns_200_and_emits_event() {
 }
 
 #[test]
-#[ignore = "R-105: UPDATE is rejected with 501 instead of handled"]
 fn scenario_15_update_returns_200_with_sdp_answer() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -541,7 +539,6 @@ fn scenario_15_update_returns_200_with_sdp_answer() {
 }
 
 #[test]
-#[ignore = "R-105: PRACK is rejected with 501 instead of handled"]
 fn scenario_16_prack_returns_200() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -582,7 +579,6 @@ fn scenario_16_prack_returns_200() {
 }
 
 #[test]
-#[ignore = "R-105: re-INVITE hold/resume not dispatched inside established dialog"]
 fn scenario_17_reinvite_hold_returns_200_answer() {
     let (handler, _events) = setup();
     let caller = loopback(5100);

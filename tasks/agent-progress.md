@@ -57,7 +57,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
   - Test baru `crates/pbx-sip/tests/basic_call_flow.rs` (5): 183 forward dengan Require/RSeq, BYE dari callee → 200 + forward ke caller, CANCEL → 200 CANCEL + 487 CSeq INVITE + forward CANCEL, 486 → diteruskan ke caller + ACK otomatis ke callee, REGISTER compact header end-to-end.
   - Unit test tambahan di `transaction::tests` untuk auto-ACK non-2xx + absorb duplicate.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **97 passed, 0 failed, 5 ignored**; baseline `--ignored` → 0 passed, 5 failed (14–17, 19).
-- [ ] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher
+- [x] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher — 2026-12-15
+  - `crates/pbx-sip/src/handler.rs`: `handle()` merutekan INFO/UPDATE/PRACK ke `handle_in_dialog_request`; INVITE dengan dialog existing (resolve tag) dirutekan sebagai re-INVITE ke dispatcher; header `Allow` OPTIONS diperluas; REFER tetap dirutekan; handler in-dialog memakai peer leg + rewrite tag dan dialog_response ber-tag lokal.
+  - Skenario 14–17 di-unignore → 19/20 aktif; hanya skenario 19 (anti-hijack) tersisa.
+  - Test baru di `tests/basic_call_flow.rs` (5): INFO forward dengan rewrite tag, INFO content-type tak didukung → 415, PRACK tanpa RSeq → 400, UPDATE SDP invalid → 488, re-INVITE tanpa SDP → 488.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **106 passed, 0 failed, 1 ignored**; baseline `--ignored` → 0 passed, 1 failed (19).
 - [ ] **R-106** Forking, Record-Route/Route, loop detection
 - [ ] **R-107** Registrar expiry multi-contact
 

@@ -13,9 +13,9 @@ The detailed roadmap lives in [`ASTERISK_PARITY_ROADMAP.md`](ASTERISK_PARITY_ROA
 > in-memory registrar, a two-leg B2BUA handler, and an RFC 3261 UDP
 > transaction layer (matching, retransmission timers, duplicate absorption).
 > INVITE forwarding, 100/180/183/200 response routing, SDP rewrite into the
-> RTP relay, ACK/BYE/CANCEL, and REFER work. Still missing: INFO/UPDATE/PRACK
-> handling, re-INVITE dispatch, digest auth, and TCP/TLS transports — see
-> the status table and `tasks/agent-progress.md`. The
+> RTP relay, ACK/BYE/CANCEL, re-INVITE, UPDATE, PRACK, INFO DTMF, and REFER
+> work. Still missing: digest auth, and TCP/TLS transports — see the status
+> table and `tasks/agent-progress.md`. The
 > `pbx-dialplan`, `pbx-acd`, `pbx-ai-bridge`, `pbx-api`, and `pbx-fax`
 > crates exist as compiling modules, but are not wired into `pbx-server`
 > yet. 1:1 Asterisk parity is **not done** — see the status table below.
@@ -66,7 +66,7 @@ Source of truth: the current repo contents, not the target roadmap.
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; no digest auth, expiry sweep, or multi-contact yet |
-| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; INFO/UPDATE/PRACK still return 501, re-INVITE not dispatched. Handler test baseline: 15/20 active green, 5 ignored failures |
+| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth and anti-hijack still missing. Handler test baseline: 19/20 active green, 1 ignored failure (anti-hijack) |
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow; codec negotiation/transcoding/RTCP not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | module exists, full SFU not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -136,12 +136,11 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**97 passed, 0 failed, 5 ignored**. The 5 ignored tests in
-`crates/pbx-sip/tests/sip_handler_scenarios.rs` encode intended SIP behavior
-that is still broken (INFO/UPDATE/PRACK dispatch, re-INVITE, digest auth —
-see `tasks/agent-progress.md`); running them with `-- --ignored` currently
-fails 5/5. Do not describe those features as
-working until the owning Epic 1/2 tasks turn them green.
+**106 passed, 0 failed, 1 ignored**. The 1 ignored test in
+`crates/pbx-sip/tests/sip_handler_scenarios.rs` encodes the remaining
+anti-hijack re-REGISTER behavior (R-202); running it with `-- --ignored`
+currently fails 1/1. Do not describe that behavior as working until R-202
+turns it green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

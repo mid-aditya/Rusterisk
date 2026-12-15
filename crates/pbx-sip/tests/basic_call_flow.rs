@@ -282,3 +282,182 @@ fn compact_headers_register_end_to_end() {
     assert_eq!(resp.status_code(), Some(200));
     assert_eq!(resp.header("Call-ID"), Some("compact-reg"));
 }
+
+#[allow(clippy::too_many_arguments)]
+fn in_dialog_request(
+    method: &str,
+    caller: SocketAddr,
+    target: &str,
+    from_tag: &str,
+    to_tag: Option<&str>,
+    call_id: &str,
+    cseq: u32,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> Vec<u8> {
+    let to = match to_tag {
+        Some(tag) => format!("<sip:{target}@localhost>;tag={tag}"),
+        None => format!("<sip:{target}@localhost>"),
+    };
+    let mut s = format!(
+        "{method} sip:{target}@localhost SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {caller};branch={}\r\n\
+         From: <sip:alice@localhost>;tag={from_tag}\r\n\
+         To: {to}\r\n\
+         Call-ID: {call_id}\r\n\
+         CSeq: {cseq} {method}\r\n\
+         Max-Forwards: 70\r\n",
+        new_branch()
+    );
+    for (name, value) in extra {
+        s.push_str(&format!("{name}: {value}\r\n"));
+    }
+    s.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    s.push_str(body);
+    s.into_bytes()
+}
+
+#[test]
+fn info_is_forwarded_to_callee_with_rewritten_tags() {
+    let (handler, _layer) = setup();
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    let (forwarded_invite, forwarded_ok) =
+        established_call(&handler, caller, callee, "call-info-fwd");
+    let callee_local_tag =
+        parameter(forwarded_invite.header("From").expect("From"), "tag").expect("callee tag");
+    let caller_tag = parameter(forwarded_ok.header("To").expect("To"), "tag").expect("caller tag");
+    let body = "Signal=7\r\nDuration=80\r\n";
+    let info = in_dialog_request(
+        "INFO",
+        caller,
+        "bob",
+        "caller-tag",
+        Some(&caller_tag),
+        "call-info-fwd",
+        2,
+        &[("Content-Type", "application/dtmf-relay")],
+        body,
+    );
+    let out = parse_outbound(&handler.handle(&info, caller));
+    let fwd = out
+        .iter()
+        .find(|(addr, msg)| *addr == callee && msg.method() == Some(&Method::Info))
+        .map(|(_, msg)| msg)
+        .expect("INFO forwarded to callee");
+    assert_eq!(
+        parameter(fwd.header("From").expect("From"), "tag").as_deref(),
+        Some(callee_local_tag.as_str())
+    );
+    assert!(fwd.header("To").unwrap_or("").contains("tag=callee-200"));
+}
+
+#[test]
+fn info_with_unsupported_content_type_returns_415() {
+    let (handler, _layer) = setup();
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    let (_, forwarded_ok) = established_call(&handler, caller, callee, "call-info-415");
+    let caller_tag = parameter(forwarded_ok.header("To").expect("To"), "tag").expect("caller tag");
+    let info = in_dialog_request(
+        "INFO",
+        caller,
+        "bob",
+        "caller-tag",
+        Some(&caller_tag),
+        "call-info-415",
+        2,
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    let out = parse_outbound(&handler.handle(&info, caller));
+    assert!(out
+        .iter()
+        .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(415)));
+}
+
+#[test]
+fn prack_without_rseq_returns_400() {
+    let (handler, _layer) = setup();
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    let forwarded = start_invite(&handler, caller, callee, "call-prack-400");
+    let progress = response_from_request(
+        183,
+        "Session Progress",
+        &forwarded,
+        "callee-early",
+        &[("Require", "100rel"), ("RSeq", "1")],
+        "",
+    );
+    let out = parse_outbound(&handler.handle(&progress, callee));
+    let progress_resp = out
+        .iter()
+        .find(|(addr, msg)| *addr == caller && msg.status_code() == Some(183))
+        .map(|(_, msg)| msg.clone())
+        .expect("183 forwarded");
+    let caller_tag = parameter(progress_resp.header("To").expect("To"), "tag").expect("tag");
+    let prack = in_dialog_request(
+        "PRACK",
+        caller,
+        "bob",
+        "caller-tag",
+        Some(&caller_tag),
+        "call-prack-400",
+        2,
+        &[("RAck", "1 1 INVITE")],
+        "",
+    );
+    let out = parse_outbound(&handler.handle(&prack, caller));
+    assert!(out
+        .iter()
+        .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(400)));
+}
+
+#[test]
+fn update_with_invalid_sdp_returns_488() {
+    let (handler, _layer) = setup();
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    let (_, forwarded_ok) = established_call(&handler, caller, callee, "call-update-488");
+    let caller_tag = parameter(forwarded_ok.header("To").expect("To"), "tag").expect("tag");
+    let update = in_dialog_request(
+        "UPDATE",
+        caller,
+        "bob",
+        "caller-tag",
+        Some(&caller_tag),
+        "call-update-488",
+        2,
+        &[("Content-Type", "application/sdp")],
+        "v=0\r\n",
+    );
+    let out = parse_outbound(&handler.handle(&update, caller));
+    assert!(out
+        .iter()
+        .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(488)));
+}
+
+#[test]
+fn reinvite_without_sdp_returns_488() {
+    let (handler, _layer) = setup();
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    let (_, forwarded_ok) = established_call(&handler, caller, callee, "call-reinvite-488");
+    let caller_tag = parameter(forwarded_ok.header("To").expect("To"), "tag").expect("tag");
+    let reinvite = in_dialog_request(
+        "INVITE",
+        caller,
+        "bob",
+        "caller-tag",
+        Some(&caller_tag),
+        "call-reinvite-488",
+        2,
+        &[],
+        "",
+    );
+    let out = parse_outbound(&handler.handle(&reinvite, caller));
+    assert!(out
+        .iter()
+        .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(488)));
+}

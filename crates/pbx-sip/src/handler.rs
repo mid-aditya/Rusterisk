@@ -371,17 +371,36 @@ impl SipHandler {
             Method::Register => self.handle_register(&msg, peer),
             Method::Options => {
                 let mut resp = response_to(&msg, 200, "OK");
-                resp.set_header("Allow", "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER");
+                resp.set_header(
+                    "Allow",
+                    "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER, INFO, UPDATE, PRACK, REFER",
+                );
                 resp.set_header("Server", "Rusterisk/0.1");
                 vec![Outbound {
                     bytes: resp.into_bytes(),
                     addr: peer,
                 }]
             }
-            Method::Invite => self.handle_invite(&msg, peer),
-            Method::Ack | Method::Bye | Method::Cancel | Method::Refer => {
-                self.handle_in_dialog_request(&msg, peer)
+            Method::Invite => {
+                let in_dialog = msg.header("Call-ID").is_some_and(|call_id| {
+                    let from_tag = msg.header("From").and_then(extract_tag);
+                    let to_tag = msg.header("To").and_then(extract_tag);
+                    self.resolve_leg_key(call_id, from_tag.as_deref(), to_tag.as_deref())
+                        .is_some()
+                });
+                if in_dialog {
+                    self.handle_in_dialog_request(&msg, peer)
+                } else {
+                    self.handle_invite(&msg, peer)
+                }
             }
+            Method::Ack
+            | Method::Bye
+            | Method::Cancel
+            | Method::Refer
+            | Method::Info
+            | Method::Update
+            | Method::Prack => self.handle_in_dialog_request(&msg, peer),
             _ => self.reject(&msg, peer, 501, "Not Implemented"),
         }
     }
