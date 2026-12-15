@@ -9,10 +9,14 @@ The end goal: **1:1 feature parity with Asterisk (v20+, VoIP/IP subset)** — bu
 incrementally, crate by crate, compiling and tested at every step.
 The detailed roadmap lives in [`ASTERISK_PARITY_ROADMAP.md`](ASTERISK_PARITY_ROADMAP.md).
 
-> **Status:** the Phase 1–2 foundation runs (registrar + B2BUA-lite + RTP relay).
-> The `pbx-dialplan`, `pbx-acd`, `pbx-ai-bridge`, `pbx-api`, and `pbx-fax` crates
-> exist as compiling modules, but are not fully wired into `pbx-server` yet.
-> 1:1 Asterisk parity is **not done** — see the status table below.
+> **Status (verified 2026-12-15):** the server binary wires SIP UDP,
+> in-memory registrar, basic INVITE forwarding, and 100 Trying. Call
+> signaling beyond that (180/200 forwarding, ACK/BYE/CANCEL, SDP rewrite
+> into the RTP relay, INFO/UPDATE/PRACK/re-INVITE/REFER) is **not working
+> yet** — see the status table and `tasks/agent-progress.md`. The
+> `pbx-dialplan`, `pbx-acd`, `pbx-ai-bridge`, `pbx-api`, and `pbx-fax`
+> crates exist as compiling modules, but are not wired into `pbx-server`
+> yet. 1:1 Asterisk parity is **not done** — see the status table below.
 
 ## Architectural Principles
 
@@ -59,9 +63,9 @@ Source of truth: the current repo contents, not the target roadmap.
 | Area | Status | Notes |
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
-| SIP REGISTER & OPTIONS | ✅ Working | registrar in `pbx-sip` |
-| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | ✅ Working | full dialogs (REFER, PRACK, re-INVITE) not yet |
-| RTP relay + SDP rewriting between endpoints | ✅ Working | two softphones can exchange audio |
+| SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; no digest auth, expiry sweep, or multi-contact yet |
+| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | only INVITE forwarding + 100 Trying work today; 180/200 from callee are dropped, CANCEL returns 481, ACK/BYE routing wrong, INFO/UPDATE/PRACK return 501, re-INVITE/REFER not wired. Handler test baseline: 6/20 active green, 14 ignored failures |
+| RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite unit tests pass, but SIP handler does not rewrite call SDP into the relay yet |
 | WebRTC media (`str0m`) | 🟡 Partial | module exists, full SFU not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -83,13 +87,14 @@ Source of truth: the current repo contents, not the target roadmap.
 
 ## Quickstart
 
-```bash
+```powershell
 # 1. Clone & enter the folder
 git clone <this-repo> Rusterisk
 cd Rusterisk
 
 # 2. (Optional) adjust config.toml — defaults bind SIP to 0.0.0.0:5060
-#    Override the config path with: RUSTERISK_CONFIG=/path/to/config.toml
+#    Override the config path with:
+$env:RUSTERISK_CONFIG = "C:\path\to\config.toml"
 
 # 3. Verify the whole workspace compiles
 cargo check --workspace
@@ -99,8 +104,10 @@ cargo run -p pbx-server
 ```
 
 The server logs `Rusterisk SIP listening` and shuts down gracefully on `Ctrl+C`.
-Register two softphones (e.g. Linphone/Zoiper or SIP.js) against the same host,
-then call between extensions — audio flows through the RTP relay.
+Today it can answer REGISTER/OPTIONS, reject unknown extensions with 404,
+forward INVITE to a registered callee, and send 100 Trying. Do **not** expect
+a complete two-way call or audio yet; that requires the Epic 1 SIP core work
+tracked in `tasks/agent-progress.md`.
 
 ### Configuration (`config.toml`)
 
@@ -118,20 +125,40 @@ with `RUSTERISK_CONFIG`.
 
 ## Tests
 
-```bash
-cargo test -p pbx-fax                       # internal unit tests (T.30, UDPTL, image)
-cargo test -p pbx-fax --test t38_reception  # T.38 → T.30 integration scenarios (S1–S7)
-cargo check --workspace                     # verify the whole workspace
+```powershell
+cargo test --workspace --no-fail-fast          # all unit + integration tests
+cargo test -p pbx-sip --test sip_handler_scenarios
+cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
+cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
+cargo check --workspace                        # verify the whole workspace
 ```
+
+Current verified baseline: `cargo test --workspace --no-fail-fast` reports
+**68 passed, 0 failed, 14 ignored**. The 14 ignored tests in
+`crates/pbx-sip/tests/sip_handler_scenarios.rs` encode intended SIP behavior
+that is still broken (see `tasks/agent-progress.md`); running them with
+`-- --ignored` currently fails 14/14. Do not describe those features as
+working until the owning Epic 1/2 tasks turn them green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,
 panic-free `handle_udptl_packet`, UDPTL loopback, and gateway session registration.
 
-> Windows/MSVC note: `cargo test` for crates pulling in `str0m`/aws-lc
-> (`pbx-sip`, `pbx-media`, `pbx-acd`) can fail at the *link* step
-> (`link.exe exit 1120`). `cargo check`/`cargo build` still work.
-> This is a local toolchain limitation, not a code failure — don't chase it.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`,
+`cargo check --workspace`, `cargo clippy --workspace --all-targets`, and
+`cargo test --workspace --no-fail-fast` on Ubuntu and Windows.
+
+> Windows/MSVC note: native crates pulling in `aws-lc-sys` via `str0m` must be
+> compiled with MSVC `cl.exe`. If MinGW gcc is on PATH, `cc-rs` can pick it and
+> linking fails with `LNK2019`/`LNK1120`. Load the MSVC environment and point
+> `CC`/`CXX` at `cl.exe` before running tests:
+>
+> ```powershell
+> cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && set CC=cl.exe && set CXX=cl.exe && cargo test --workspace --no-fail-fast'
+> ```
+>
+> The CI workflow does the equivalent on `windows-latest` via
+> `ilammy/msvc-dev-cmd`.
 
 ## Tech Stack
 
