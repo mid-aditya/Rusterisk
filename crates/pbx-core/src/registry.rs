@@ -7,6 +7,18 @@ use crate::model::{
     Aor, CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState,
 };
 
+/// Normalize a Contact header value to its URI identity so `<sip:u@h>;expires=60`
+/// and `<sip:u@h>;expires=120` refer to the same binding.
+fn contact_identity(contact: &str) -> String {
+    let trimmed = contact.trim();
+    if let Some(start) = trimmed.find('<') {
+        let after = &trimmed[start + 1..];
+        let end = after.find('>').unwrap_or(after.len());
+        return after[..end].trim().to_string();
+    }
+    trimmed.split(';').next().unwrap_or("").trim().to_string()
+}
+
 /// Presence/registrar store and call-event publisher.
 ///
 /// Backed by `DashMap` (lock-free reads) for the endpoint table and a
@@ -41,9 +53,12 @@ impl Registry {
     pub fn register(&self, endpoint: Endpoint) -> Result<(), CoreError> {
         let _ = self.tx.send(Event::EndpointRegistered(endpoint.clone()));
         let aor = endpoint.aor.clone();
-        let contact = endpoint.contact.trim().to_string();
+        let identity = contact_identity(&endpoint.contact);
         let mut bindings = self.endpoints.entry(aor).or_default();
-        if let Some(existing) = bindings.iter_mut().find(|ep| ep.contact.trim() == contact) {
+        if let Some(existing) = bindings
+            .iter_mut()
+            .find(|ep| contact_identity(&ep.contact) == identity)
+        {
             *existing = endpoint;
         } else {
             bindings.push(endpoint);
@@ -60,6 +75,55 @@ impl Registry {
             let _ = self.tx.send(Event::EndpointUnregistered {
                 aor: aor.to_string(),
             });
+        }
+        removed
+    }
+
+    /// Remove a single contact binding (`Expires: 0` for that Contact).
+    pub fn unregister_contact(&self, aor: &str, contact: &str) -> Option<Endpoint> {
+        let identity = contact_identity(contact);
+        let mut removed = None;
+        let mut empty = false;
+        if let Some(mut bindings) = self.endpoints.get_mut(aor) {
+            if let Some(index) = bindings
+                .iter()
+                .position(|ep| contact_identity(&ep.contact) == identity)
+            {
+                removed = Some(bindings.remove(index));
+            }
+            empty = bindings.is_empty();
+        }
+        if empty {
+            self.endpoints.remove(aor);
+        }
+        if removed.is_some() && empty {
+            let _ = self.tx.send(Event::EndpointUnregistered {
+                aor: aor.to_string(),
+            });
+        }
+        removed
+    }
+
+    /// Evict expired contacts across all AORs; returns the number removed.
+    pub fn sweep_expired(&self) -> usize {
+        let mut removed = 0;
+        let aors: Vec<Aor> = self
+            .endpoints
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for aor in aors {
+            let mut empty = false;
+            if let Some(mut bindings) = self.endpoints.get_mut(&aor) {
+                let before = bindings.len();
+                bindings.retain(|ep| !ep.is_expired());
+                removed += before - bindings.len();
+                empty = bindings.is_empty();
+            }
+            if empty {
+                self.endpoints.remove(&aor);
+                let _ = self.tx.send(Event::EndpointUnregistered { aor });
+            }
         }
         removed
     }
@@ -139,5 +203,132 @@ impl Registry {
     /// Send an event on the event bus.
     pub fn send_event(&self, event: Event) {
         let _ = self.tx.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Transport;
+    use std::net::SocketAddr;
+    use std::time::{Duration, SystemTime};
+
+    fn sock(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn endpoint(aor: &str, contact: &str, port: u16, expires: u32, age_secs: u64) -> Endpoint {
+        Endpoint {
+            aor: aor.to_string(),
+            contact: contact.to_string(),
+            transport: Transport::Udp,
+            source: sock(port),
+            expires,
+            registered_at: SystemTime::now() - Duration::from_secs(age_secs),
+        }
+    }
+
+    #[test]
+    fn contact_identity_ignores_display_and_parameters() {
+        assert_eq!(
+            contact_identity("\"Bob\" <sip:bob@host>;expires=60"),
+            "sip:bob@host"
+        );
+        assert_eq!(
+            contact_identity("sip:bob@host;transport=udp;expires=120"),
+            "sip:bob@host"
+        );
+    }
+
+    #[test]
+    fn sweep_expired_removes_only_expired_contacts() {
+        let (registry, _events) = Registry::new();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5200>;expires=60",
+                5200,
+                60,
+                0,
+            ))
+            .unwrap();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5300>;expires=60",
+                5300,
+                60,
+                120,
+            ))
+            .unwrap();
+
+        assert_eq!(registry.sweep_expired(), 1);
+        let live = registry.lookup_all("bob").expect("remaining binding");
+        assert_eq!(live.len(), 1);
+        assert!(live[0].contact.contains("5200"));
+        assert_eq!(registry.sweep_expired(), 0);
+    }
+
+    #[test]
+    fn unregister_contact_removes_only_matching_binding() {
+        let (registry, _events) = Registry::new();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5200>;expires=60",
+                5200,
+                60,
+                0,
+            ))
+            .unwrap();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5300>;expires=60",
+                5300,
+                60,
+                0,
+            ))
+            .unwrap();
+
+        let removed = registry
+            .unregister_contact("bob", "<sip:bob@127.0.0.1:5200>;expires=0")
+            .expect("contact removed");
+        assert_eq!(removed.source, sock(5200));
+        let live = registry.lookup_all("bob").expect("one binding remains");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].source, sock(5300));
+
+        assert!(registry
+            .unregister_contact("bob", "<sip:bob@127.0.0.1:5300>")
+            .is_some());
+        assert!(registry.lookup_all("bob").is_err());
+    }
+
+    #[test]
+    fn registering_same_contact_uri_refreshes_in_place() {
+        let (registry, _events) = Registry::new();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5200>;expires=60",
+                5200,
+                60,
+                0,
+            ))
+            .unwrap();
+        registry
+            .register(endpoint(
+                "bob",
+                "<sip:bob@127.0.0.1:5200>;expires=120",
+                5300,
+                120,
+                0,
+            ))
+            .unwrap();
+        let live = registry.lookup_all("bob").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].source, sock(5300));
+        assert_eq!(live[0].expires, 120);
     }
 }

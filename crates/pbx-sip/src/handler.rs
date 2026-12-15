@@ -18,7 +18,7 @@ use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
 
 use crate::message::{
-    cseq_method, new_branch, parse_message, response_to, uri_user, Method, SipMessage,
+    cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     DEFAULT_EXPIRES,
 };
 
@@ -505,37 +505,80 @@ impl SipHandler {
             return self.reject(msg, peer, 400, "Bad Request");
         };
 
-        let contact = msg.header("Contact").unwrap_or("").to_string();
-        let expires = msg
+        let contacts: Vec<String> = msg
+            .header_all("Contact")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let header_expires = msg
             .header("Expires")
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(DEFAULT_EXPIRES);
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        let default_expires = header_expires.unwrap_or(DEFAULT_EXPIRES);
 
         let mut resp = response_to(msg, 200, "OK");
         resp.set_header("Server", "Rusterisk/0.1");
 
-        if expires == 0 {
-            self.registry.unregister(&aor);
-            resp.set_header("Expires", "0");
-            debug!(aor = %aor, "endpoint unregistered");
-        } else {
+        if contacts.is_empty() {
+            if default_expires == 0 {
+                self.registry.unregister(&aor);
+                resp.set_header("Expires", "0");
+                debug!(aor = %aor, "endpoint unregistered");
+            } else {
+                resp.set_header("Expires", &default_expires.to_string());
+            }
+            return vec![Outbound {
+                bytes: resp.into_bytes(),
+                addr: peer,
+            }];
+        }
+
+        let mut any_active = false;
+        let mut any_deactivated = false;
+        let mut first_active_expires = None;
+        for contact in contacts {
+            let contact_expires = parameter(&contact, "expires")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(default_expires);
+            if contact_expires == 0 {
+                self.registry.unregister_contact(&aor, &contact);
+                any_deactivated = true;
+                continue;
+            }
+            any_active = true;
             let endpoint = Endpoint {
                 aor: aor.clone(),
-                contact,
+                contact: contact.clone(),
                 transport: Transport::Udp,
                 source: peer,
-                expires,
+                expires: contact_expires,
                 registered_at: std::time::SystemTime::now(),
             };
             if let Err(e) = self.registry.register(endpoint) {
                 warn!(error = %e, aor = %aor, "register failed");
                 return self.reject(msg, peer, 500, "Server Internal Error");
             }
-            resp.set_header("Expires", &expires.to_string());
-            if let Some(c) = msg.header("Contact") {
-                resp.set_header("Contact", c);
+            let echoed = if parameter(&contact, "expires").is_some() {
+                contact
+            } else {
+                format!("{contact};expires={contact_expires}")
+            };
+            resp.add_header("Contact", &echoed);
+            if first_active_expires.is_none() {
+                first_active_expires = Some(contact_expires);
             }
-            debug!(aor = %aor, expires, "endpoint registered");
+            debug!(aor = %aor, expires = contact_expires, "endpoint registered");
+        }
+
+        if !any_active && any_deactivated {
+            resp.set_header("Expires", "0");
+        } else if any_active {
+            let response_expires = match header_expires {
+                Some(value) if value > 0 => value,
+                _ => first_active_expires.unwrap_or(DEFAULT_EXPIRES),
+            };
+            resp.set_header("Expires", &response_expires.to_string());
+        } else {
+            resp.set_header("Expires", "0");
         }
 
         vec![Outbound {
