@@ -65,3 +65,17 @@ impl Default for Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn example_config_parses() {
+        let text = include_str!("../../../config.toml.example");
+        let config: Config = toml::from_str(text).expect("config.toml.example must parse");
+        assert_eq!(config.sip.bind, "0.0.0.0:5060");
+        assert_eq!(config.media.bind, "0.0.0.0");
+        assert_eq!(config.media.advertise_ip, "127.0.0.1");
+    }
+}

@@ -27,9 +27,13 @@ Jalankan dari environment MSVC (`vcvars64.bat`) dengan `CC=cl.exe` dan `CXX=cl.e
 - [x] **R-004** Koreksi status README — 2026-12-15
   - `README.md`: hapus klaim dua softphone audio dua arah; tandai SIP REGISTER/OPTIONS dan INVITE/ACK/BYE/CANCEL serta RTP relay/SDP rewrite sebagai 🟡 Partial sesuai baseline (6/20 aktif, 14 ignored); quickstart tidak lagi menjanjikan panggilan audio; tambah baseline tes terverifikasi, catatan CI, dan instruksi MSVC PowerShell.
   - Verifikasi: `cargo test --workspace --no-fail-fast` → 68 passed, 0 failed, 14 ignored; `cargo fmt --all -- --check` exit 0; grep memastikan klaim lama ("two softphones can exchange audio", "✅ Working" pada baris INVITE/RTP) sudah hilang.
-- [ ] **R-005** config.toml.example, LICENSE, Dockerfile
+- [x] **R-005** config.toml.example, LICENSE, Dockerfile — 2026-12-15
+  - Tambah `config.toml.example` (schema SIP/media + komentar), `LICENSE` + `LICENSE-MIT` + `LICENSE-APACHE` (dual license sesuai `Cargo.toml`), `Dockerfile` multi-stage (builder `rust:1-bookworm`, runtime `debian:bookworm-slim`, non-root user, `STOPSIGNAL SIGINT`), dan `.dockerignore`.
+  - Tambah test `config::tests::example_config_parses` di `crates/pbx-server/src/config.rs`.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test --workspace --no-fail-fast` → 69 passed, 0 failed, 14 ignored.
+  - Catatan: `docker build` belum bisa dijalankan di mesin ini (Docker tidak terpasang).
 
-Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remote menunggu push. Unit test lolos.)
+Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remote menunggu push. Semua unit/integration test aktif lolos: 69 passed, 0 failed, 14 ignored.)
 
 ## Epic 1 — SIP Core
 

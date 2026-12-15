@@ -134,7 +134,7 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**68 passed, 0 failed, 14 ignored**. The 14 ignored tests in
+**69 passed, 0 failed, 14 ignored**. The 14 ignored tests in
 `crates/pbx-sip/tests/sip_handler_scenarios.rs` encode intended SIP behavior
 that is still broken (see `tasks/agent-progress.md`); running them with
 `-- --ignored` currently fails 14/14. Do not describe those features as
@@ -192,7 +192,7 @@ Work proceeds crate by crate, one task per commit, confirmed before moving to th
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](https://www.apache.org/licenses/LICENSE-2.0))
-- MIT license ([LICENSE-MIT](https://opensource.org/licenses/MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 as declared in the workspace `Cargo.toml`.

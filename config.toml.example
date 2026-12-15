@@ -1,0 +1,14 @@
+# Rusterisk example configuration.
+# Copy this file to config.toml, or point RUSTERISK_CONFIG at it:
+#   PowerShell: $env:RUSTERISK_CONFIG = "C:\path\to\config.toml.example"
+# Without a config file the built-in defaults below are used.
+
+[sip]
+# SIP UDP listen address.
+bind = "0.0.0.0:5060"
+
+[media]
+# Local IP used to bind RTP relay sockets.
+bind = "0.0.0.0"
+# IP written into SDP when advertising the RTP relay (set to your reachable/public IP).
+advertise_ip = "127.0.0.1"

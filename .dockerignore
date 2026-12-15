@@ -1,0 +1,12 @@
+target/
+.git/
+.github/
+.commandcode/
+tasks/
+config.toml
+.flyenv
+*.exe
+*.dll
+*.pdb
+build_output.txt
+cargo_check_output.txt
