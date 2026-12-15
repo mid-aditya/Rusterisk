@@ -77,7 +77,11 @@ Gerbang Epic 1: 20/20 skenario lolos, SIPp dasar lolos, dua softphone LAN panggi
 
 ## Epic 2 — Auth/Trunk
 
-- [ ] **R-201** Model endpoint/AOR/auth/identify
+- [x] **R-201** Model endpoint/AOR/auth/identify — 2026-12-15
+  - Rename binding `Endpoint` → `ContactBinding` dan alias `Aor` → `AorId` di `pbx-core`; update `registry`, `events`, `handler` (`pbx-sip`) mengikuti tipe baru.
+  - Modul baru `crates/pbx-core/src/accounts.rs`: `Endpoint` (aors/auths/transport/context/caller_id), `Aor` (endpoint/max_contacts/remove_existing/qualify_frequency), `Auth` (username/password/realm/scheme), `AuthScheme` (MD5/SHA-256/SHA-512-256 + token parser), `Identify` (IP exact atau CIDR IPv4/IPv6 + port + transport matcher), `EndpointStore` (validasi add, lookup endpoint/aor/auth/identify, `endpoint_for_aor`, `auths_for_endpoint`, `auth_for_username`, `identify_endpoint`); serde derives + `CoreError::InvalidConfig`.
+  - Tes: 4 unit test `accounts::tests` (auth scheme parse/default, identify CIDR/port/transport, store AOR→endpoint+auth, identify resolution).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-core -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **122 passed, 0 failed, 1 ignored**.
 - [ ] **R-202** Digest auth MD5+SHA-256 REGISTER/INVITE
 - [ ] **R-203** Tes anti-bajak
 - [ ] **R-204** Rate limit/ACL/fail2ban

@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Address-of-record key. Phase 1 keys on the user part only (e.g. `alice`).
@@ -8,12 +9,12 @@ use uuid::Uuid;
 /// ponytail: single-domain, user-only routing. Upgrade path: full
 /// `sip:user@host` URI keying with domain/Host awareness when multi-domain
 /// routing is needed.
-pub type Aor = String;
+pub type AorId = String;
 
 /// SIP Call-ID string.
 pub type CallId = String;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Transport {
     Udp,
     Tcp,
@@ -32,11 +33,11 @@ impl Transport {
     }
 }
 
-/// A registered SIP endpoint (device/softphone).
+/// A registered contact binding (device/softphone) under an AOR.
 #[derive(Debug, Clone)]
-pub struct Endpoint {
+pub struct ContactBinding {
     /// User part registered (e.g. `alice`).
-    pub aor: Aor,
+    pub aor: AorId,
     /// Raw `Contact` header value from `REGISTER`.
     pub contact: String,
     pub transport: Transport,
@@ -48,7 +49,7 @@ pub struct Endpoint {
     pub registered_at: SystemTime,
 }
 
-impl Endpoint {
+impl ContactBinding {
     pub fn expires_at(&self) -> SystemTime {
         self.registered_at + Duration::from_secs(u64::from(self.expires))
     }
@@ -304,13 +305,13 @@ impl From<DialogError> for crate::error::CoreError {
 pub struct CallSession {
     pub id: Uuid,
     pub call_id: CallId,
-    pub from: Aor,
-    pub to: Aor,
+    pub from: AorId,
+    pub to: AorId,
     pub state: CallState,
 }
 
 impl CallSession {
-    pub fn new(call_id: CallId, from: Aor, to: Aor) -> Self {
+    pub fn new(call_id: CallId, from: AorId, to: AorId) -> Self {
         Self {
             id: Uuid::now_v7(),
             call_id,

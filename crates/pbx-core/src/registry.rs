@@ -4,7 +4,7 @@ use tokio::sync::broadcast;
 use crate::error::CoreError;
 use crate::events::Event;
 use crate::model::{
-    Aor, CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState,
+    AorId, CallId, CallSession, CallState, ContactBinding, Subscription, SubscriptionState,
 };
 
 /// Normalize a Contact header value to its URI identity so `<sip:u@h>;expires=60`
@@ -25,7 +25,7 @@ fn contact_identity(contact: &str) -> String {
 /// `tokio::sync::broadcast` channel for the event bus, so no `Mutex`/`RwLock`
 /// is ever held across an `.await`.
 pub struct Registry {
-    endpoints: DashMap<Aor, Vec<Endpoint>>,
+    endpoints: DashMap<AorId, Vec<ContactBinding>>,
     /// Active subscriptions, keyed by Call-ID + local tag
     subscriptions: DashMap<String, Subscription>,
     tx: broadcast::Sender<Event>,
@@ -50,7 +50,7 @@ impl Registry {
 
     /// Insert/replace a registration. Contacts are upserted per contact URI so
     /// one AOR can hold multiple bindings (parallel forking).
-    pub fn register(&self, endpoint: Endpoint) -> Result<(), CoreError> {
+    pub fn register(&self, endpoint: ContactBinding) -> Result<(), CoreError> {
         let _ = self.tx.send(Event::EndpointRegistered(endpoint.clone()));
         let aor = endpoint.aor.clone();
         let identity = contact_identity(&endpoint.contact);
@@ -66,7 +66,7 @@ impl Registry {
         Ok(())
     }
 
-    pub fn unregister(&self, aor: &str) -> Option<Endpoint> {
+    pub fn unregister(&self, aor: &str) -> Option<ContactBinding> {
         let removed = self
             .endpoints
             .remove(aor)
@@ -80,7 +80,7 @@ impl Registry {
     }
 
     /// Remove a single contact binding (`Expires: 0` for that Contact).
-    pub fn unregister_contact(&self, aor: &str, contact: &str) -> Option<Endpoint> {
+    pub fn unregister_contact(&self, aor: &str, contact: &str) -> Option<ContactBinding> {
         let identity = contact_identity(contact);
         let mut removed = None;
         let mut empty = false;
@@ -107,7 +107,7 @@ impl Registry {
     /// Evict expired contacts across all AORs; returns the number removed.
     pub fn sweep_expired(&self) -> usize {
         let mut removed = 0;
-        let aors: Vec<Aor> = self
+        let aors: Vec<AorId> = self
             .endpoints
             .iter()
             .map(|entry| entry.key().clone())
@@ -129,7 +129,7 @@ impl Registry {
     }
 
     /// Return all non-expired bindings for an AOR, evicting expired contacts.
-    pub fn lookup_all(&self, aor: &str) -> Result<Vec<Endpoint>, CoreError> {
+    pub fn lookup_all(&self, aor: &str) -> Result<Vec<ContactBinding>, CoreError> {
         let mut empty = false;
         let result = if let Some(mut bindings) = self.endpoints.get_mut(aor) {
             bindings.retain(|ep| !ep.is_expired());
@@ -151,7 +151,7 @@ impl Registry {
     }
 
     /// Lookup the first live binding for an AOR.
-    pub fn lookup(&self, aor: &str) -> Result<Endpoint, CoreError> {
+    pub fn lookup(&self, aor: &str) -> Result<ContactBinding, CoreError> {
         self.lookup_all(aor)?
             .into_iter()
             .next()
@@ -217,8 +217,14 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    fn endpoint(aor: &str, contact: &str, port: u16, expires: u32, age_secs: u64) -> Endpoint {
-        Endpoint {
+    fn endpoint(
+        aor: &str,
+        contact: &str,
+        port: u16,
+        expires: u32,
+        age_secs: u64,
+    ) -> ContactBinding {
+        ContactBinding {
             aor: aor.to_string(),
             contact: contact.to_string(),
             transport: Transport::Udp,

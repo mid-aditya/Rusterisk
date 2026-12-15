@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use fastrand;
 use pbx_core::events::Event;
 use pbx_core::model::{
-    CallSession, CallState, Dialog, DialogRole, Endpoint, Transport, UacEvent, UasEvent,
+    CallSession, CallState, ContactBinding, Dialog, DialogRole, Transport, UacEvent, UasEvent,
 };
 use pbx_core::registry::Registry;
 use pbx_media::{rewrite_sdp, RtpRelay};
@@ -545,7 +545,7 @@ impl SipHandler {
                 continue;
             }
             any_active = true;
-            let endpoint = Endpoint {
+            let endpoint = ContactBinding {
                 aor: aor.clone(),
                 contact: contact.clone(),
                 transport: Transport::Udp,

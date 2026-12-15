@@ -1,10 +1,12 @@
-use crate::model::{CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState};
+use crate::model::{
+    CallId, CallSession, CallState, ContactBinding, Subscription, SubscriptionState,
+};
 
 /// Events emitted on the core event bus. Sent best-effort; a missing subscriber
 /// is never an error.
 #[derive(Debug, Clone)]
 pub enum Event {
-    EndpointRegistered(Endpoint),
+    EndpointRegistered(ContactBinding),
     EndpointUnregistered {
         aor: String,
     },
