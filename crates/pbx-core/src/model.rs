@@ -124,7 +124,12 @@ impl Dialog {
     }
 
     /// Create a new UAS dialog (inbound INVITE).
-    pub fn new_uas(call_id: CallId, remote_tag: String, remote_cseq: u32, local_tag: String) -> Self {
+    pub fn new_uas(
+        call_id: CallId,
+        remote_tag: String,
+        remote_cseq: u32,
+        local_tag: String,
+    ) -> Self {
         Self {
             call_id,
             local_tag,
@@ -148,7 +153,11 @@ impl Dialog {
         let new_state = match (self.state, event) {
             // Trying/Proceeding -> Proceeding/Ringing on 1xx
             (Trying | Proceeding, Provisional(code)) if code < 200 => {
-                if code == 180 { Ringing } else { Proceeding }
+                if code == 180 {
+                    Ringing
+                } else {
+                    Proceeding
+                }
             }
             // Ringing -> Ringing on additional 180 (idempotent)
             (Ringing, Provisional(180)) => Ringing,
@@ -178,7 +187,11 @@ impl Dialog {
         let new_state = match (self.state, event) {
             // Trying/Proceeding -> Proceeding/Ringing on sending 1xx
             (Trying | Proceeding, SendProvisional(code)) if code < 200 => {
-                if code == 180 { Ringing } else { Proceeding }
+                if code == 180 {
+                    Ringing
+                } else {
+                    Proceeding
+                }
             }
             // Ringing -> Ringing on additional 180 (idempotent)
             (Ringing, SendProvisional(180)) => Ringing,
@@ -226,11 +239,11 @@ impl Dialog {
 /// Events that trigger UAC dialog state transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UacEvent {
-    Provisional(u16),  // 1xx response received
-    Success,           // 2xx response received
+    Provisional(u16),   // 1xx response received
+    Success,            // 2xx response received
     ErrorResponse(u16), // 3xx-6xx response received
-    ByeSent,           // Local BYE sent
-    ByeReceived,       // Remote BYE received
+    ByeSent,            // Local BYE sent
+    ByeReceived,        // Remote BYE received
 }
 
 /// Events that trigger UAS dialog state transitions.
@@ -260,7 +273,7 @@ pub struct Subscription {
     pub call_id: CallId,
     pub local_tag: String,
     pub remote_tag: String,
-    pub event: String,        // e.g., "refer"
+    pub event: String, // e.g., "refer"
     pub state: SubscriptionState,
     pub expires: u32,
     pub remote_contact: String,

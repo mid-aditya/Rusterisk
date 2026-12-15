@@ -29,7 +29,12 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
-    let handler = Arc::new(SipHandler::new(registry, local, media_bind_ip, advertise_ip));
+    let handler = Arc::new(SipHandler::new(
+        registry,
+        local,
+        media_bind_ip,
+        advertise_ip,
+    ));
 
     // Log core events (registrations, call lifecycle) on the event bus.
     tokio::spawn(async move {

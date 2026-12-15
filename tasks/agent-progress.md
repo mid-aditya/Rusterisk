@@ -1,0 +1,164 @@
+# Rusterisk Agent Progress
+
+Sumber kebenaran progress task R-001 s.d. R-1207.
+Update terakhir: 2026-12-15
+
+## Catatan Lingkungan Tes (Windows)
+
+Linker test gagal jika `aws-lc-sys` ter-build dengan MinGW gcc dari PATH.
+Jalankan dari environment MSVC (`vcvars64.bat`) dengan `CC=cl.exe` dan `CXX=cl.exe`.
+
+## Epic 0 — Fondasi
+
+- [x] **R-001** Perbaiki unit test gagal (CDR, mu-law, VAD) — 2026-12-15
+  - Fix: `CdrBatch` index buffer pakai `call_id`; μ-law encode/decode pakai bias `0x84` + invert bit standar G.711; sinyal speech test VAD tidak lagi ter-truncate `as i16` sebelum dikali amplitudo.
+  - Bukti: `cargo test --workspace --no-fail-fast` → 62 passed, 0 failed (pbx-acd 13, pbx-ai-bridge 11, pbx-api 1, pbx-dialplan 5, pbx-fax 14+7, pbx-media 6, pbx-sip 5).
+- [x] **R-002** Integration test 20 skenario handler SIP permanen — 2026-12-15
+  - File: `crates/pbx-sip/tests/sip_handler_scenarios.rs` (20 skenario).
+  - Aktif hijau (6/20): REGISTER 200 + Contact, Expires 0 unregister, OPTIONS 200 + Allow, INVITE unknown 404, INVITE known 100 Trying, INVITE diteruskan ke callee.
+  - `#[ignore]` baseline merah (14/20, dipetakan ke task perbaikan): 180/200 forward (R-101), rewrite SDP offer/answer (R-101/R-401), ACK/BYE/CANCEL (R-104), INFO/UPDATE/PRACK/re-INVITE/REFER (R-105), re-REGISTER dari alamat lain wajib ditolak (R-202), display name AOR (R-103).
+  - Bukti: `cargo test -p pbx-sip --test sip_handler_scenarios` → **6 passed; 0 failed; 14 ignored**. Baseline `-- --ignored` → **0 passed; 14 failed** (sesuai kondisi awal). `cargo test --workspace --no-fail-fast` → **68 passed; 0 failed; 14 ignored** (62 sebelumnya + 6 aktif baru).
+- [x] **R-003** CI check/test/clippy/fmt Linux+Windows — 2026-12-15
+  - Workflow: `.github/workflows/ci.yml` — matrix `ubuntu-latest` + `windows-latest`, Rust stable + `rustfmt`/`clippy`, cache, `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets`, `cargo test --workspace --no-fail-fast`. Windows menyiapkan MSVC via `ilammy/msvc-dev-cmd@v1` + `CC=cl.exe`/`CXX=cl.exe` (menghindari jebakan MinGW gcc di PATH).
+  - Repo diformat dengan `cargo fmt --all` (14 file, perubahan mekanis) agar gerbang fmt hijau.
+  - Verifikasi lokal: `cargo fmt --all -- --check` exit 0; `cargo check --workspace` exit 0; `cargo clippy --workspace --all-targets` exit 0 (170 warning, tanpa error); `cargo test --workspace --no-fail-fast` 68 passed, 0 failed, 14 ignored.
+  - Catatan: run GitHub Actions remote belum diverifikasi karena perubahan belum di-commit/push.
+
+- [ ] **R-004** Koreksi status README
+- [ ] **R-005** config.toml.example, LICENSE, Dockerfile
+
+Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remote menunggu push. Unit test lolos.)
+
+## Epic 1 — SIP Core
+
+- [ ] **R-101** Desain ulang dialog B2BUA dua leg terpisah
+- [ ] **R-102** Transaction layer RFC 3261 + timer + retransmisi
+- [ ] **R-103** Parser compact header/display name/multi-contact
+- [ ] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487
+- [ ] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher
+- [ ] **R-106** Forking, Record-Route/Route, loop detection
+- [ ] **R-107** Registrar expiry multi-contact
+
+Gerbang Epic 1: 20/20 skenario lolos, SIPp dasar lolos, dua softphone LAN panggilan audio dua arah.
+
+## Epic 2 — Auth/Trunk
+
+- [ ] **R-201** Model endpoint/AOR/auth/identify
+- [ ] **R-202** Digest auth MD5+SHA-256 REGISTER/INVITE
+- [ ] **R-203** Tes anti-bajak
+- [ ] **R-204** Rate limit/ACL/fail2ban
+- [ ] **R-205** Trunk masuk/keluar, caller ID, failover, batas CPS/konkurensi
+
+Gerbang Epic 2: trunk sungguhan masuk+keluar berhasil, anti-bajak hijau.
+
+## Epic 3 — Transport/NAT
+
+- [ ] **R-301** TCP+TLS+ACME
+- [ ] **R-302** WS/WSS + WebRTC str0m ter-wire
+- [ ] **R-303** NAT rport/symmetric RTP/STUN/TURN
+- [ ] **R-304** SRTP SDES + DTLS-SRTP
+
+Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.
+
+## Epic 4 — Media
+
+- [ ] **R-401** SDP multi m-line + rewrite relay + RTCP
+- [ ] **R-402** Codec PCMU/PCMA/Opus/G.722 + transcoding
+- [ ] **R-403** DTMF 4733/INFO/in-band
+- [ ] **R-404** Jitter buffer + PLC
+- [ ] **R-405** IVR Playback/Background + MoH
+- [ ] **R-406** Recording
+- [ ] **R-407** Conference bridge audio
+
+Gerbang Epic 4: Opus-PCMU transcode bersih, IVR DTMF jalan, recording terputar, konferensi 3 pihak jalan.
+
+## Epic 5 — Routing/Kontrol
+
+- [ ] **R-501** Wire dialplan
+- [ ] **R-502** HTTP Router webhook
+- [ ] **R-503** WebSocket control originate/bridge/transfer/hold/play/record
+- [ ] **R-504** Wire ACD dasar
+- [ ] **R-505** Webhook event/CDR retry+HMAC
+
+Gerbang Epic 5: routing webhook dipatuhi, queue dua agen bergantian benar.
+
+## Epic 6 — Persistence/Operasional (penutup L1)
+
+- [ ] **R-601** SQLite+PostgreSQL endpoint/CDR/CEL/recording
+- [ ] **R-602** Web console RBAC + WebRTC phone
+- [ ] **R-603** Prometheus/OpenTelemetry/log JSON
+- [ ] **R-604** Docker + binary release Linux/Windows
+- [ ] **R-605** Dokumentasi + backup/restore
+
+Gerbang L1: Docker dari nol sampai panggilan pertama < 15 menit hanya mengikuti dokumentasi.
+
+## Epic 7 — AI/Analitik
+
+- [ ] **R-701** Wire AI bridge STT/TTS
+- [ ] **R-702** AI peserta panggilan barge-in/transfer
+- [ ] **R-703** Transkrip offline+live
+- [ ] **R-704** Capture SIP+RTP per panggilan
+- [ ] **R-705** Enkripsi field sensitif
+
+Gerbang Epic 7: AI menjawab, bisa diinterupsi, transkrip tersimpan.
+
+## Epic 8 — Skala/HA
+
+- [ ] **R-801** Load test 100/500/1000/5000 panggilan
+- [ ] **R-802** Persistensi registrar/dialog + pemulihan restart
+- [ ] **R-803** Multi-node locator/transfer/CDR single-writer
+- [ ] **R-804** Zero-downtime upgrade
+
+Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
+
+## Epic 9 — Commerce (L2)
+
+- [ ] **R-901** Platform lisensi/trial/grace/offline signed
+- [ ] **R-902** IVR visual editor + simulasi + versi/rollback
+- [ ] **R-903** Voicemail Pro + MWI + transkrip + email
+- [ ] **R-904** LDAP/SAML/OIDC/MFA + audit log
+- [ ] **R-905** Endpoint manager auto-provisioning Yealink/Fanvil/Grandstream/Cisco
+- [ ] **R-906** Branded mail DKIM/SPF
+- [ ] **R-907** Tenant dasar + RBAC console
+
+Gerbang L2: trial teraktivasi lisensi, IVR editor jalan, IP phone ter-provision otomatis.
+
+## Epic 10 — Wholesale (L3)
+
+- [ ] **R-1001** Multi-tenant isolasi penuh
+- [ ] **R-1002** Rate deck prefix terpanjang/effective date/multi-currency
+- [ ] **R-1003** Routing profile + LCR + number rewriting + header manipulation
+- [ ] **R-1004** Circuit breaker ASR/ACD + failover
+- [ ] **R-1005** Billing prepaid real-time + suspend
+- [ ] **R-1006** Postpaid credit limit + invoicing + pajak
+- [ ] **R-1007** Batas CPS/konkurensi per tenant/trunk
+- [ ] **R-1008** Laporan margin + rekonsiliasi
+- [ ] **R-1009** API wholesale saldo/CDR/rate
+
+Gerbang L3: dua tenant dua carrier, LCR benar, prepaid berhenti tepat saat saldo habis, invoice cocok CDR sampai sen terakhir.
+
+## Epic 11 — Contact Center (L4)
+
+- [ ] **R-1101** Agen + state + wrap-up + reason
+- [ ] **R-1102** Skill group routing
+- [ ] **R-1103** Strategi ACD lengkap + overflow
+- [ ] **R-1104** Supervisor listen/whisper/barge
+- [ ] **R-1105** Wallboard SLA/ASA/abandon
+- [ ] **R-1106** Screen-pop
+- [ ] **R-1107** Callback + outbound campaign
+- [ ] **R-1108** QA recording + CSAT
+- [ ] **R-1109** Laporan AHT/FCR/occupancy
+
+Gerbang L4: simulasi 10 agen 3 skill 100 panggilan, SLA dan laporan cocok data mentah, whisper tidak terdengar pelanggan.
+
+## Epic 12 — Diferensiasi Asterisk (L5, setelah Epic 5)
+
+- [ ] **R-1201** Kompatibilitas extensions.conf
+- [ ] **R-1202** AMI
+- [ ] **R-1203** ARI
+- [ ] **R-1204** Voicemail/MWI Asterisk
+- [ ] **R-1205** ConfBridge
+- [ ] **R-1206** Presence/BLF
+- [ ] **R-1207** Fax T.38/T.30 sampai PDF/TIFF + routing DID
+
+Gerbang L5: dialplan Asterisk contoh jalan tanpa diubah, klien AMI/ARI standar bisa mengendalikan panggilan.

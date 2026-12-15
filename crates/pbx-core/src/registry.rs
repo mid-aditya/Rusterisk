@@ -3,7 +3,9 @@ use tokio::sync::broadcast;
 
 use crate::error::CoreError;
 use crate::events::Event;
-use crate::model::{Aor, CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState};
+use crate::model::{
+    Aor, CallId, CallSession, CallState, Endpoint, Subscription, SubscriptionState,
+};
 
 /// Presence/registrar store and call-event publisher.
 ///
@@ -20,11 +22,14 @@ pub struct Registry {
 impl Registry {
     pub fn new() -> (Self, broadcast::Receiver<Event>) {
         let (tx, rx) = broadcast::channel(256);
-        (Self {
-            endpoints: DashMap::new(),
-            subscriptions: DashMap::new(),
-            tx
-        }, rx)
+        (
+            Self {
+                endpoints: DashMap::new(),
+                subscriptions: DashMap::new(),
+                tx,
+            },
+            rx,
+        )
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -42,7 +47,9 @@ impl Registry {
     pub fn unregister(&self, aor: &str) -> Option<Endpoint> {
         let removed = self.endpoints.remove(aor).map(|(_, ep)| ep);
         if removed.is_some() {
-            let _ = self.tx.send(Event::EndpointUnregistered { aor: aor.to_string() });
+            let _ = self.tx.send(Event::EndpointUnregistered {
+                aor: aor.to_string(),
+            });
         }
         removed
     }
@@ -81,7 +88,12 @@ impl Registry {
     }
 
     /// Update a subscription's state.
-    pub fn update_subscription_state(&self, call_id: &str, local_tag: &str, state: SubscriptionState) -> bool {
+    pub fn update_subscription_state(
+        &self,
+        call_id: &str,
+        local_tag: &str,
+        state: SubscriptionState,
+    ) -> bool {
         let key = format!("{call_id};{local_tag}");
         if let Some(mut sub) = self.subscriptions.get_mut(&key) {
             sub.state = state;

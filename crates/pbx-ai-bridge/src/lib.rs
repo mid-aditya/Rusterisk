@@ -7,17 +7,17 @@
 //! - PCM 16kHz/8kHz audio format conversion
 
 pub mod audio;
+pub mod session;
 pub mod stt;
 pub mod tts;
-pub mod session;
 
 pub use audio::{AudioConfig, AudioFormat, AudioFrame, PcmConverter};
 pub use session::{AiBridgeSession, SessionConfig, SessionEvent, SessionId};
 pub use stt::{SttClient, SttConfig, SttEvent, SttProvider};
 pub use tts::{TtsClient, TtsConfig, TtsEvent, TtsProvider};
 
-use std::sync::Arc;
 use dashmap::DashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Main AI Bridge managing STT/TTS sessions
@@ -30,7 +30,11 @@ pub struct AiBridge {
 
 impl AiBridge {
     /// Create a new AI Bridge
-    pub fn new(stt_client: SttClient, tts_client: TtsClient, default_config: SessionConfig) -> Self {
+    pub fn new(
+        stt_client: SttClient,
+        tts_client: TtsClient,
+        default_config: SessionConfig,
+    ) -> Self {
         Self {
             sessions: DashMap::new(),
             stt_client: Arc::new(stt_client),
@@ -52,7 +56,8 @@ impl AiBridge {
             config.unwrap_or_else(|| self.default_config.clone()),
             self.stt_client.clone(),
             self.tts_client.clone(),
-        ).await?;
+        )
+        .await?;
 
         self.sessions.insert(session_id, Arc::new(session));
         Ok(session_id)
@@ -74,7 +79,11 @@ impl AiBridge {
     }
 
     /// Push audio to a session (from call)
-    pub async fn push_audio(&self, session_id: &SessionId, audio: &[i16]) -> Result<(), AiBridgeError> {
+    pub async fn push_audio(
+        &self,
+        session_id: &SessionId,
+        audio: &[i16],
+    ) -> Result<(), AiBridgeError> {
         if let Some(session) = self.get_session(session_id) {
             session.push_audio(audio).await
         } else {

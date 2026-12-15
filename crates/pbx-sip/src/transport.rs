@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
 
-use tokio::net::UdpSocket;
-use tokio_tungstenite::{accept_async, connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream};
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::UdpSocket;
+use tokio_tungstenite::{
+    accept_async, connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::error::SipError;
 
@@ -59,13 +61,17 @@ impl WsTransport {
         _local_addr: SocketAddr,
         _peer_addr: SocketAddr,
     ) -> Result<Self, SipError> {
-        let ws = accept_async(stream).await.map_err(|e| SipError::Transport(e.to_string()))?;
+        let ws = accept_async(stream)
+            .await
+            .map_err(|e| SipError::Transport(e.to_string()))?;
         Ok(WsTransport::Plain(ws))
     }
 
     /// Connect to a WebSocket server (ws:// only for now)
     pub async fn connect(url: &str) -> Result<Self, SipError> {
-        let (ws, _resp) = connect_async(url).await.map_err(|e| SipError::Transport(e.to_string()))?;
+        let (ws, _resp) = connect_async(url)
+            .await
+            .map_err(|e| SipError::Transport(e.to_string()))?;
         let _local_addr = extract_addr_tls(&ws, true)?;
         let _peer_addr = extract_addr_tls(&ws, false)?;
         Ok(WsTransport::Tls(ws))
@@ -73,15 +79,23 @@ impl WsTransport {
 
     pub fn local_addr(&self) -> Result<SocketAddr, SipError> {
         match self {
-            WsTransport::Plain(ws) => ws.get_ref().local_addr().map_err(|e| SipError::Transport(e.to_string())),
+            WsTransport::Plain(ws) => ws
+                .get_ref()
+                .local_addr()
+                .map_err(|e| SipError::Transport(e.to_string())),
             WsTransport::Tls(ws) => extract_addr_tls(ws, true),
         }
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
         match self {
-            WsTransport::Plain(ws) => ws.get_ref().peer_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
-            WsTransport::Tls(ws) => extract_addr_tls(ws, false).unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
+            WsTransport::Plain(ws) => ws
+                .get_ref()
+                .peer_addr()
+                .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
+            WsTransport::Tls(ws) => {
+                extract_addr_tls(ws, false).unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap())
+            }
         }
     }
 
@@ -96,7 +110,9 @@ impl WsTransport {
             match msg {
                 Some(Ok(Message::Binary(data))) => return Ok((data, peer)),
                 Some(Ok(Message::Text(text))) => return Ok((text.into_bytes(), peer)),
-                Some(Ok(Message::Close(_))) => return Err(SipError::Transport("WebSocket closed".to_string())),
+                Some(Ok(Message::Close(_))) => {
+                    return Err(SipError::Transport("WebSocket closed".to_string()))
+                }
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(SipError::Transport(e.to_string())),
                 None => return Err(SipError::Transport("WebSocket stream ended".to_string())),
@@ -108,8 +124,14 @@ impl WsTransport {
     pub async fn send(&mut self, buf: &[u8], _target: SocketAddr) -> Result<(), SipError> {
         let msg = Message::Binary(buf.to_vec());
         match self {
-            WsTransport::Plain(ws) => ws.send(msg).await.map_err(|e| SipError::Transport(e.to_string()))?,
-            WsTransport::Tls(ws) => ws.send(msg).await.map_err(|e| SipError::Transport(e.to_string()))?,
+            WsTransport::Plain(ws) => ws
+                .send(msg)
+                .await
+                .map_err(|e| SipError::Transport(e.to_string()))?,
+            WsTransport::Tls(ws) => ws
+                .send(msg)
+                .await
+                .map_err(|e| SipError::Transport(e.to_string()))?,
         }
         Ok(())
     }
@@ -117,8 +139,14 @@ impl WsTransport {
     /// Close the WebSocket connection
     pub async fn close(&mut self) -> Result<(), SipError> {
         match self {
-            WsTransport::Plain(ws) => ws.close(None).await.map_err(|e| SipError::Transport(e.to_string()))?,
-            WsTransport::Tls(ws) => ws.close(None).await.map_err(|e| SipError::Transport(e.to_string()))?,
+            WsTransport::Plain(ws) => ws
+                .close(None)
+                .await
+                .map_err(|e| SipError::Transport(e.to_string()))?,
+            WsTransport::Tls(ws) => ws
+                .close(None)
+                .await
+                .map_err(|e| SipError::Transport(e.to_string()))?,
         }
         Ok(())
     }
@@ -133,19 +161,25 @@ fn extract_addr_tls(
     match stream {
         MaybeTlsStream::Plain(tcp) => {
             if is_local {
-                tcp.local_addr().map_err(|e| SipError::Transport(e.to_string()))
+                tcp.local_addr()
+                    .map_err(|e| SipError::Transport(e.to_string()))
             } else {
-                tcp.peer_addr().map_err(|e| SipError::Transport(e.to_string()))
+                tcp.peer_addr()
+                    .map_err(|e| SipError::Transport(e.to_string()))
             }
         }
         MaybeTlsStream::NativeTls(tls) => {
             let tcp = tls.get_ref().get_ref().get_ref();
             if is_local {
-                tcp.local_addr().map_err(|e| SipError::Transport(e.to_string()))
+                tcp.local_addr()
+                    .map_err(|e| SipError::Transport(e.to_string()))
             } else {
-                tcp.peer_addr().map_err(|e| SipError::Transport(e.to_string()))
+                tcp.peer_addr()
+                    .map_err(|e| SipError::Transport(e.to_string()))
             }
         }
-        _ => Err(SipError::Transport("Unknown MaybeTlsStream variant".to_string())),
+        _ => Err(SipError::Transport(
+            "Unknown MaybeTlsStream variant".to_string(),
+        )),
     }
 }

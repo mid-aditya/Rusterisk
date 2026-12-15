@@ -32,7 +32,10 @@ fn default_advertise_ip() -> String {
 
 impl Default for MediaConfig {
     fn default() -> Self {
-        Self { bind: default_media_bind(), advertise_ip: default_advertise_ip() }
+        Self {
+            bind: default_media_bind(),
+            advertise_ip: default_advertise_ip(),
+        }
     }
 }
 
@@ -52,8 +55,13 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            sip: SipConfig { bind: "0.0.0.0:5060".to_string() },
-            media: MediaConfig { bind: default_media_bind(), advertise_ip: default_advertise_ip() },
+            sip: SipConfig {
+                bind: "0.0.0.0:5060".to_string(),
+            },
+            media: MediaConfig {
+                bind: default_media_bind(),
+                advertise_ip: default_advertise_ip(),
+            },
         }
     }
 }

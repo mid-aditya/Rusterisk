@@ -8,5 +8,8 @@ pub mod registry;
 
 pub use error::CoreError;
 pub use events::Event;
-pub use model::{Aor, CallId, CallSession, CallState, Dialog, DialogRole, DialogError, UacEvent, UasEvent, Endpoint, Transport};
+pub use model::{
+    Aor, CallId, CallSession, CallState, Dialog, DialogError, DialogRole, Endpoint, Transport,
+    UacEvent, UasEvent,
+};
 pub use registry::Registry;

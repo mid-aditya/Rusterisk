@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use fastrand;
+use pbx_core::events::Event;
 use pbx_core::model::{
     CallSession, CallState, Dialog, DialogRole, Endpoint, Transport, UacEvent, UasEvent,
 };
-use pbx_core::events::Event;
 use pbx_core::registry::Registry;
 use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
@@ -64,7 +64,12 @@ pub struct SipHandler {
 }
 
 impl SipHandler {
-    pub fn new(registry: Registry, bind_addr: SocketAddr, media_bind_ip: IpAddr, advertise_ip: IpAddr) -> Self {
+    pub fn new(
+        registry: Registry,
+        bind_addr: SocketAddr,
+        media_bind_ip: IpAddr,
+        advertise_ip: IpAddr,
+    ) -> Self {
         Self {
             registry,
             dialogs: DashMap::new(),
@@ -84,14 +89,19 @@ impl SipHandler {
         };
         let is_offer = msg.method() == Some(&Method::Invite) && msg.is_request();
         let is_answer = !msg.is_request()
-            && msg.status_code().is_some_and(|code| (200..300).contains(&code))
+            && msg
+                .status_code()
+                .is_some_and(|code| (200..300).contains(&code))
             && cseq_method(&msg) == Some(Method::Invite);
         if !is_offer && !is_answer {
             return out;
         }
         let Some((body, content_type)) = (|| {
             let content_type = msg.header("Content-Type")?;
-            content_type.to_ascii_lowercase().starts_with("application/sdp").then_some((msg.body.clone(), content_type.to_string()))
+            content_type
+                .to_ascii_lowercase()
+                .starts_with("application/sdp")
+                .then_some((msg.body.clone(), content_type.to_string()))
         })() else {
             return out;
         };
@@ -116,7 +126,9 @@ impl SipHandler {
             from_tag.or(to_tag)
         };
 
-        let Some(local_tag) = local_tag else { return out; };
+        let Some(local_tag) = local_tag else {
+            return out;
+        };
         let key = dialog_key(&call_id, &local_tag);
 
         let Some(mut leg) = self.dialogs.get_mut(&key) else {
@@ -147,8 +159,12 @@ impl SipHandler {
         } else {
             relay.callee_addr(self.advertise_ip)
         };
-        let Ok(relay_addr) = relay_addr else { return out; };
-        let Some(rewritten) = rewrite_sdp(&body, self.advertise_ip, relay_addr) else { return out; };
+        let Ok(relay_addr) = relay_addr else {
+            return out;
+        };
+        let Some(rewritten) = rewrite_sdp(&body, self.advertise_ip, relay_addr) else {
+            return out;
+        };
         relay.set_peer(leg.dialog.role == DialogRole::Uac, rtp_peer);
         msg.body = rewritten;
         msg.set_header("Content-Type", &content_type);
@@ -186,10 +202,15 @@ impl SipHandler {
                 let mut resp = response_to(&msg, 200, "OK");
                 resp.set_header("Allow", "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER");
                 resp.set_header("Server", "Rusterisk/0.1");
-                vec![Outbound { bytes: resp.into_bytes(), addr: peer }]
+                vec![Outbound {
+                    bytes: resp.into_bytes(),
+                    addr: peer,
+                }]
             }
             Method::Invite => self.handle_invite(&msg, peer),
-            Method::Ack | Method::Bye | Method::Cancel | Method::Refer => self.handle_in_dialog_request(&msg, peer),
+            Method::Ack | Method::Bye | Method::Cancel | Method::Refer => {
+                self.handle_in_dialog_request(&msg, peer)
+            }
             _ => self.reject(&msg, peer, 501, "Not Implemented"),
         }
     }
@@ -235,7 +256,10 @@ impl SipHandler {
             debug!(aor = %aor, expires, "endpoint registered");
         }
 
-        vec![Outbound { bytes: resp.into_bytes(), addr: peer }]
+        vec![Outbound {
+            bytes: resp.into_bytes(),
+            addr: peer,
+        }]
     }
 
     fn handle_invite(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
@@ -284,7 +308,8 @@ impl SipHandler {
         );
 
         // Store SDP if present
-        if let Some(body) = msg.header("Content-Type")
+        if let Some(body) = msg
+            .header("Content-Type")
             .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
             .map(|_| String::from_utf8_lossy(&msg.body).to_string())
         {
@@ -298,11 +323,14 @@ impl SipHandler {
 
         // Insert caller leg (UAS)
         let caller_key = dialog_key(call_id, &our_tag);
-        self.dialogs.insert(caller_key.clone(), CallLeg {
-            dialog: uas_dialog,
-            remote_addr: peer,
-            relay: None,
-        });
+        self.dialogs.insert(
+            caller_key.clone(),
+            CallLeg {
+                dialog: uas_dialog,
+                remote_addr: peer,
+                relay: None,
+            },
+        );
 
         // Send 100 Trying to caller
         let trying = response_to(msg, 100, "Trying");
@@ -312,7 +340,8 @@ impl SipHandler {
         let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
         let session = CallSession::new(call_id.to_string(), from_aor, target.clone());
         self.registry.create_call(session);
-        self.registry.set_call_state(call_id.to_string(), CallState::Trying);
+        self.registry
+            .set_call_state(call_id.to_string(), CallState::Trying);
 
         // Create UAC dialog for callee leg
         let uac_dialog = Dialog::new_uac(
@@ -325,17 +354,24 @@ impl SipHandler {
         // We'll use a composite key for the callee leg
         let callee_leg_key = format!("{}:callee", caller_key);
 
-        self.dialogs.insert(callee_leg_key.clone(), CallLeg {
-            dialog: uac_dialog,
-            remote_addr: callee.source,
-            relay: None,
-        });
+        self.dialogs.insert(
+            callee_leg_key.clone(),
+            CallLeg {
+                dialog: uac_dialog,
+                remote_addr: callee.source,
+                relay: None,
+            },
+        );
 
         // Forward INVITE to callee
         let mut fwd = msg.clone();
         fwd.push_header(
             "Via",
-            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, new_branch()),
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                new_branch()
+            ),
         );
         fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         fwd.set_header("Max-Forwards", "70");
@@ -350,8 +386,14 @@ impl SipHandler {
         }
 
         vec![
-            Outbound { bytes: fwd.into_bytes(), addr: callee.source },
-            Outbound { bytes: trying.into_bytes(), addr: peer },
+            Outbound {
+                bytes: fwd.into_bytes(),
+                addr: callee.source,
+            },
+            Outbound {
+                bytes: trying.into_bytes(),
+                addr: peer,
+            },
         ]
     }
 
@@ -373,9 +415,17 @@ impl SipHandler {
         for part in replaces.split(';') {
             let part = part.trim();
             if part.starts_with("to-tag=") {
-                to_tag = part.strip_prefix("to-tag=").unwrap_or("").trim_matches('"').to_string();
+                to_tag = part
+                    .strip_prefix("to-tag=")
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_string();
             } else if part.starts_with("from-tag=") {
-                from_tag = part.strip_prefix("from-tag=").unwrap_or("").trim_matches('"').to_string();
+                from_tag = part
+                    .strip_prefix("from-tag=")
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_string();
             } else if replaces_call_id.is_empty() && !part.is_empty() {
                 replaces_call_id = part.to_string();
             }
@@ -384,26 +434,38 @@ impl SipHandler {
         if replaces_call_id.is_empty() || to_tag.is_empty() || from_tag.is_empty() {
             debug!(call_id = %call_id, replaces = %replaces, "Invalid Replaces header");
             let err = response_to(msg, 400, "Bad Request");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         let target_key = dialog_key(&replaces_call_id, &to_tag);
         let Some(target_leg) = self.dialogs.get(&target_key) else {
             debug!(replaces_call_id = %replaces_call_id, to_tag = %to_tag, "Dialog to replace not found");
             let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         };
 
         if target_leg.dialog.remote_tag.as_deref() != Some(&from_tag) {
             debug!(expected_from_tag = %from_tag, actual_from_tag = ?target_leg.dialog.remote_tag, "Replaces from-tag mismatch");
             let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         if target_leg.dialog.state == CallState::Terminated {
             debug!(replaces_call_id = %replaces_call_id, "Cannot replace terminated dialog");
             let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         // Send BYE to remote party of picked-up call
@@ -413,17 +475,38 @@ impl SipHandler {
         );
         bye.push_header(
             "Via",
-            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                crate::message::new_branch()
+            ),
         );
         bye.set_header("Max-Forwards", "70");
-        bye.set_header("From", &format!("<sip:{}@{};tag={}>",
-            target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, target_leg.dialog.local_tag));
-        bye.set_header("To", &format!("<sip:{}@{};tag={}>",
-            target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, target_leg.dialog.remote_tag.as_deref().unwrap_or("")));
+        bye.set_header(
+            "From",
+            &format!(
+                "<sip:{}@{};tag={}>",
+                target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"),
+                self.bind_addr,
+                target_leg.dialog.local_tag
+            ),
+        );
+        bye.set_header(
+            "To",
+            &format!(
+                "<sip:{}@{};tag={}>",
+                target_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"),
+                self.bind_addr,
+                target_leg.dialog.remote_tag.as_deref().unwrap_or("")
+            ),
+        );
         bye.set_header("Call-ID", &target_leg.dialog.call_id);
         bye.set_header("CSeq", &format!("{} BYE", target_leg.dialog.local_cseq + 1));
 
-        out.push(Outbound { bytes: bye.into_bytes(), addr: target_leg.remote_addr });
+        out.push(Outbound {
+            bytes: bye.into_bytes(),
+            addr: target_leg.remote_addr,
+        });
 
         let other_key = if target_key.contains(":callee") {
             target_key.replace(":callee", "")
@@ -437,17 +520,38 @@ impl SipHandler {
             );
             bye2.push_header(
                 "Via",
-                &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+                &format!(
+                    "SIP/2.0/UDP {};branch={};rport",
+                    self.bind_addr,
+                    crate::message::new_branch()
+                ),
             );
             bye2.set_header("Max-Forwards", "70");
-            bye2.set_header("From", &format!("<sip:{}@{};tag={}>",
-                other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, other_leg.dialog.local_tag));
-            bye2.set_header("To", &format!("<sip:{}@{};tag={}>",
-                other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"), self.bind_addr, other_leg.dialog.remote_tag.as_deref().unwrap_or("")));
+            bye2.set_header(
+                "From",
+                &format!(
+                    "<sip:{}@{};tag={}>",
+                    other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"),
+                    self.bind_addr,
+                    other_leg.dialog.local_tag
+                ),
+            );
+            bye2.set_header(
+                "To",
+                &format!(
+                    "<sip:{}@{};tag={}>",
+                    other_leg.dialog.remote_tag.as_deref().unwrap_or("unknown"),
+                    self.bind_addr,
+                    other_leg.dialog.remote_tag.as_deref().unwrap_or("")
+                ),
+            );
             bye2.set_header("Call-ID", &other_leg.dialog.call_id);
             bye2.set_header("CSeq", &format!("{} BYE", other_leg.dialog.local_cseq + 1));
 
-            out.push(Outbound { bytes: bye2.into_bytes(), addr: other_leg.remote_addr });
+            out.push(Outbound {
+                bytes: bye2.into_bytes(),
+                addr: other_leg.remote_addr,
+            });
             self.dialogs.remove(&other_key);
         }
 
@@ -488,7 +592,8 @@ impl SipHandler {
             our_tag.clone(),
         );
 
-        if let Some(body) = msg.header("Content-Type")
+        if let Some(body) = msg
+            .header("Content-Type")
             .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
             .map(|_| String::from_utf8_lossy(&msg.body).to_string())
         {
@@ -500,11 +605,14 @@ impl SipHandler {
         }
 
         let caller_key = dialog_key(call_id, &our_tag);
-        self.dialogs.insert(caller_key.clone(), CallLeg {
-            dialog: uas_dialog,
-            remote_addr: peer,
-            relay: None,
-        });
+        self.dialogs.insert(
+            caller_key.clone(),
+            CallLeg {
+                dialog: uas_dialog,
+                remote_addr: peer,
+                relay: None,
+            },
+        );
 
         let trying = response_to(msg, 100, "Trying");
         debug!(call_id = %call_id, from = %peer, "replaces invite received, sending 100 Trying");
@@ -512,26 +620,30 @@ impl SipHandler {
         let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
         let session = CallSession::new(call_id.to_string(), from_aor, target.clone());
         self.registry.create_call(session);
-        self.registry.set_call_state(call_id.to_string(), CallState::Trying);
+        self.registry
+            .set_call_state(call_id.to_string(), CallState::Trying);
 
-        let uac_dialog = Dialog::new_uac(
-            call_id.to_string(),
-            our_tag.clone(),
-            remote_cseq + 1,
-        );
+        let uac_dialog = Dialog::new_uac(call_id.to_string(), our_tag.clone(), remote_cseq + 1);
 
         let callee_leg_key = format!("{}:callee", caller_key);
 
-        self.dialogs.insert(callee_leg_key.clone(), CallLeg {
-            dialog: uac_dialog,
-            remote_addr: callee.source,
-            relay: None,
-        });
+        self.dialogs.insert(
+            callee_leg_key.clone(),
+            CallLeg {
+                dialog: uac_dialog,
+                remote_addr: callee.source,
+                relay: None,
+            },
+        );
 
         let mut fwd = msg.clone();
         fwd.push_header(
             "Via",
-            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                crate::message::new_branch()
+            ),
         );
         fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         fwd.set_header("Max-Forwards", "70");
@@ -544,8 +656,14 @@ impl SipHandler {
             fwd.set_header("From", &new_from);
         }
 
-        out.push(Outbound { bytes: trying.into_bytes(), addr: peer });
-        out.push(Outbound { bytes: fwd.into_bytes(), addr: callee.source });
+        out.push(Outbound {
+            bytes: trying.into_bytes(),
+            addr: peer,
+        });
+        out.push(Outbound {
+            bytes: fwd.into_bytes(),
+            addr: callee.source,
+        });
 
         debug!(call_id = %call_id, replaces_call_id = %replaces_call_id, "Call pickup (Replaces) handled");
         out
@@ -562,14 +680,19 @@ impl SipHandler {
             return Vec::new();
         };
         let cseq_method = cseq.split_whitespace().nth(1);
-        let cseq_num = cseq.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
+        let cseq_num = cseq
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u32>().ok());
 
         let from_tag = msg.header("From").and_then(extract_tag);
         let to_tag = msg.header("To").and_then(extract_tag);
 
         // Find the dialog - for responses, our tag is in To header
         let local_tag = to_tag.or(from_tag);
-        let Some(local_tag) = local_tag else { return Vec::new(); };
+        let Some(local_tag) = local_tag else {
+            return Vec::new();
+        };
         let key = dialog_key(call_id, &local_tag);
 
         let Some(mut leg) = self.dialogs.get_mut(&key) else {
@@ -611,10 +734,17 @@ impl SipHandler {
                     // Forward response upstream (to caller)
                     let mut fwd = msg.clone();
                     // Strip our Via
-                    if let Some(idx) = fwd.headers.iter().position(|h| h.name.eq_ignore_ascii_case("Via")) {
+                    if let Some(idx) = fwd
+                        .headers
+                        .iter()
+                        .position(|h| h.name.eq_ignore_ascii_case("Via"))
+                    {
                         fwd.headers.remove(idx);
                     }
-                    out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+                    out.push(Outbound {
+                        bytes: fwd.into_bytes(),
+                        addr: leg.remote_addr,
+                    });
 
                     // If 2xx, dialog is established - send ACK
                     if (200..300).contains(&status_code) {
@@ -638,7 +768,10 @@ impl SipHandler {
             return self.reject(msg, peer, 400, "Bad Request");
         };
         let cseq_method = cseq.split_whitespace().nth(1);
-        let cseq_num = cseq.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
+        let cseq_num = cseq
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u32>().ok());
 
         let from_tag = msg.header("From").and_then(extract_tag);
         let to_tag = msg.header("To").and_then(extract_tag);
@@ -696,7 +829,10 @@ impl SipHandler {
                 // ACK doesn't change dialog state, just forward
                 let mut fwd = msg.clone();
                 strip_top(&mut fwd, "Route");
-                out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+                out.push(Outbound {
+                    bytes: fwd.into_bytes(),
+                    addr: leg.remote_addr,
+                });
             }
             Method::Bye => {
                 // Handle BYE - terminate dialog
@@ -712,12 +848,18 @@ impl SipHandler {
 
                     // Send 200 OK
                     let ok = response_to(msg, 200, "OK");
-                    out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+                    out.push(Outbound {
+                        bytes: ok.into_bytes(),
+                        addr: peer,
+                    });
 
                     // Forward BYE to other leg
                     let mut fwd = msg.clone();
                     strip_top(&mut fwd, "Route");
-                    out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+                    out.push(Outbound {
+                        bytes: fwd.into_bytes(),
+                        addr: leg.remote_addr,
+                    });
 
                     // Remove both dialogs
                     self.dialogs.remove(&leg_key);
@@ -738,16 +880,23 @@ impl SipHandler {
                 {
                     // Send 200 OK for CANCEL
                     let ok = response_to(msg, 200, "OK");
-                    out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+                    out.push(Outbound {
+                        bytes: ok.into_bytes(),
+                        addr: peer,
+                    });
 
                     // Send 487 to the INVITE
                     let mut cancel_resp = response_to(msg, 487, "Request Terminated");
                     cancel_resp.set_header("CSeq", cseq);
-                    out.push(Outbound { bytes: cancel_resp.into_bytes(), addr: leg.remote_addr });
+                    out.push(Outbound {
+                        bytes: cancel_resp.into_bytes(),
+                        addr: leg.remote_addr,
+                    });
 
                     // Transition to terminated
                     let _ = leg.dialog.uas_transition(UasEvent::SendErrorResponse(487));
-                    self.registry.set_call_state(call_id.to_string(), CallState::Terminated);
+                    self.registry
+                        .set_call_state(call_id.to_string(), CallState::Terminated);
 
                     // Clean up
                     self.dialogs.remove(&leg_key);
@@ -779,7 +928,10 @@ impl SipHandler {
                 // Forward other requests (re-INVITE, INFO, etc.)
                 let mut fwd = msg.clone();
                 strip_top(&mut fwd, "Route");
-                out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+                out.push(Outbound {
+                    bytes: fwd.into_bytes(),
+                    addr: leg.remote_addr,
+                });
             }
         }
 
@@ -798,7 +950,8 @@ impl SipHandler {
         let mut out = Vec::new();
 
         // Check if SDP is present
-        let has_sdp = msg.header("Content-Type")
+        let has_sdp = msg
+            .header("Content-Type")
             .map(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
             .unwrap_or(false);
 
@@ -821,17 +974,26 @@ impl SipHandler {
             ok.set_header("Content-Type", "application/sdp");
             ok.body = answer_sdp.into_bytes();
             ok.set_header("Content-Length", &ok.body.len().to_string());
-            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+            out.push(Outbound {
+                bytes: ok.into_bytes(),
+                addr: peer,
+            });
 
             // Forward re-INVITE to other leg
             let mut fwd = msg.clone();
             strip_top(&mut fwd, "Route");
-            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+            out.push(Outbound {
+                bytes: fwd.into_bytes(),
+                addr: leg.remote_addr,
+            });
         } else {
             // re-INVITE without SDP - reject with 488
             debug!(call_id = %call_id, "re-INVITE without SDP rejected");
             let err = response_to(msg, 488, "Not Acceptable Here");
-            out.push(Outbound { bytes: err.into_bytes(), addr: peer });
+            out.push(Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            });
         }
 
         out
@@ -854,7 +1016,10 @@ impl SipHandler {
         let Some(refer_to) = msg.header("Refer-To") else {
             debug!(call_id = %call_id, "REFER without Refer-To header");
             let err = response_to(msg, 400, "Bad Request");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         };
 
         // Check for Refer-Sub header (RFC 3515 Section 4.1)
@@ -870,7 +1035,10 @@ impl SipHandler {
         let Some(target_aor) = crate::message::uri_user(target_uri) else {
             debug!(call_id = %call_id, refer_to = %refer_to, "Invalid Refer-To URI");
             let err = response_to(msg, 400, "Bad Request");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         };
 
         // Look up target endpoint
@@ -879,36 +1047,44 @@ impl SipHandler {
             Err(pbx_core::CoreError::EndpointNotFound(_)) => {
                 debug!(call_id = %call_id, target = %target_aor, "Transfer target not registered");
                 let err = response_to(msg, 404, "Not Found");
-                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+                return vec![Outbound {
+                    bytes: err.into_bytes(),
+                    addr: peer,
+                }];
             }
             Err(e) => {
                 warn!(error = %e, "Target lookup failed");
                 let err = response_to(msg, 500, "Server Internal Error");
-                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+                return vec![Outbound {
+                    bytes: err.into_bytes(),
+                    addr: peer,
+                }];
             }
         };
 
         // Send 202 Accepted to referrer
         let accepted = response_to(msg, 202, "Accepted");
-        out.push(Outbound { bytes: accepted.into_bytes(), addr: peer });
+        out.push(Outbound {
+            bytes: accepted.into_bytes(),
+            addr: peer,
+        });
 
         // Create new INVITE to transfer target
         // We act as UAC for the new call leg
         let new_call_id = crate::message::new_branch(); // Use branch as call-id for simplicity
         let our_tag = format!("rustr{}", fastrand::u64(..));
-        let uac_dialog = pbx_core::model::Dialog::new_uac(
-            new_call_id.clone(),
-            our_tag.clone(),
-            1,
-        );
+        let uac_dialog = pbx_core::model::Dialog::new_uac(new_call_id.clone(), our_tag.clone(), 1);
 
         let new_leg_key = format!("{}:transfer", new_call_id);
         let from_user = leg.dialog.remote_tag.as_deref().unwrap_or("unknown");
-        self.dialogs.insert(new_leg_key.clone(), CallLeg {
-            dialog: uac_dialog,
-            remote_addr: target_ep.source,
-            relay: None,
-        });
+        self.dialogs.insert(
+            new_leg_key.clone(),
+            CallLeg {
+                dialog: uac_dialog,
+                remote_addr: target_ep.source,
+                relay: None,
+            },
+        );
 
         // If attended transfer, create a subscription for NOTIFY messages
         let _sub_leg_key = if attended_transfer {
@@ -947,27 +1123,44 @@ impl SipHandler {
         );
         invite.push_header(
             "Via",
-            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                crate::message::new_branch()
+            ),
         );
         invite.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         invite.set_header("Max-Forwards", "70");
-        invite.set_header("From", &format!("<sip:{}@{};tag={}>", from_user, self.bind_addr, our_tag));
+        invite.set_header(
+            "From",
+            &format!("<sip:{}@{};tag={}>", from_user, self.bind_addr, our_tag),
+        );
         invite.set_header("To", &format!("<sip:{}@{}>", target_aor, self.bind_addr));
         invite.set_header("Call-ID", &new_call_id);
         invite.set_header("CSeq", "1 INVITE");
-        invite.set_header("Contact", &format!("<sip:{}@{}>", from_user, self.bind_addr));
+        invite.set_header(
+            "Contact",
+            &format!("<sip:{}@{}>", from_user, self.bind_addr),
+        );
         invite.set_header("Refer-To", refer_to);
-        invite.set_header("Referred-By", &format!("<sip:{}@{}>", from_user, self.bind_addr));
+        invite.set_header(
+            "Referred-By",
+            &format!("<sip:{}@{}>", from_user, self.bind_addr),
+        );
         // Copy SDP from original call if available
         if let Some(sdp) = &leg.dialog.remote_sdp {
             invite.set_header("Content-Type", "application/sdp");
             invite.body = sdp.as_bytes().to_vec();
         }
 
-        out.push(Outbound { bytes: invite.into_bytes(), addr: target_ep.source });
+        out.push(Outbound {
+            bytes: invite.into_bytes(),
+            addr: target_ep.source,
+        });
 
         // Update call state
-        self.registry.set_call_state(call_id, pbx_core::model::CallState::Established);
+        self.registry
+            .set_call_state(call_id, pbx_core::model::CallState::Established);
 
         out
     }
@@ -988,11 +1181,27 @@ impl SipHandler {
         );
         notify.push_header(
             "Via",
-            &format!("SIP/2.0/UDP {};branch={};rport", self.bind_addr, crate::message::new_branch()),
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                crate::message::new_branch()
+            ),
         );
         notify.set_header("Max-Forwards", "70");
-        notify.set_header("From", &format!("<sip:{}@{};tag={}>", sub_remote_tag, self.bind_addr, sub_local_tag));
-        notify.set_header("To", &format!("<sip:{}@{};tag={}>", sub_remote_tag, self.bind_addr, sub_remote_tag));
+        notify.set_header(
+            "From",
+            &format!(
+                "<sip:{}@{};tag={}>",
+                sub_remote_tag, self.bind_addr, sub_local_tag
+            ),
+        );
+        notify.set_header(
+            "To",
+            &format!(
+                "<sip:{}@{};tag={}>",
+                sub_remote_tag, self.bind_addr, sub_remote_tag
+            ),
+        );
         notify.set_header("Call-ID", sub_call_id);
         notify.set_header("CSeq", "1 NOTIFY");
         notify.set_header("Event", "refer");
@@ -1000,12 +1209,18 @@ impl SipHandler {
         notify.set_header("Content-Type", "message/sipfrag");
 
         // Body is a SIP response fragment
-        let body = format!("SIP/2.0 {} {}
-", status_code, status_reason);
+        let body = format!(
+            "SIP/2.0 {} {}
+",
+            status_code, status_reason
+        );
         notify.body = body.into_bytes();
         notify.set_header("Content-Length", &notify.body.len().to_string());
 
-        vec![Outbound { bytes: notify.into_bytes(), addr: dest }]
+        vec![Outbound {
+            bytes: notify.into_bytes(),
+            addr: dest,
+        }]
     }
 
     /// Handle SIP INFO for DTMF (RFC 4733).
@@ -1021,10 +1236,16 @@ impl SipHandler {
 
         // Check Content-Type for application/dtmf-relay
         let content_type = msg.header("Content-Type").unwrap_or("");
-        if !content_type.to_ascii_lowercase().contains("application/dtmf-relay") {
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("application/dtmf-relay")
+        {
             debug!(call_id = %call_id, content_type = %content_type, "INFO with unsupported content type");
             let err = response_to(msg, 415, "Unsupported Media Type");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         // Parse DTMF body (format: Signal=X\r\nDuration=Y\r\nVolume=Z\r\n)
@@ -1083,12 +1304,18 @@ impl SipHandler {
 
         // Respond with 200 OK
         let ok = response_to(msg, 200, "OK");
-        out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+        out.push(Outbound {
+            bytes: ok.into_bytes(),
+            addr: peer,
+        });
 
         // Forward INFO to the other leg
         let mut fwd = msg.clone();
         strip_top(&mut fwd, "Route");
-        out.push(Outbound { bytes: fwd.into_bytes(), addr: _leg.remote_addr });
+        out.push(Outbound {
+            bytes: fwd.into_bytes(),
+            addr: _leg.remote_addr,
+        });
 
         out
     }
@@ -1109,11 +1336,15 @@ impl SipHandler {
         if leg.dialog.state != CallState::Established {
             debug!(call_id = %call_id, state = ?leg.dialog.state, "UPDATE received in non-established dialog");
             let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         // Check for SDP in body
-        let has_sdp = msg.header("Content-Type")
+        let has_sdp = msg
+            .header("Content-Type")
             .map(|ct| ct.to_ascii_lowercase().contains("application/sdp"))
             .unwrap_or(false);
 
@@ -1123,7 +1354,10 @@ impl SipHandler {
             if let Err(e) = pbx_media::validate_sdp(&body_str) {
                 debug!(call_id = %call_id, error = %e, "Invalid SDP in UPDATE");
                 let err = response_to(msg, 488, "Not Acceptable Here");
-                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+                return vec![Outbound {
+                    bytes: err.into_bytes(),
+                    addr: peer,
+                }];
             }
 
             // Generate SDP answer (similar to re-INVITE)
@@ -1136,21 +1370,33 @@ impl SipHandler {
             ok.set_header("Content-Type", "application/sdp");
             ok.body = answer_sdp.into_bytes();
             ok.set_header("Content-Length", &ok.body.len().to_string());
-            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+            out.push(Outbound {
+                bytes: ok.into_bytes(),
+                addr: peer,
+            });
 
             // Forward UPDATE to other leg with SDP
             let mut fwd = msg.clone();
             strip_top(&mut fwd, "Route");
-            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+            out.push(Outbound {
+                bytes: fwd.into_bytes(),
+                addr: leg.remote_addr,
+            });
         } else {
             // UPDATE without SDP - just acknowledge session refresh
             let ok = response_to(msg, 200, "OK");
-            out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+            out.push(Outbound {
+                bytes: ok.into_bytes(),
+                addr: peer,
+            });
 
             // Forward UPDATE to other leg
             let mut fwd = msg.clone();
             strip_top(&mut fwd, "Route");
-            out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+            out.push(Outbound {
+                bytes: fwd.into_bytes(),
+                addr: leg.remote_addr,
+            });
         }
 
         debug!(call_id = %call_id, has_sdp, "UPDATE handled");
@@ -1173,7 +1419,10 @@ impl SipHandler {
         if leg.dialog.state == CallState::Terminated {
             debug!(call_id = %call_id, "PRACK received for terminated dialog");
             let err = response_to(msg, 481, "Call/Transaction Does Not Exist");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         // Check for RSeq header (required for PRACK)
@@ -1181,11 +1430,15 @@ impl SipHandler {
         if rseq.is_none() {
             debug!(call_id = %call_id, "PRACK without RSeq header");
             let err = response_to(msg, 400, "Bad Request");
-            return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+            return vec![Outbound {
+                bytes: err.into_bytes(),
+                addr: peer,
+            }];
         }
 
         // Check for SDP in body
-        let has_sdp = msg.header("Content-Type")
+        let has_sdp = msg
+            .header("Content-Type")
             .map(|ct| ct.to_ascii_lowercase().contains("application/sdp"))
             .unwrap_or(false);
 
@@ -1195,7 +1448,10 @@ impl SipHandler {
             if let Err(e) = pbx_media::validate_sdp(&body_str) {
                 debug!(call_id = %call_id, error = %e, "Invalid SDP in PRACK");
                 let err = response_to(msg, 488, "Not Acceptable Here");
-                return vec![Outbound { bytes: err.into_bytes(), addr: peer }];
+                return vec![Outbound {
+                    bytes: err.into_bytes(),
+                    addr: peer,
+                }];
             }
 
             // Store remote SDP for early media
@@ -1204,12 +1460,18 @@ impl SipHandler {
 
         // Respond with 200 OK
         let ok = response_to(msg, 200, "OK");
-        out.push(Outbound { bytes: ok.into_bytes(), addr: peer });
+        out.push(Outbound {
+            bytes: ok.into_bytes(),
+            addr: peer,
+        });
 
         // Forward PRACK to other leg
         let mut fwd = msg.clone();
         strip_top(&mut fwd, "Route");
-        out.push(Outbound { bytes: fwd.into_bytes(), addr: leg.remote_addr });
+        out.push(Outbound {
+            bytes: fwd.into_bytes(),
+            addr: leg.remote_addr,
+        });
 
         debug!(call_id = %call_id, rseq = ?rseq, has_sdp, "PRACK handled");
         out
@@ -1222,7 +1484,7 @@ impl SipHandler {
         for line in sdp.lines() {
             let line = line.trim();
             if line.starts_with("a=sendonly") || line.starts_with("a=inactive") {
-                return Some(true);  // Hold
+                return Some(true); // Hold
             } else if line.starts_with("a=sendrecv") || line.starts_with("a=recvonly") {
                 return Some(false); // Resume (or receive only)
             }
@@ -1253,13 +1515,16 @@ impl SipHandler {
                 answer.push('\n');
             } else if in_media && line.starts_with("a=") {
                 // Replace or add direction attribute based on hold state
-                if line.starts_with("a=sendonly") || line.starts_with("a=recvonly")
-                    || line.starts_with("a=sendrecv") || line.starts_with("a=inactive") {
+                if line.starts_with("a=sendonly")
+                    || line.starts_with("a=recvonly")
+                    || line.starts_with("a=sendrecv")
+                    || line.starts_with("a=inactive")
+                {
                     // Replace with our direction
                     let direction = match hold_state {
-                        Some(true) => "a=recvonly",   // We receive only (they're on hold)
-                        Some(false) => "a=sendrecv",  // Normal two-way
-                        None => "a=sendrecv",         // Default
+                        Some(true) => "a=recvonly",  // We receive only (they're on hold)
+                        Some(false) => "a=sendrecv", // Normal two-way
+                        None => "a=sendrecv",        // Default
                     };
                     answer.push_str(direction);
                     answer.push('\n');
@@ -1282,12 +1547,19 @@ impl SipHandler {
     }
 
     fn reject(&self, msg: &SipMessage, peer: SocketAddr, code: u16, reason: &str) -> Vec<Outbound> {
-        vec![Outbound { bytes: response_to(msg, code, reason).into_bytes(), addr: peer }]
+        vec![Outbound {
+            bytes: response_to(msg, code, reason).into_bytes(),
+            addr: peer,
+        }]
     }
 }
 
 fn strip_top(msg: &mut SipMessage, name: &str) {
-    if let Some(idx) = msg.headers.iter().position(|h| h.name.eq_ignore_ascii_case(name)) {
+    if let Some(idx) = msg
+        .headers
+        .iter()
+        .position(|h| h.name.eq_ignore_ascii_case(name))
+    {
         msg.headers.remove(idx);
     }
 }
@@ -1316,7 +1588,10 @@ mod tests {
         assert!(msg.is_request());
         assert_eq!(msg.method(), Some(&Method::Register));
         assert_eq!(msg.header("Expires"), Some("60"));
-        assert_eq!(uri_user(msg.header("To").unwrap()).as_deref(), Some("alice"));
+        assert_eq!(
+            uri_user(msg.header("To").unwrap()).as_deref(),
+            Some("alice")
+        );
         assert_eq!(cseq_method(&msg), Some(Method::Register));
     }
 
@@ -1357,41 +1632,74 @@ mod tests {
         assert_eq!(dialog.state, CallState::Trying);
 
         // 183 Session Progress
-        assert_eq!(dialog.uac_transition(UacEvent::Provisional(183)).unwrap(), CallState::Proceeding);
+        assert_eq!(
+            dialog.uac_transition(UacEvent::Provisional(183)).unwrap(),
+            CallState::Proceeding
+        );
         assert_eq!(dialog.state, CallState::Proceeding);
 
         // 180 Ringing
-        assert_eq!(dialog.uac_transition(UacEvent::Provisional(180)).unwrap(), CallState::Ringing);
+        assert_eq!(
+            dialog.uac_transition(UacEvent::Provisional(180)).unwrap(),
+            CallState::Ringing
+        );
         assert_eq!(dialog.state, CallState::Ringing);
 
         // 200 OK
-        assert_eq!(dialog.uac_transition(UacEvent::Success).unwrap(), CallState::Established);
+        assert_eq!(
+            dialog.uac_transition(UacEvent::Success).unwrap(),
+            CallState::Established
+        );
         assert_eq!(dialog.state, CallState::Established);
 
         // BYE
-        assert_eq!(dialog.uac_transition(UacEvent::ByeReceived).unwrap(), CallState::Terminated);
+        assert_eq!(
+            dialog.uac_transition(UacEvent::ByeReceived).unwrap(),
+            CallState::Terminated
+        );
         assert_eq!(dialog.state, CallState::Terminated);
     }
 
     #[test]
     fn dialog_uas_transitions() {
-        let mut dialog = Dialog::new_uas("call1".to_string(), "tag1".to_string(), 1, "tag2".to_string());
+        let mut dialog = Dialog::new_uas(
+            "call1".to_string(),
+            "tag1".to_string(),
+            1,
+            "tag2".to_string(),
+        );
         assert_eq!(dialog.state, CallState::Trying);
 
         // Send 183
-        assert_eq!(dialog.uas_transition(UasEvent::SendProvisional(183)).unwrap(), CallState::Proceeding);
+        assert_eq!(
+            dialog
+                .uas_transition(UasEvent::SendProvisional(183))
+                .unwrap(),
+            CallState::Proceeding
+        );
         assert_eq!(dialog.state, CallState::Proceeding);
 
         // Send 180
-        assert_eq!(dialog.uas_transition(UasEvent::SendProvisional(180)).unwrap(), CallState::Ringing);
+        assert_eq!(
+            dialog
+                .uas_transition(UasEvent::SendProvisional(180))
+                .unwrap(),
+            CallState::Ringing
+        );
         assert_eq!(dialog.state, CallState::Ringing);
 
         // Send 200
-        assert_eq!(dialog.uas_transition(UasEvent::SendSuccess).unwrap(), CallState::Established);
+        assert_eq!(
+            dialog.uas_transition(UasEvent::SendSuccess).unwrap(),
+            CallState::Established
+        );
         assert_eq!(dialog.state, CallState::Established);
 
         // Send BYE
-        assert_eq!(dialog.uas_transition(UasEvent::ByeSent).unwrap(), CallState::Terminated);
+        assert_eq!(
+            dialog.uas_transition(UasEvent::ByeSent).unwrap(),
+            CallState::Terminated
+        );
         assert_eq!(dialog.state, CallState::Terminated);
     }
 }

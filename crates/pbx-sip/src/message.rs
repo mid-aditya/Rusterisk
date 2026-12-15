@@ -128,7 +128,11 @@ pub struct SipMessage {
 impl SipMessage {
     pub fn new_request(method: Method, request_uri: &str) -> Self {
         Self {
-            start: StartLine::Request { method, request_uri: request_uri.to_string(), version: SIP_VERSION.to_string() },
+            start: StartLine::Request {
+                method,
+                request_uri: request_uri.to_string(),
+                version: SIP_VERSION.to_string(),
+            },
             headers: Vec::new(),
             body: Vec::new(),
         }
@@ -136,7 +140,11 @@ impl SipMessage {
 
     pub fn new_response(code: u16, reason: &str) -> Self {
         Self {
-            start: StartLine::Status { version: SIP_VERSION.to_string(), code, reason: reason.to_string() },
+            start: StartLine::Status {
+                version: SIP_VERSION.to_string(),
+                code,
+                reason: reason.to_string(),
+            },
             headers: Vec::new(),
             body: Vec::new(),
         }
@@ -184,21 +192,37 @@ impl SipMessage {
 
     /// Replace the first header of `name`, or append one if absent.
     pub fn set_header(&mut self, name: &str, value: &str) {
-        if let Some(h) = self.headers.iter_mut().find(|h| h.name.eq_ignore_ascii_case(name)) {
+        if let Some(h) = self
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+        {
             h.value = value.to_string();
         } else {
-            self.headers.push(Header { name: name.to_string(), value: value.to_string() });
+            self.headers.push(Header {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
         }
     }
 
     /// Append a header (keeps existing ones; used for multi-valued headers).
     pub fn add_header(&mut self, name: &str, value: &str) {
-        self.headers.push(Header { name: name.to_string(), value: value.to_string() });
+        self.headers.push(Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
     }
 
     /// Prepend a header (used for inserting a `Via`/`Record-Route` hop).
     pub fn push_header(&mut self, name: &str, value: &str) {
-        self.headers.insert(0, Header { name: name.to_string(), value: value.to_string() });
+        self.headers.insert(
+            0,
+            Header {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        );
     }
 
     /// Serialize to a SIP datagram, auto-filling `Content-Length`.
@@ -219,7 +243,9 @@ pub fn parameter(value: &str, name: &str) -> Option<String> {
         .map(str::trim)
         .filter_map(|p| {
             let (k, v) = p.split_once('=')?;
-            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
         })
         .next()
 }
@@ -278,7 +304,11 @@ fn parse_start_line(line: &str) -> Result<StartLine, SipError> {
             .and_then(|c| c.parse::<u16>().ok())
             .ok_or_else(|| SipError::Malformed("invalid status code".into()))?;
         let reason = parts.next().unwrap_or_default().to_string();
-        Ok(StartLine::Status { version, code, reason })
+        Ok(StartLine::Status {
+            version,
+            code,
+            reason,
+        })
     } else {
         let mut parts = line.splitn(3, ' ');
         let method = parts
@@ -290,7 +320,11 @@ fn parse_start_line(line: &str) -> Result<StartLine, SipError> {
             .ok_or_else(|| SipError::Malformed("missing request URI".into()))?
             .to_string();
         let version = parts.next().unwrap_or_default().to_string();
-        Ok(StartLine::Request { method, request_uri, version })
+        Ok(StartLine::Request {
+            method,
+            request_uri,
+            version,
+        })
     }
 }
 
@@ -338,7 +372,10 @@ pub fn parse_message(input: &[u8]) -> Result<SipMessage, SipError> {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| SipError::Malformed(format!("malformed header line: {line:?}")))?;
-        headers.push(Header { name: name.trim().to_string(), value: value.trim().to_string() });
+        headers.push(Header {
+            name: name.trim().to_string(),
+            value: value.trim().to_string(),
+        });
     }
 
     let content_length = headers
@@ -353,7 +390,11 @@ pub fn parse_message(input: &[u8]) -> Result<SipMessage, SipError> {
 
     let body = body_after_sep[..content_length].to_vec();
 
-    Ok(SipMessage { start, headers, body })
+    Ok(SipMessage {
+        start,
+        headers,
+        body,
+    })
 }
 
 fn serialize(msg: &SipMessage) -> Vec<u8> {
@@ -361,10 +402,18 @@ fn serialize(msg: &SipMessage) -> Vec<u8> {
 
     let mut out = String::with_capacity(512);
     match &msg.start {
-        StartLine::Request { method, request_uri, version } => {
+        StartLine::Request {
+            method,
+            request_uri,
+            version,
+        } => {
             let _ = write!(out, "{} {} {}\r\n", method.as_str(), request_uri, version);
         }
-        StartLine::Status { version, code, reason } => {
+        StartLine::Status {
+            version,
+            code,
+            reason,
+        } => {
             let _ = write!(out, "{} {} {}\r\n", version, code, reason);
         }
     }

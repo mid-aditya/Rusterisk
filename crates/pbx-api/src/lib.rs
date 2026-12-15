@@ -49,7 +49,9 @@ impl ApiServer {
         let rest =
             RestApi::new(rest_config, auth.clone(), metrics.clone(), webhook.clone()).await?;
         let ws = WsServer::new(ws_config, auth.clone(), metrics.clone());
-        let grpc = GrpcServer::new(grpc_config, auth.clone(), metrics.clone()).await.map_err(ApiError::Grpc)?;
+        let grpc = GrpcServer::new(grpc_config, auth.clone(), metrics.clone())
+            .await
+            .map_err(ApiError::Grpc)?;
 
         Ok(Self {
             rest,
@@ -73,7 +75,11 @@ impl ApiServer {
         let grpc_handle = self.grpc.start();
 
         // Wait for all servers
-        tokio::try_join!(async move { Ok::<_, ApiError>(rest_handle) }, async move { Ok::<_, ApiError>(ws_handle) }, async move { Ok::<_, ApiError>(grpc_handle) })?;
+        tokio::try_join!(
+            async move { Ok::<_, ApiError>(rest_handle) },
+            async move { Ok::<_, ApiError>(ws_handle) },
+            async move { Ok::<_, ApiError>(grpc_handle) }
+        )?;
 
         Ok(())
     }

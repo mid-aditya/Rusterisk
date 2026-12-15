@@ -5,12 +5,24 @@ use crate::model::{CallId, CallSession, CallState, Endpoint, Subscription, Subsc
 #[derive(Debug, Clone)]
 pub enum Event {
     EndpointRegistered(Endpoint),
-    EndpointUnregistered { aor: String },
+    EndpointUnregistered {
+        aor: String,
+    },
     CallCreated(CallSession),
-    CallStateChanged { call_id: CallId, state: CallState },
+    CallStateChanged {
+        call_id: CallId,
+        state: CallState,
+    },
     SubscriptionCreated(Subscription),
-    SubscriptionStateChanged { call_id: CallId, local_tag: String, state: SubscriptionState },
-    SubscriptionTerminated { call_id: CallId, local_tag: String },
+    SubscriptionStateChanged {
+        call_id: CallId,
+        local_tag: String,
+        state: SubscriptionState,
+    },
+    SubscriptionTerminated {
+        call_id: CallId,
+        local_tag: String,
+    },
     /// DTMF digit received via SIP INFO (RFC 4733)
     DtmfReceived {
         call_id: CallId,

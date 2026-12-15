@@ -15,7 +15,11 @@ pub enum DialplanError {
     ParseError { line: usize, message: String },
 
     #[error("extension not found: {context}/{exten}/{priority}")]
-    ExtensionNotFound { context: String, exten: String, priority: u32 },
+    ExtensionNotFound {
+        context: String,
+        exten: String,
+        priority: u32,
+    },
 
     #[error("invalid priority: {0}")]
     InvalidPriority(String),
@@ -203,34 +207,44 @@ pub struct DialArgs {
 pub enum Expr {
     Literal(String),
     Variable(String),
-    FunctionCall { name: String, args: Vec<Expr> },
-    BinaryOp { left: Box<Expr>, op: BinaryOp, right: Box<Expr> },
-    UnaryOp { op: UnaryOp, expr: Box<Expr> },
+    FunctionCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    BinaryOp {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    UnaryOp {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
 }
 
 /// Binary operators for expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
-    Eq,      // =
-    Ne,      // !=
-    Lt,      // <
-    Le,      // <=
-    Gt,      // >
-    Ge,      // >=
-    And,     // &
-    Or,      // |
-    Add,     // +
-    Sub,     // -
-    Mul,     // *
-    Div,     // /
-    Mod,     // %
+    Eq,  // =
+    Ne,  // !=
+    Lt,  // <
+    Le,  // <=
+    Gt,  // >
+    Ge,  // >=
+    And, // &
+    Or,  // |
+    Add, // +
+    Sub, // -
+    Mul, // *
+    Div, // /
+    Mod, // %
 }
 
 /// Unary operators for expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
-    Not,    // !
-    Neg,    // -
+    Not, // !
+    Neg, // -
 }
 
 /// The complete dialplan containing all contexts.
@@ -315,9 +329,13 @@ impl Parser {
             }
 
             // Parse extension line: exten => pattern,priority,application(args)
-            if self.starts_with("exten") || self.starts_with("exten=>") || self.starts_with("exten =") {
+            if self.starts_with("exten")
+                || self.starts_with("exten=>")
+                || self.starts_with("exten =")
+            {
                 let (exten_pattern, priority, action) = self.parse_extension_line()?;
-                context.extensions
+                context
+                    .extensions
                     .entry(exten_pattern.clone())
                     .or_insert_with(|| Extension::new(exten_pattern))
                     .add_priority(priority, action);
@@ -400,7 +418,9 @@ impl Parser {
             self.advance(1);
         }
         let num_str = &self.input[start..self.position];
-        num_str.parse().map_err(|_| self.error("invalid priority number"))
+        num_str
+            .parse()
+            .map_err(|_| self.error("invalid priority number"))
     }
 
     fn parse_application(&mut self) -> Result<Priority, DialplanError> {
@@ -473,7 +493,11 @@ impl Parser {
             "GOTO" => {
                 if args.len() >= 3 {
                     Priority::Goto(GotoTarget {
-                        context: if args[0].is_empty() { None } else { Some(args[0].clone()) },
+                        context: if args[0].is_empty() {
+                            None
+                        } else {
+                            Some(args[0].clone())
+                        },
                         exten: args[1].clone(),
                         priority: self.parse_priority_spec(&args[2]),
                     })
@@ -499,14 +523,26 @@ impl Parser {
                     let true_target = if args.len() > 1 {
                         self.parse_goto_target(&args[1])
                     } else {
-                        GotoTarget { context: None, exten: "".to_string(), priority: PrioritySpec::Next }
+                        GotoTarget {
+                            context: None,
+                            exten: "".to_string(),
+                            priority: PrioritySpec::Next,
+                        }
                     };
                     let false_target = if args.len() > 2 {
                         self.parse_goto_target(&args[2])
                     } else {
-                        GotoTarget { context: None, exten: "".to_string(), priority: PrioritySpec::Next }
+                        GotoTarget {
+                            context: None,
+                            exten: "".to_string(),
+                            priority: PrioritySpec::Next,
+                        }
                     };
-                    Priority::GotoIf(GotoIf { condition, true_target, false_target })
+                    Priority::GotoIf(GotoIf {
+                        condition,
+                        true_target,
+                        false_target,
+                    })
                 } else {
                     Priority::App(AppCall { name, args })
                 }
@@ -523,7 +559,11 @@ impl Parser {
             "GOSUB" => {
                 if args.len() >= 3 {
                     Priority::Gosub(GotoTarget {
-                        context: if args[0].is_empty() { None } else { Some(args[0].clone()) },
+                        context: if args[0].is_empty() {
+                            None
+                        } else {
+                            Some(args[0].clone())
+                        },
                         exten: args[1].clone(),
                         priority: self.parse_priority_spec(&args[2]),
                     })
@@ -597,7 +637,11 @@ impl Parser {
         let parts: Vec<&str> = s.split(',').collect();
         match parts.len() {
             3 => GotoTarget {
-                context: if parts[0].is_empty() { None } else { Some(parts[0].trim().to_string()) },
+                context: if parts[0].is_empty() {
+                    None
+                } else {
+                    Some(parts[0].trim().to_string())
+                },
                 exten: parts[1].trim().to_string(),
                 priority: self.parse_priority_spec(parts[2].trim()),
             },
@@ -611,7 +655,11 @@ impl Parser {
                 exten: parts[0].trim().to_string(),
                 priority: PrioritySpec::Next,
             },
-            _ => GotoTarget { context: None, exten: "".to_string(), priority: PrioritySpec::Next },
+            _ => GotoTarget {
+                context: None,
+                exten: "".to_string(),
+                priority: PrioritySpec::Next,
+            },
         }
     }
 
@@ -628,7 +676,10 @@ impl Parser {
             let args = args_str.split(',').map(|a| a.trim().to_string()).collect();
             AppCall { name, args }
         } else {
-            AppCall { name: s.trim().to_string(), args: vec![] }
+            AppCall {
+                name: s.trim().to_string(),
+                args: vec![],
+            }
         }
     }
 
@@ -772,29 +823,37 @@ impl DialplanEngine {
         }
     }
 
-    pub fn execute(&mut self, context: &str, exten: &str, priority: u32) -> Result<(), DialplanError> {
+    pub fn execute(
+        &mut self,
+        context: &str,
+        exten: &str,
+        priority: u32,
+    ) -> Result<(), DialplanError> {
         let mut current_context = context.to_string();
         let mut current_exten = exten.to_string();
         let mut current_priority = priority;
 
         loop {
-            let ctx = self.dialplan.get_context(&current_context)
-                .ok_or_else(|| DialplanError::ExtensionNotFound {
+            let ctx = self.dialplan.get_context(&current_context).ok_or_else(|| {
+                DialplanError::ExtensionNotFound {
                     context: current_context.clone(),
                     exten: current_exten.clone(),
                     priority: current_priority,
-                })?;
+                }
+            })?;
 
             // Find matching extension (handle patterns)
             let matched_exten = self.find_matching_extension(ctx, &current_exten)?;
-            let ext = ctx.extensions.get(&matched_exten)
-                .ok_or_else(|| DialplanError::ExtensionNotFound {
+            let ext = ctx.extensions.get(&matched_exten).ok_or_else(|| {
+                DialplanError::ExtensionNotFound {
                     context: current_context.clone(),
                     exten: current_exten.clone(),
                     priority: current_priority,
-                })?;
+                }
+            })?;
 
-            let action = ext.get_priority(current_priority)
+            let action = ext
+                .get_priority(current_priority)
                 .ok_or_else(|| DialplanError::ExtensionNotFound {
                     context: current_context.clone(),
                     exten: current_exten.clone(),
@@ -806,7 +865,8 @@ impl DialplanEngine {
             let next_priority = ext.next_priority(current_priority);
 
             // Execute the action
-            let result = self.execute_action(&action, &current_context, &current_exten, current_priority)?;
+            let result =
+                self.execute_action(&action, &current_context, &current_exten, current_priority)?;
 
             match result {
                 ExecutionResult::Continue => {
@@ -821,19 +881,22 @@ impl DialplanEngine {
                     current_context = target.context.unwrap_or(current_context);
                     current_exten = target.exten;
                     // Need to re-get extension for resolve_priority
-                    let ctx = self.dialplan.get_context(&current_context)
-                        .ok_or_else(|| DialplanError::ExtensionNotFound {
+                    let ctx = self.dialplan.get_context(&current_context).ok_or_else(|| {
+                        DialplanError::ExtensionNotFound {
                             context: current_context.clone(),
                             exten: current_exten.clone(),
                             priority: current_priority,
-                        })?;
-                    let ext = ctx.extensions.get(&current_exten)
-                        .ok_or_else(|| DialplanError::ExtensionNotFound {
+                        }
+                    })?;
+                    let ext = ctx.extensions.get(&current_exten).ok_or_else(|| {
+                        DialplanError::ExtensionNotFound {
                             context: current_context.clone(),
                             exten: current_exten.clone(),
                             priority: current_priority,
-                        })?;
-                    current_priority = self.resolve_priority(target.priority, current_priority, ext)?;
+                        }
+                    })?;
+                    current_priority =
+                        self.resolve_priority(target.priority, current_priority, ext)?;
                 }
                 ExecutionResult::Gosub(frame) => {
                     let context = frame.context.clone();
@@ -845,7 +908,9 @@ impl DialplanEngine {
                     current_priority = priority;
                 }
                 ExecutionResult::Return => {
-                    let frame = self.gosub_stack.pop()
+                    let frame = self
+                        .gosub_stack
+                        .pop()
                         .ok_or(DialplanError::ReturnWithoutGosub)?;
                     current_context = frame.return_context;
                     current_exten = frame.return_exten;
@@ -895,12 +960,17 @@ impl DialplanEngine {
         }
     }
 
-    fn resolve_priority(&self, spec: PrioritySpec, current: u32, ext: &Extension) -> Result<u32, DialplanError> {
+    fn resolve_priority(
+        &self,
+        spec: PrioritySpec,
+        current: u32,
+        ext: &Extension,
+    ) -> Result<u32, DialplanError> {
         match spec {
             PrioritySpec::Number(n) => Ok(n),
-            PrioritySpec::Next => ext.next_priority(current).ok_or_else(|| {
-                DialplanError::InvalidPriority("no next priority".to_string())
-            }),
+            PrioritySpec::Next => ext
+                .next_priority(current)
+                .ok_or_else(|| DialplanError::InvalidPriority("no next priority".to_string())),
             PrioritySpec::Same => Ok(current),
             PrioritySpec::Label(_) => {
                 // Labels not fully implemented yet
@@ -925,7 +995,11 @@ impl DialplanEngine {
             Priority::Goto(target) => Ok(ExecutionResult::Goto(target.clone())),
             Priority::GotoIf(goto_if) => {
                 let cond = self.eval_condition(&goto_if.condition)?;
-                Ok(ExecutionResult::Goto(if cond { goto_if.true_target.clone() } else { goto_if.false_target.clone() }))
+                Ok(ExecutionResult::Goto(if cond {
+                    goto_if.true_target.clone()
+                } else {
+                    goto_if.false_target.clone()
+                }))
             }
             Priority::ExecIf(exec_if) => {
                 let cond = self.eval_condition(&exec_if.condition)?;
@@ -939,7 +1013,11 @@ impl DialplanEngine {
                 let frame = GosubFrame {
                     context: target.context.clone().unwrap_or(context.to_string()),
                     exten: target.exten.clone(),
-                    priority: self.resolve_priority(target.priority.clone(), priority, &Extension::new("".to_string()))?,
+                    priority: self.resolve_priority(
+                        target.priority.clone(),
+                        priority,
+                        &Extension::new("".to_string()),
+                    )?,
                     return_context: context.to_string(),
                     return_exten: exten.to_string(),
                     return_priority: priority + 1,
@@ -996,9 +1074,11 @@ impl DialplanEngine {
         // Simplified condition evaluation
         match expr {
             Expr::Literal(s) => Ok(!s.is_empty() && s != "0" && s.to_lowercase() != "false"),
-            Expr::Variable(name) => {
-                Ok(self.variables.get(name).map(|v| !v.is_empty() && v != "0").unwrap_or(false))
-            }
+            Expr::Variable(name) => Ok(self
+                .variables
+                .get(name)
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false)),
             _ => Ok(false),
         }
     }
