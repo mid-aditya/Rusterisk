@@ -66,7 +66,7 @@ Source of truth: the current repo contents, not the target roadmap.
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; no digest auth, expiry sweep, or multi-contact yet |
-| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; INFO/UPDATE/PRACK still return 501, re-INVITE not dispatched. Handler test baseline: 14/20 active green, 6 ignored failures |
+| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; INFO/UPDATE/PRACK still return 501, re-INVITE not dispatched. Handler test baseline: 15/20 active green, 5 ignored failures |
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow; codec negotiation/transcoding/RTCP not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | module exists, full SFU not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -136,11 +136,11 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**86 passed, 0 failed, 6 ignored**. The 6 ignored tests in
+**91 passed, 0 failed, 5 ignored**. The 5 ignored tests in
 `crates/pbx-sip/tests/sip_handler_scenarios.rs` encode intended SIP behavior
-that is still broken (INFO/UPDATE/PRACK dispatch, re-INVITE, digest auth,
-display-name AOR — see `tasks/agent-progress.md`); running them with
-`-- --ignored` currently fails 6/6. Do not describe those features as
+that is still broken (INFO/UPDATE/PRACK dispatch, re-INVITE, digest auth —
+see `tasks/agent-progress.md`); running them with `-- --ignored` currently
+fails 5/5. Do not describe those features as
 working until the owning Epic 1/2 tasks turn them green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,

@@ -47,7 +47,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
   - Integrasi `crates/pbx-server/src/main.rs`: `tokio::select!` antara recv UDP dan deadline timer; handler dibungkus `TransactionLayer`; `Outbound` derive `Debug, Clone`; export API di `pbx-sip/lib.rs`.
   - Tes: 7 unit test di `transaction.rs` + 2 integration test di `tests/transaction_handler.rs` (duplikat REGISTER diabsorpsi dan 200 cached dikirim ulang; retransmisi INVITE Timer A berhenti setelah 180).
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip -p pbx-server --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **86 passed, 0 failed, 6 ignored**.
-- [ ] **R-103** Parser compact header/display name/multi-contact
+- [x] **R-103** Parser compact header/display name/multi-contact — 2026-12-15
+  - `crates/pbx-sip/src/message.rs`: normalisasi RFC 3261 compact header (`v/f/t/i/l/m/c/dll` dll) dipakai saat parse, lookup `header`/`header_all`, dan `set/add/push_header`; `l:` compact Content-Length ikut dipakai untuk framing body; display name ditangani `extract_uri`/`uri_user`/`parameter` (aware quote & `<...>`); multi-Contact dipecah per top-level comma tanpa memotong koma di display name ter-quote; alias `m`/`Contact` konsisten.
+  - Skenario 20 (REGISTER/INVITE dengan display name) di-unignore → 15/20 aktif.
+  - Tes: 4 unit test baru di `message::tests` (compact header + body, display name/parameter, multi-contact, alias compact).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **91 passed, 0 failed, 5 ignored**; baseline `--ignored` → 0 passed, 5 failed (14–17, 19).
 - [ ] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487
 - [ ] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher
 - [ ] **R-106** Forking, Record-Route/Route, loop detection

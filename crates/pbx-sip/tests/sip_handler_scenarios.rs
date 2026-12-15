@@ -1,9 +1,9 @@
 //! Permanent handler-level integration scenarios for the SIP dispatcher.
 //!
-//! Scenarios 1-13 and 18 exercise behavior supported by the two-leg B2BUA
-//! handler. Scenarios 14-17, 19, and 20 encode remaining intended RFC 3261 /
-//! Asterisk-compatible behavior and are marked `#[ignore]` until their owning
-//! Epic 1/2 task lands.
+//! Scenarios 1-13, 18, and 20 exercise behavior supported by the two-leg B2BUA
+//! handler and parser. Scenarios 14-17 and 19 encode remaining intended RFC
+//! 3261 / Asterisk-compatible behavior and are marked `#[ignore]` until their
+//! owning Epic 1/2 task lands.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -682,7 +682,6 @@ fn scenario_19_register_from_other_address_requires_auth() {
 }
 
 #[test]
-#[ignore = "R-103: display-name headers corrupt AOR extraction (404 on INVITE)"]
 fn scenario_20_invite_extension_with_display_name_succeeds() {
     let (handler, _events) = setup();
     let peer = loopback(5200);

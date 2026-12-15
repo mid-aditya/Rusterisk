@@ -2,10 +2,9 @@
 //! Phase 1: `REGISTER`, `OPTIONS`, `INVITE`, `ACK`, `BYE`, `CANCEL` and their
 //! responses.
 //!
-//! ponytail: hand-rolled minimal parser (CRLF framing, one Via/Record-Route
-//! hop, no header folding), adequate for a single-domain signaling bridge.
-//! Upgrade path: swap the parsing core for `rsip` when full RFC 3261 grammar
-//! (compact forms, multi-homed Via stacks, multipart bodies) is required.
+//! The parser normalizes RFC 3261 compact header forms, handles display names
+//! and splits comma-separated multi-value `Contact` headers while preserving
+//! quoted commas.
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,6 +103,73 @@ pub struct Header {
     pub value: String,
 }
 
+/// RFC 3261 compact header names mapped to canonical long forms.
+fn canonical_header_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.len() != 1 {
+        return trimmed;
+    }
+    match trimmed.as_bytes()[0].to_ascii_lowercase() {
+        b'a' => "Accept-Contact",
+        b'b' => "Referred-By",
+        b'c' => "Content-Type",
+        b'd' => "Request-Disposition",
+        b'e' => "Content-Encoding",
+        b'f' => "From",
+        b'i' => "Call-ID",
+        b'j' => "Reject-Contact",
+        b'k' => "Supported",
+        b'l' => "Content-Length",
+        b'm' => "Contact",
+        b'o' => "Event",
+        b'r' => "Refer-To",
+        b's' => "Subject",
+        b't' => "To",
+        b'u' => "Allow-Events",
+        b'v' => "Via",
+        b'x' => "Session-Expires",
+        b'y' => "Identity",
+        _ => trimmed,
+    }
+}
+
+fn header_name_matches(stored: &str, query: &str) -> bool {
+    canonical_header_name(stored).eq_ignore_ascii_case(canonical_header_name(query))
+}
+
+fn split_top_level_commas(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '<' if !in_quotes => angle_depth += 1,
+            '>' if !in_quotes && angle_depth > 0 => angle_depth -= 1,
+            ',' if !in_quotes && angle_depth == 0 => {
+                let part = value[start..idx].trim();
+                if !part.is_empty() {
+                    parts.push(part.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    parts
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartLine {
     Request {
@@ -178,14 +244,14 @@ impl SipMessage {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .find(|h| header_name_matches(&h.name, name))
             .map(|h| h.value.as_str())
     }
 
     pub fn header_all(&self, name: &str) -> Vec<&str> {
         self.headers
             .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case(name))
+            .filter(|h| header_name_matches(&h.name, name))
             .map(|h| h.value.as_str())
             .collect()
     }
@@ -195,12 +261,12 @@ impl SipMessage {
         if let Some(h) = self
             .headers
             .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .find(|h| header_name_matches(&h.name, name))
         {
             h.value = value.to_string();
         } else {
             self.headers.push(Header {
-                name: name.to_string(),
+                name: canonical_header_name(name).to_string(),
                 value: value.to_string(),
             });
         }
@@ -209,7 +275,7 @@ impl SipMessage {
     /// Append a header (keeps existing ones; used for multi-valued headers).
     pub fn add_header(&mut self, name: &str, value: &str) {
         self.headers.push(Header {
-            name: name.to_string(),
+            name: canonical_header_name(name).to_string(),
             value: value.to_string(),
         });
     }
@@ -219,7 +285,7 @@ impl SipMessage {
         self.headers.insert(
             0,
             Header {
-                name: name.to_string(),
+                name: canonical_header_name(name).to_string(),
                 value: value.to_string(),
             },
         );
@@ -235,32 +301,73 @@ impl SipMessage {
     }
 }
 
-/// Extract a `;param=value` from a header value (e.g. the `tag` of a `From`/`To`).
+/// Extract a top-level `;param=value` from a header value (ignores quotes and
+/// URI parameters inside `<...>`).
 pub fn parameter(value: &str, name: &str) -> Option<String> {
-    value
-        .split(';')
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '<' if !in_quotes => angle_depth += 1,
+            '>' if !in_quotes && angle_depth > 0 => angle_depth -= 1,
+            ';' if !in_quotes && angle_depth == 0 => {
+                segments.push(&value[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&value[start..]);
+
+    segments
+        .into_iter()
         .skip(1)
-        .map(str::trim)
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            k.trim()
+        .filter_map(|segment| {
+            let (key, val) = segment.split_once('=')?;
+            key.trim()
                 .eq_ignore_ascii_case(name)
-                .then(|| v.trim().to_string())
+                .then(|| val.trim().to_string())
         })
         .next()
 }
 
+/// Extract the URI from a header value, handling display names like
+/// `"Alice, A." <sip:alice@host>;tag=1` as well as bare URIs.
+pub fn extract_uri(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if let Some(start) = trimmed.find('<') {
+        let after = &trimmed[start + 1..];
+        let end = after.find('>')?;
+        let uri = after[..end].trim();
+        return (!uri.is_empty()).then_some(uri);
+    }
+    let end = trimmed.find([';', '?']).unwrap_or(trimmed.len());
+    let uri = trimmed[..end].trim();
+    (!uri.is_empty()).then_some(uri)
+}
+
 /// Extract the user part of a SIP/SIPS/TEL URI, lowercased.
 pub fn uri_user(uri: &str) -> Option<String> {
-    let s = uri.trim();
-    let s = s.strip_prefix('<').unwrap_or(s);
-    let s = s
-        .strip_prefix("sip:")
-        .or_else(|| s.strip_prefix("sips:"))
-        .or_else(|| s.strip_prefix("tel:"))
+    let s = extract_uri(uri)?;
+    let stripped = ["sip:", "sips:", "tel:"]
+        .into_iter()
+        .find_map(|scheme| {
+            s.get(..scheme.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                .map(|_| &s[scheme.len()..])
+        })
         .unwrap_or(s);
-    let s = s.split([';', '?']).next()?;
-    let user = s.split('@').next()?;
+    let stripped = stripped.split([';', '?']).next()?;
+    let user = stripped.split('@').next()?.trim();
     if user.is_empty() {
         None
     } else {
@@ -372,10 +479,21 @@ pub fn parse_message(input: &[u8]) -> Result<SipMessage, SipError> {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| SipError::Malformed(format!("malformed header line: {line:?}")))?;
-        headers.push(Header {
-            name: name.trim().to_string(),
-            value: value.trim().to_string(),
-        });
+        let canonical = canonical_header_name(name).to_string();
+        let value = value.trim();
+        if canonical.eq_ignore_ascii_case("Contact") {
+            for contact in split_top_level_commas(value) {
+                headers.push(Header {
+                    name: canonical.clone(),
+                    value: contact,
+                });
+            }
+        } else {
+            headers.push(Header {
+                name: canonical,
+                value: value.to_string(),
+            });
+        }
     }
 
     let content_length = headers
@@ -425,4 +543,95 @@ fn serialize(msg: &SipMessage) -> Vec<u8> {
     let mut buf = out.into_bytes();
     buf.extend_from_slice(&msg.body);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_headers_are_normalized_and_compact_content_length_parsed() {
+        let raw = "INVITE sip:bob@localhost SIP/2.0\r\n\
+                   v: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1\r\n\
+                   f: \"Alice, A.\" <sip:Alice@localhost>;tag=t1\r\n\
+                   t: <sip:bob@localhost>\r\n\
+                   i: compact-call\r\n\
+                   CSeq: 1 INVITE\r\n\
+                   m: <sip:alice@127.0.0.1:5060>;expires=60\r\n\
+                   c: application/sdp\r\n\
+                   l: 5\r\n\r\nhello";
+        let msg = parse_message(raw.as_bytes()).expect("parse compact headers");
+        assert_eq!(msg.header("v"), msg.header("Via"));
+        assert!(msg.header("Via").unwrap().contains("branch=z9hG4bK1"));
+        assert_eq!(
+            msg.header("From"),
+            Some("\"Alice, A.\" <sip:Alice@localhost>;tag=t1")
+        );
+        assert_eq!(msg.header("f"), msg.header("From"));
+        assert_eq!(msg.header("t"), Some("<sip:bob@localhost>"));
+        assert_eq!(msg.header("Call-ID"), Some("compact-call"));
+        assert_eq!(msg.header("i"), Some("compact-call"));
+        assert_eq!(
+            msg.header("Contact"),
+            Some("<sip:alice@127.0.0.1:5060>;expires=60")
+        );
+        assert_eq!(msg.header("Content-Type"), Some("application/sdp"));
+        assert_eq!(msg.header("l"), Some("5"));
+        assert_eq!(msg.body, b"hello");
+        assert!(msg.headers.iter().any(|h| h.name == "From"));
+        assert!(msg.headers.iter().any(|h| h.name == "Call-ID"));
+    }
+
+    #[test]
+    fn display_name_uris_and_parameters_parse_correctly() {
+        assert_eq!(
+            uri_user("\"Alice Smith\" <sip:Alice@Example.com>;tag=1").as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            uri_user("Bob <sips:bob@host:5061;transport=tls>").as_deref(),
+            Some("bob")
+        );
+        assert_eq!(uri_user("sip:carol@host").as_deref(), Some("carol"));
+        assert_eq!(uri_user("tel:+62812").as_deref(), Some("+62812"));
+        assert_eq!(uri_user("SIP:DAVE@host").as_deref(), Some("dave"));
+
+        let header = "\"Smith; John\" <sip:a@host;transport=tcp>;tag=abc;expires=60";
+        assert_eq!(parameter(header, "tag").as_deref(), Some("abc"));
+        assert_eq!(parameter(header, "expires").as_deref(), Some("60"));
+        assert_eq!(parameter(header, "transport"), None);
+    }
+
+    #[test]
+    fn multi_contact_headers_and_comma_lists_are_split() {
+        let raw = "REGISTER sip:server SIP/2.0\r\n\
+                   v: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1\r\n\
+                   f: \"Alice\" <sip:alice@server>;tag=a1\r\n\
+                   t: <sip:alice@server>\r\n\
+                   i: reg-1\r\n\
+                   CSeq: 1 REGISTER\r\n\
+                   m: <sip:alice@10.0.0.1:5060>;expires=60, \"Bob, B.\" <sip:bob@10.0.0.2:5061>;expires=120\r\n\
+                   m: <sip:carol@10.0.0.3:5062>;expires=30\r\n\
+                   l: 0\r\n\r\n";
+        let msg = parse_message(raw.as_bytes()).expect("parse contacts");
+        let contacts = msg.header_all("Contact");
+        assert_eq!(contacts.len(), 3);
+        assert!(contacts[0].contains("<sip:alice@10.0.0.1:5060>"));
+        assert!(contacts[1].contains("\"Bob, B.\" <sip:bob@10.0.0.2:5061>"));
+        assert!(contacts[2].contains("<sip:carol@10.0.0.3:5062>"));
+        assert_eq!(parameter(contacts[0], "expires").as_deref(), Some("60"));
+        assert_eq!(parameter(contacts[1], "expires").as_deref(), Some("120"));
+        assert_eq!(parameter(contacts[2], "expires").as_deref(), Some("30"));
+        assert_eq!(msg.header_all("m").len(), 3);
+    }
+
+    #[test]
+    fn header_methods_accept_compact_aliases() {
+        let mut msg = SipMessage::new_response(200, "OK");
+        msg.set_header("m", "<sip:alice@host>");
+        assert_eq!(msg.header("Contact"), Some("<sip:alice@host>"));
+        assert_eq!(msg.header("m"), Some("<sip:alice@host>"));
+        msg.add_header("m", "<sip:bob@host>");
+        assert_eq!(msg.header_all("Contact").len(), 2);
+    }
 }
