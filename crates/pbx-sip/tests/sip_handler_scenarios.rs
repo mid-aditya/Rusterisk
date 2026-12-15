@@ -1,8 +1,9 @@
 //! Permanent handler-level integration scenarios for the SIP dispatcher.
 //!
-//! Scenarios 1-6 exercise behavior supported by the current B2BUA-lite handler.
-//! Scenarios 7-20 encode the intended RFC 3261 / Asterisk-compatible behavior
-//! and are marked `#[ignore]` until their owning Epic 1/2 task lands.
+//! Scenarios 1-13 and 18 exercise behavior supported by the two-leg B2BUA
+//! handler. Scenarios 14-17, 19, and 20 encode remaining intended RFC 3261 /
+//! Asterisk-compatible behavior and are marked `#[ignore]` until their owning
+//! Epic 1/2 task lands.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -288,7 +289,6 @@ fn scenario_06_invite_forwarded_to_registered_callee() {
 }
 
 #[test]
-#[ignore = "R-101: callee responses are not routed back to the caller yet"]
 fn scenario_07_ringing_180_from_callee_forwarded_to_caller() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -303,7 +303,6 @@ fn scenario_07_ringing_180_from_callee_forwarded_to_caller() {
 }
 
 #[test]
-#[ignore = "R-101: callee 200 OK is not routed back to the caller yet"]
 fn scenario_08_answer_200_from_callee_forwarded_to_caller() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -318,7 +317,6 @@ fn scenario_08_answer_200_from_callee_forwarded_to_caller() {
 }
 
 #[tokio::test]
-#[ignore = "R-101/R-401: INVITE SDP offer is not rewritten to the RTP relay yet"]
 async fn scenario_09_invite_sdp_offer_rewritten_to_relay() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -351,7 +349,6 @@ async fn scenario_09_invite_sdp_offer_rewritten_to_relay() {
 }
 
 #[tokio::test]
-#[ignore = "R-101/R-401: 200 OK SDP answer is not forwarded/rewritten to the RTP relay yet"]
 async fn scenario_10_answer_sdp_rewritten_to_relay() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -395,7 +392,6 @@ async fn scenario_10_answer_sdp_rewritten_to_relay() {
 }
 
 #[test]
-#[ignore = "R-104: ACK is not routed to the callee leg yet"]
 fn scenario_11_ack_forwarded_to_callee() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -421,7 +417,6 @@ fn scenario_11_ack_forwarded_to_callee() {
 }
 
 #[test]
-#[ignore = "R-104: BYE is not answered/forwarded on an established dialog yet"]
 fn scenario_12_bye_returns_200_and_forwards_to_callee() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -450,7 +445,6 @@ fn scenario_12_bye_returns_200_and_forwards_to_callee() {
 }
 
 #[test]
-#[ignore = "R-104: CANCEL returns 481 instead of 200/487"]
 fn scenario_13_cancel_returns_200_and_487() {
     let (handler, _events) = setup();
     let caller = loopback(5100);
@@ -621,7 +615,6 @@ fn scenario_17_reinvite_hold_returns_200_answer() {
 }
 
 #[test]
-#[ignore = "R-105: REFER requires established dialog routing/tag correlation"]
 fn scenario_18_refer_returns_202_and_invites_target() {
     let (handler, _events) = setup();
     let caller = loopback(5100);

@@ -37,7 +37,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
 
 ## Epic 1 — SIP Core
 
-- [ ] **R-101** Desain ulang dialog B2BUA dua leg terpisah
+- [x] **R-101** Desain ulang dialog B2BUA dua leg terpisah — 2026-12-15
+  - `crates/pbx-sip/src/handler.rs`: `CallLeg` punya `peer_key`; caller leg (UAS) dan callee leg (UAC) memakai local tag terpisah; response dicocokkan via From tag UAC lalu diteruskan ke caller dengan rewrite tag From/To, transisi state UAC+UAS, strip Via teratas; SDP offer/answer di-rewrite ke RTP relay (relay di-bind tanpa memegang guard DashMap saat await, `set_peer` untuk kedua sisi); Contact di-rewrite ke alamat B2BUA; in-dialog ACK/BYE/CANCEL/REFER dirutekan ke peer leg.
+  - Skenario SIP aktif naik 6/20 → 14/20: skenario 7–13 dan 18 di-unignore.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **77 passed, 0 failed, 6 ignored**; baseline `--ignored` → 0 passed, 6 failed (14–17, 19, 20).
+  - Sisa ignored dipetakan ke: R-105 (14–17 INFO/UPDATE/PRACK/re-INVITE), R-202 (19 anti-hijack), R-103 (20 display name).
 - [ ] **R-102** Transaction layer RFC 3261 + timer + retransmisi
 - [ ] **R-103** Parser compact header/display name/multi-contact
 - [ ] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487
