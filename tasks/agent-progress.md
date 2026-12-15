@@ -52,7 +52,11 @@ Gerbang Epic 0: CI hijau, semua unit test lolos. (Workflow CI tersedia; run remo
   - Skenario 20 (REGISTER/INVITE dengan display name) di-unignore → 15/20 aktif.
   - Tes: 4 unit test baru di `message::tests` (compact header + body, display name/parameter, multi-contact, alias compact).
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **91 passed, 0 failed, 5 ignored**; baseline `--ignored` → 0 passed, 5 failed (14–17, 19).
-- [ ] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487
+- [x] **R-104** REGISTER/OPTIONS/INVITE/100/180/183/200/ACK/BYE/CANCEL+487 — 2026-12-15
+  - `TransactionLayer`: auto-ACK final non-2xx INVITE (Via branch sama, CSeq `<n> ACK`, To dari response, Route disalin), termasuk retransmisi final yang tetap di-ACK ulang; response duplikat tetap diabsorpsi.
+  - Test baru `crates/pbx-sip/tests/basic_call_flow.rs` (5): 183 forward dengan Require/RSeq, BYE dari callee → 200 + forward ke caller, CANCEL → 200 CANCEL + 487 CSeq INVITE + forward CANCEL, 486 → diteruskan ke caller + ACK otomatis ke callee, REGISTER compact header end-to-end.
+  - Unit test tambahan di `transaction::tests` untuk auto-ACK non-2xx + absorb duplicate.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **97 passed, 0 failed, 5 ignored**; baseline `--ignored` → 0 passed, 5 failed (14–17, 19).
 - [ ] **R-105** re-INVITE, REFER, UPDATE, PRACK/100rel, INFO DTMF terhubung ke dispatcher
 - [ ] **R-106** Forking, Record-Route/Route, loop detection
 - [ ] **R-107** Registrar expiry multi-contact

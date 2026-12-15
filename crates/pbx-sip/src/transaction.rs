@@ -366,19 +366,30 @@ impl TransactionLayer {
             method: cseq_method.as_str().to_string(),
         };
 
-        let Some(tx) = self.client.get_mut(&key) else {
-            return Received::default();
-        };
-        if status < 200 {
-            tx.on_provisional(now, self.config);
-            return Received {
-                deliver: Some(bytes.to_vec()),
-                outbound: Vec::new(),
+        let (was_final, remove_now, outbound) = {
+            let Some(tx) = self.client.get_mut(&key) else {
+                return Received::default();
             };
-        }
-
-        let was_final = tx.final_status.is_some();
-        let remove_now = tx.on_final(status, now, self.config);
+            if status < 200 {
+                tx.on_provisional(now, self.config);
+                return Received {
+                    deliver: Some(bytes.to_vec()),
+                    outbound: Vec::new(),
+                };
+            }
+            let was_final = tx.final_status.is_some();
+            let remove_now = tx.on_final(status, now, self.config);
+            let mut outbound = Vec::new();
+            if tx.inviting && status >= 300 {
+                if let Some(ack) = build_non_2xx_ack(&tx.request, msg) {
+                    outbound.push(Outbound {
+                        bytes: ack,
+                        addr: tx.peer,
+                    });
+                }
+            }
+            (was_final, remove_now, outbound)
+        };
         if remove_now {
             self.client.remove(&key);
         }
@@ -388,7 +399,7 @@ impl TransactionLayer {
             } else {
                 Some(bytes.to_vec())
             },
-            outbound: Vec::new(),
+            outbound,
         }
     }
 
@@ -521,6 +532,34 @@ impl TransactionLayer {
 
         result
     }
+}
+
+fn build_non_2xx_ack(request_bytes: &[u8], response: &SipMessage) -> Option<Vec<u8>> {
+    let request = parse_message(request_bytes).ok()?;
+    let request_uri = request.request_uri()?;
+    let mut ack = SipMessage::new_request(Method::Ack, request_uri);
+    for via in request.header_all("Via") {
+        ack.add_header("Via", via);
+    }
+    ack.set_header(
+        "Max-Forwards",
+        request.header("Max-Forwards").unwrap_or("70"),
+    );
+    if let Some(from) = request.header("From") {
+        ack.set_header("From", from);
+    }
+    if let Some(to) = response.header("To") {
+        ack.set_header("To", to);
+    }
+    if let Some(call_id) = request.header("Call-ID") {
+        ack.set_header("Call-ID", call_id);
+    }
+    let cseq_num = request.header("CSeq")?.split_whitespace().next()?;
+    ack.set_header("CSeq", &format!("{cseq_num} ACK"));
+    for route in request.header_all("Route") {
+        ack.add_header("Route", route);
+    }
+    Some(ack.into_bytes())
 }
 
 fn request_tx_method(method: &Method) -> String {
@@ -800,5 +839,37 @@ mod tests {
         let duplicate = layer.receive(&invite, addr(5100), t0 + Duration::from_secs(1));
         assert!(duplicate.deliver.is_none());
         assert!(duplicate.outbound.is_empty());
+    }
+
+    #[test]
+    fn invite_client_non_2xx_final_sends_ack_and_absorbs_duplicate() {
+        let mut layer = TransactionLayer::new();
+        let t0 = Instant::now();
+        let branch = new_branch();
+        let invite = request("INVITE", &branch, "c8", 1);
+        layer.send(
+            vec![Outbound {
+                bytes: invite.clone(),
+                addr: addr(5100),
+            }],
+            t0,
+        );
+
+        let busy = response(486, "Busy Here", &branch, "c8", "INVITE", 1);
+        let first = layer.receive(&busy, addr(5100), t0 + Duration::from_millis(100));
+        assert!(first.deliver.is_some());
+        assert_eq!(first.outbound.len(), 1);
+        let ack = parse(&first.outbound[0].bytes);
+        assert_eq!(ack.method(), Some(&Method::Ack));
+        assert_eq!(ack.header("CSeq"), Some("1 ACK"));
+        let ack_via = ack.header("Via").expect("ACK Via");
+        assert!(ack_via.contains(&branch));
+        let ack_to = ack.header("To").expect("ACK To");
+        assert!(ack_to.contains("tag=t2"));
+        assert_eq!(first.outbound[0].addr, addr(5100));
+
+        let duplicate = layer.receive(&busy, addr(5100), t0 + Duration::from_millis(200));
+        assert!(duplicate.deliver.is_none());
+        assert_eq!(duplicate.outbound.len(), 1);
     }
 }

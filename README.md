@@ -136,7 +136,7 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**91 passed, 0 failed, 5 ignored**. The 5 ignored tests in
+**97 passed, 0 failed, 5 ignored**. The 5 ignored tests in
 `crates/pbx-sip/tests/sip_handler_scenarios.rs` encode intended SIP behavior
 that is still broken (INFO/UPDATE/PRACK dispatch, re-INVITE, digest auth —
 see `tasks/agent-progress.md`); running them with `-- --ignored` currently
