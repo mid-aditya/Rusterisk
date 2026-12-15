@@ -1,13 +1,13 @@
 //! Call Detail Record (CDR) and Channel Event Logging (CEL) for ACD
 
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use dashmap::DashMap;
-use uuid::Uuid;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info};
+use uuid::Uuid;
 
 use crate::agent::AgentId;
 use crate::queue::QueueId;
@@ -132,7 +132,10 @@ pub struct CdrBatch {
 }
 
 impl CdrBatch {
-    pub fn new(batch_size: usize, flush_interval: Duration) -> (Self, mpsc::UnboundedReceiver<Cdr>) {
+    pub fn new(
+        batch_size: usize,
+        flush_interval: Duration,
+    ) -> (Self, mpsc::UnboundedReceiver<Cdr>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let batcher = Self {
             buffer: DashMap::new(),
@@ -146,7 +149,7 @@ impl CdrBatch {
 
     /// Add a CDR to the batch
     pub fn add(&self, cdr: Cdr) {
-        self.buffer.insert(cdr.id, cdr.clone());
+        self.buffer.insert(cdr.call_id, cdr.clone());
 
         // Send to event channel for real-time processing
         let _ = self.event_tx.send(cdr);
@@ -320,7 +323,13 @@ impl CelLogger {
         let _ = self.event_tx.send(event);
     }
 
-    pub fn log_simple(&self, call_id: Uuid, event_type: CelEventType, channel: &str, state: ChannelState) {
+    pub fn log_simple(
+        &self,
+        call_id: Uuid,
+        event_type: CelEventType,
+        channel: &str,
+        state: ChannelState,
+    ) {
         self.log(CelEvent {
             id: Uuid::new_v4(),
             call_id,
@@ -429,8 +438,23 @@ mod tests {
         let (logger, _rx) = CelLogger::new();
         let call_id = Uuid::new_v4();
 
-        logger.log_simple(call_id, CelEventType::ChannelCreate, "SIP/1001-00000001", ChannelState::Down);
-        logger.log_simple(call_id, CelEventType::ChannelAnswer, "SIP/1001-00000001", ChannelState::Up);
-        logger.log_simple(call_id, CelEventType::ChannelHangup, "SIP/1001-00000001", ChannelState::Down);
+        logger.log_simple(
+            call_id,
+            CelEventType::ChannelCreate,
+            "SIP/1001-00000001",
+            ChannelState::Down,
+        );
+        logger.log_simple(
+            call_id,
+            CelEventType::ChannelAnswer,
+            "SIP/1001-00000001",
+            ChannelState::Up,
+        );
+        logger.log_simple(
+            call_id,
+            CelEventType::ChannelHangup,
+            "SIP/1001-00000001",
+            ChannelState::Down,
+        );
     }
 }

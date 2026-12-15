@@ -219,13 +219,18 @@ fn decode_mulaw(mulaw: &[i16]) -> Vec<i16> {
     mulaw.iter().map(|&b| mulaw_to_linear(b as u8)).collect()
 }
 
-fn mulaw_to_linear(mulaw: u8) -> i16 {
-    let sign = (mulaw & 0x80) != 0;
-    let exponent = (mulaw >> 4) & 0x07;
-    let mantissa = mulaw & 0x0F;
+const MULAW_BIAS: i32 = 0x84;
+const MULAW_CLIP: i32 = 32635;
 
-    let mut sample = (mantissa << 3) | 0x84;
+fn mulaw_to_linear(mulaw: u8) -> i16 {
+    let mu = !mulaw;
+    let sign = (mu & 0x80) != 0;
+    let exponent = (mu >> 4) & 0x07;
+    let mantissa = mu & 0x0F;
+
+    let mut sample = ((mantissa as i32) << 3) + MULAW_BIAS;
     sample <<= exponent;
+    sample -= MULAW_BIAS;
 
     if sign {
         -(sample as i16)
@@ -263,12 +268,9 @@ fn encode_mulaw(linear: &[i16]) -> Vec<i16> {
 }
 
 fn linear_to_mulaw(sample: i16) -> u8 {
-    let mut sample = sample;
     let sign = if sample < 0 { 0x80 } else { 0 };
-    if sample < 0 {
-        sample = -sample;
-    }
-    sample = sample.min(32635);
+    let mut sample = (sample as i32).abs().min(MULAW_CLIP);
+    sample += MULAW_BIAS;
 
     let mut exponent = 7;
     let mut exp_mask = 0x4000;
@@ -277,8 +279,8 @@ fn linear_to_mulaw(sample: i16) -> u8 {
         exp_mask >>= 1;
     }
 
-    let mantissa = (sample >> (exponent + 3)) & 0x0F;
-    let mu_law = sign | ((exponent as u8) << 4) | (mantissa as u8);
+    let mantissa = ((sample >> (exponent + 3)) & 0x0F) as u8;
+    let mu_law = sign | ((exponent as u8) << 4) | mantissa;
     !mu_law // μ-law uses inverted bits
 }
 
@@ -412,7 +414,7 @@ mod tests {
 
         // Speech-like signal
         let speech: Vec<i16> = (0..160)
-            .map(|i| (i as f32 * 0.5).sin() as i16 * 5000)
+            .map(|i| ((i as f32 * 0.5).sin() * 5000.0) as i16)
             .collect();
         assert!(vad.process(&speech));
 
