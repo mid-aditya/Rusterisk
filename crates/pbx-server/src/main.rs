@@ -6,6 +6,7 @@ use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
+use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{
     InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub, TransportHubConfig,
@@ -93,6 +94,17 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
             }
         });
     }
+
+    let _turn_server = if config.turn.enabled {
+        let bind_ip: std::net::IpAddr = config.turn.bind_ip.parse()?;
+        let mut turn =
+            TurnServer::bind(std::net::SocketAddr::new(bind_ip, config.turn.port)).await?;
+        info!(turn = %turn.local_addr()?, "TURN server bound");
+        turn.start();
+        Some(turn)
+    } else {
+        None
+    };
 
     let accounts = EndpointStore::new();
     for endpoint in &config.endpoints {

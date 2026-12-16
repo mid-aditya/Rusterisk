@@ -5,6 +5,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub mod stun;
+pub mod turn;
 pub mod webrtc;
 
 pub struct RtpRelay {
@@ -26,12 +28,14 @@ impl RtpRelay {
         let caller_task = relay(
             caller_socket.clone(),
             callee_socket.clone(),
+            caller_peer.clone(),
             caller_rx.clone(),
             callee_rx.clone(),
         );
         let callee_task = relay(
             callee_socket.clone(),
             caller_socket.clone(),
+            callee_peer.clone(),
             callee_rx,
             caller_rx,
         );
@@ -67,6 +71,14 @@ impl RtpRelay {
             self.callee_peer.send(Some(peer))
         };
     }
+
+    pub fn peer_addr(&self, caller: bool) -> Option<SocketAddr> {
+        if caller {
+            *self.caller_peer.borrow()
+        } else {
+            *self.callee_peer.borrow()
+        }
+    }
 }
 
 impl Drop for RtpRelay {
@@ -76,29 +88,47 @@ impl Drop for RtpRelay {
     }
 }
 
+fn looks_like_rtp(packet: &[u8]) -> bool {
+    packet.len() >= 12 && (packet[0] >> 6) == 2
+}
+
 fn relay(
     incoming: Arc<UdpSocket>,
     outgoing: Arc<UdpSocket>,
-    mut expected_source: watch::Receiver<Option<SocketAddr>>,
+    own_peer: watch::Sender<Option<SocketAddr>>,
+    mut own_peer_rx: watch::Receiver<Option<SocketAddr>>,
     mut destination: watch::Receiver<Option<SocketAddr>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         loop {
-            let Ok((len, source)) = incoming.recv_from(&mut buf).await else {
-                break;
+            let (len, source) = match incoming.recv_from(&mut buf).await {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(error = %error, "RTP relay recv failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    continue;
+                }
             };
-            let Some(expected_source) = *expected_source.borrow_and_update() else {
+            let packet = &buf[..len];
+            if crate::stun::is_stun_packet(packet) {
+                if let Some(response) = crate::stun::binding_response(packet, source) {
+                    let _ = incoming.send_to(&response, source).await;
+                }
                 continue;
-            };
-            if source.ip() != expected_source.ip() {
-                continue;
+            }
+            let expected = *own_peer_rx.borrow_and_update();
+            if expected != Some(source) {
+                if !looks_like_rtp(packet) {
+                    continue;
+                }
+                let _ = own_peer.send(Some(source));
             }
             let Some(destination) = *destination.borrow_and_update() else {
                 continue;
             };
-            if outgoing.send_to(&buf[..len], destination).await.is_err() {
-                break;
+            if let Err(error) = outgoing.send_to(packet, destination).await {
+                tracing::debug!(error = %error, %destination, "RTP relay send failed");
             }
         }
     })
@@ -306,5 +336,99 @@ mod tests {
         let sdp = b"v=0\r\ns=-\r\nt=0 0\r\nm=video 4000 RTP/AVP 96\r\n";
         let relay = SocketAddr::from(([127, 0, 0, 1], 40000));
         assert!(rewrite_sdp(sdp, IpAddr::V4(Ipv4Addr::LOCALHOST), relay).is_none());
+    }
+
+    fn rtp_packet(sequence: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x80, 0x00];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[tokio::test]
+    async fn symmetric_rtp_latches_nat_source_and_answers_stun() {
+        let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller socket");
+        let callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee socket");
+        let caller_addr = caller.local_addr().expect("caller addr");
+        let callee_addr = callee.local_addr().expect("callee addr");
+        let _stale_caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("stale caller socket");
+        let _stale_callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("stale callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("relay sockets");
+        relay.set_peer(true, _stale_caller.local_addr().expect("stale caller addr"));
+        relay.set_peer(
+            false,
+            _stale_callee.local_addr().expect("stale callee addr"),
+        );
+        let caller_relay = relay
+            .caller_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .expect("caller relay addr");
+        let callee_relay = relay
+            .callee_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .expect("callee relay addr");
+
+        let stun_request = crate::stun::binding_request([9u8; 12]);
+        caller
+            .send_to(&stun_request, caller_relay)
+            .await
+            .expect("send stun");
+        let mut buffer = [0u8; 128];
+        let (len, from) = timeout(Duration::from_secs(1), caller.recv_from(&mut buffer))
+            .await
+            .expect("stun response timeout")
+            .expect("stun response");
+        assert_eq!(from, caller_relay);
+        assert_eq!(
+            crate::stun::mapped_address(&buffer[..len]),
+            Some(caller_addr)
+        );
+
+        let callee_rtp = rtp_packet(1, b"callee");
+        callee
+            .send_to(&callee_rtp, callee_relay)
+            .await
+            .expect("send callee rtp");
+        for _ in 0..100 {
+            if relay.peer_addr(false) == Some(callee_addr) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(relay.peer_addr(false), Some(callee_addr));
+
+        let caller_rtp = rtp_packet(2, b"caller");
+        caller
+            .send_to(&caller_rtp, caller_relay)
+            .await
+            .expect("send caller rtp");
+        let mut callee_buffer = [0u8; 64];
+        let (len, _) = timeout(Duration::from_secs(1), callee.recv_from(&mut callee_buffer))
+            .await
+            .expect("callee relay timeout")
+            .expect("callee relay");
+        assert_eq!(&callee_buffer[..len], caller_rtp.as_slice());
+        assert_eq!(relay.peer_addr(true), Some(caller_addr));
+
+        let callee_reply = rtp_packet(3, b"reply");
+        callee
+            .send_to(&callee_reply, callee_relay)
+            .await
+            .expect("send callee reply");
+        let mut caller_buffer = [0u8; 64];
+        let (len, _) = timeout(Duration::from_secs(1), caller.recv_from(&mut caller_buffer))
+            .await
+            .expect("caller relay timeout")
+            .expect("caller relay");
+        assert_eq!(&caller_buffer[..len], callee_reply.as_slice());
     }
 }

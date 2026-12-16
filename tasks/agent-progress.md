@@ -127,7 +127,14 @@ Gerbang Epic 2: trunk sungguhan masuk+keluar berhasil, anti-bajak hijau.
   - Tes: 2 integration `crates/pbx-sip/tests/ws_transport.rs` (WS REGISTER + INVITE forward, WSS TLS+WS handshake + REGISTER + INVITE forward); 1 unit `pbx-media::webrtc::tests::accept_offer_returns_answer_accepted_by_offerer`; 1 config test `webrtc_config_parses` (+ asserts default/example).
   - Catatan jujur: bridge SDP/media SIP↔WebRTC penuh, ICE trickle, dan forwarding video SFU belum; lifecycle SFU di server sudah ter-wire.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test ws_transport` → 2 passed; `cargo test -p pbx-media` → 7 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **173 passed, 0 failed, 0 ignored**; clippy `pbx-sip`, `pbx-media`, `pbx-server` tanpa error dan tanpa warning baru.
-- [ ] **R-303** NAT rport/symmetric RTP/STUN/TURN
+- [x] **R-303** NAT rport/symmetric RTP/STUN/TURN — 2026-12-16
+  - `handler.rs`: `apply_via_nat` + post-process semua response di `handle_transport`; Via mendapat `received=<source IP>` saat source berbeda/rport, `rport=<source port>` bila diminta, branch dipertahankan; response forwarded ke peer memakai alamat tujuan (`Outbound.addr`).
+  - `pbx-media/src/lib.rs`: `RtpRelay` latching sumber symmetric RTP (RTP valid dari source baru menggantikan peer/SDP addr stale), tahan error UDP transient, balas STUN Binding Request pada socket relay.
+  - Modul baru `pbx-media/src/stun.rs`: codec Binding Request/Response + XOR-MAPPED-ADDRESS IPv4/IPv6; `pbx-media/src/turn.rs`: `TurnServer` basic unauth (Allocate/CreatePermission/Refresh/Send indication → Data indication via relay socket, STUN binding).
+  - `pbx-server`: `[turn] enabled/bind_ip/port` + lifecycle startup; `config.toml.example` dan README diperbarui.
+  - Tes: 3 integration `crates/pbx-sip/tests/nat_traversal.rs`; 2 unit STUN; 1 unit TURN allocate/permission/send/data relay; 1 unit symmetric RTP latching + STUN; 1 config test `turn_config_parses`.
+  - Catatan jujur: TURN belum autentikasi long-term/channel binding; ICE/TURN client penuh belum terintegrasi.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **181 passed, 0 failed, 0 ignored**; clippy `pbx-media`, `pbx-sip`, `pbx-server` tanpa error dan tanpa warning baru.
 - [ ] **R-304** SRTP SDES + DTLS-SRTP
 
 Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.

@@ -43,6 +43,12 @@ advertise_ip = "127.0.0.1"
 # enabled = false
 # bind_ip = "0.0.0.0"
 
+[turn]
+# Optional built-in STUN/TURN relay server (unauth basic allocations).
+# enabled = false
+# bind_ip = "0.0.0.0"
+# port = 3478
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

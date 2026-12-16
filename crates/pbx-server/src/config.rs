@@ -12,6 +12,8 @@ pub struct Config {
     pub security: SecurityConfig,
     #[serde(default)]
     pub webrtc: WebRtcConfig,
+    #[serde(default)]
+    pub turn: TurnConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -130,6 +132,34 @@ impl Default for WebRtcConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TurnConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_turn_bind_ip")]
+    pub bind_ip: String,
+    #[serde(default = "default_turn_port")]
+    pub port: u16,
+}
+
+fn default_turn_bind_ip() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_turn_port() -> u16 {
+    3478
+}
+
+impl Default for TurnConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_ip: default_turn_bind_ip(),
+            port: default_turn_port(),
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -162,6 +192,7 @@ impl Default for Config {
             },
             security: SecurityConfig::default(),
             webrtc: WebRtcConfig::default(),
+            turn: TurnConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -192,6 +223,8 @@ mod tests {
         assert!(config.security.fail2ban_max_failures.is_none());
         assert!(!config.webrtc.enabled);
         assert_eq!(config.webrtc.bind_ip, "0.0.0.0");
+        assert!(!config.turn.enabled);
+        assert_eq!(config.turn.port, 3478);
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -312,5 +345,22 @@ mod tests {
         let config: Config = toml::from_str(text).expect("webrtc config parses");
         assert!(config.webrtc.enabled);
         assert_eq!(config.webrtc.bind_ip, "127.0.0.1");
+    }
+
+    #[test]
+    fn turn_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [turn]
+            enabled = true
+            bind_ip = "127.0.0.1"
+            port = 3479
+        "#;
+        let config: Config = toml::from_str(text).expect("turn config parses");
+        assert!(config.turn.enabled);
+        assert_eq!(config.turn.bind_ip, "127.0.0.1");
+        assert_eq!(config.turn.port, 3479);
     }
 }

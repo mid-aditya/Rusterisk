@@ -106,6 +106,86 @@ fn b2bua_contact(bind_addr: SocketAddr) -> String {
     format!("<sip:rusterisk@{bind_addr}>")
 }
 
+fn sent_by_host(sent_by: &str) -> &str {
+    if let Some(rest) = sent_by.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if sent_by.matches(':').count() == 1 {
+        sent_by.split(':').next().unwrap_or(sent_by)
+    } else {
+        sent_by
+    }
+}
+
+fn apply_via_nat(via: &str, peer: SocketAddr) -> String {
+    let trimmed = via.trim();
+    let mut segments = trimmed.split(';');
+    let Some(sent_part) = segments.next().map(str::trim) else {
+        return via.to_string();
+    };
+    let Some(sent_by) = sent_part.split_whitespace().nth(1) else {
+        return via.to_string();
+    };
+    let host = sent_by_host(sent_by);
+    let ip_differs = host.parse::<IpAddr>().ok() != Some(peer.ip());
+    let params: Vec<&str> = segments.collect();
+    let has_rport = params.iter().any(|param| {
+        param
+            .trim()
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("rport")
+    });
+    if !has_rport && !ip_differs {
+        return via.to_string();
+    }
+    let mut updated = Vec::new();
+    let mut has_received = false;
+    for param in params {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let key = param.split('=').next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("rport") {
+            updated.push(format!("rport={}", peer.port()));
+        } else if key.eq_ignore_ascii_case("received") {
+            updated.push(format!("received={}", peer.ip()));
+            has_received = true;
+        } else {
+            updated.push(param.to_string());
+        }
+    }
+    if !has_received {
+        updated.push(format!("received={}", peer.ip()));
+    }
+    format!("{};{}", sent_part, updated.join(";"))
+}
+
+fn apply_nat_to_responses(out: Vec<Outbound>) -> Vec<Outbound> {
+    out.into_iter()
+        .map(|mut item| {
+            if let Ok(mut msg) = parse_message(&item.bytes) {
+                if !msg.is_request() {
+                    if let Some(via) = msg
+                        .headers
+                        .iter_mut()
+                        .find(|header| header.name.eq_ignore_ascii_case("Via"))
+                    {
+                        let updated = apply_via_nat(&via.value, item.addr);
+                        if updated != via.value {
+                            via.value = updated;
+                            item.bytes = msg.into_bytes();
+                        }
+                    }
+                }
+            }
+            item
+        })
+        .collect()
+}
+
 fn host_for_uri(host: IpAddr) -> String {
     match host {
         IpAddr::V4(_) => host.to_string(),
@@ -824,6 +904,15 @@ impl SipHandler {
     }
 
     pub fn handle_transport(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
+        apply_nat_to_responses(self.handle_transport_inner(bytes, peer, transport))
+    }
+
+    fn handle_transport_inner(
         &self,
         bytes: &[u8],
         peer: SocketAddr,
