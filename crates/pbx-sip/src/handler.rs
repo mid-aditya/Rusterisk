@@ -18,6 +18,7 @@ use pbx_core::model::{
 };
 use pbx_core::registry::Registry;
 use pbx_core::Trunk;
+use pbx_media::srtp::{find_crypto_in_sdp, replace_crypto_in_sdp, CryptoAttribute};
 use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
 
@@ -104,6 +105,14 @@ fn dialog_response(req: &SipMessage, code: u16, reason: &str, local_tag: &str) -
 
 fn b2bua_contact(bind_addr: SocketAddr) -> String {
     format!("<sip:rusterisk@{bind_addr}>")
+}
+
+fn apply_sdes_to_sdp(body: &[u8], attr: &CryptoAttribute) -> Vec<u8> {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|text| replace_crypto_in_sdp(text, attr))
+        .map(String::into_bytes)
+        .unwrap_or_else(|| body.to_vec())
 }
 
 fn sent_by_host(sent_by: &str) -> &str {
@@ -419,6 +428,10 @@ impl SipHandler {
             if is_sdp && !fwd.body.is_empty() {
                 if let Ok(relay_addr) = relay.callee_addr(self.advertise_ip) {
                     if let Some(rewritten) = rewrite_sdp(&fwd.body, self.advertise_ip, relay_addr) {
+                        let rewritten = relay
+                            .callee_crypto()
+                            .map(|attr| apply_sdes_to_sdp(&rewritten, &attr))
+                            .unwrap_or(rewritten);
                         fwd.body = rewritten;
                         fwd.set_header("Content-Length", &fwd.body.len().to_string());
                     }
@@ -689,9 +702,25 @@ impl SipHandler {
             let Ok(relay_addr) = relay.callee_addr(self.advertise_ip) else {
                 return out;
             };
-            let Some(rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
+            let Some(mut rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
                 return out;
             };
+            let caller_crypto =
+                find_crypto_in_sdp(std::str::from_utf8(&msg.body).unwrap_or_default());
+            if let Some(caller_attr) = caller_crypto {
+                let Ok(callee_attr) = CryptoAttribute::random(caller_attr.tag, caller_attr.suite)
+                else {
+                    warn!(%call_id, "failed to generate callee SRTP key");
+                    return out;
+                };
+                if let Err(error) = relay.set_srtp(Some(&caller_attr), Some(&callee_attr)) {
+                    warn!(%call_id, error = %error, "failed to configure SRTP relay");
+                    return out;
+                }
+                rewritten = apply_sdes_to_sdp(&rewritten, &callee_attr);
+            } else {
+                let _ = relay.set_srtp(None, None);
+            }
             relay.set_peer(true, rtp_peer);
             let callee_addrs: Vec<SocketAddr> = callee_keys
                 .iter()
@@ -730,9 +759,12 @@ impl SipHandler {
             let Ok(relay_addr) = relay.caller_addr(self.advertise_ip) else {
                 return out;
             };
-            let Some(rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
+            let Some(mut rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
                 return out;
             };
+            if let Some(caller_attr) = relay.caller_crypto() {
+                rewritten = apply_sdes_to_sdp(&rewritten, &caller_attr);
+            }
             relay.set_peer(false, rtp_peer);
             let status = msg.status_code();
             for item in &mut out {

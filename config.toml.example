@@ -23,6 +23,8 @@ bind = "0.0.0.0:5060"
 bind = "0.0.0.0"
 # IP written into SDP when advertising the RTP relay (set to your reachable/public IP).
 advertise_ip = "127.0.0.1"
+# SRTP SDES is negotiated automatically when an SDP offer contains a=crypto;
+# the B2BUA terminates SRTP per leg with freshly generated callee keys.
 
 [security]
 # Optional ACL rules: "allow <ip|cidr>" / "deny <ip|cidr>". Deny wins; if any

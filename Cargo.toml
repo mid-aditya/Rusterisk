@@ -37,6 +37,10 @@ jsonwebtoken = "9"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 # WebRTC & WebSocket
 str0m = { version = "0.26", features = ["rust-crypto"] }
+str0m-proto = { version = "0.8", features = ["dtls"] }
+str0m-rust-crypto = "0.7"
+base64 = "0.21"
+getrandom = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "1"

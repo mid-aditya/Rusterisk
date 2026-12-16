@@ -135,7 +135,14 @@ Gerbang Epic 2: trunk sungguhan masuk+keluar berhasil, anti-bajak hijau.
   - Tes: 3 integration `crates/pbx-sip/tests/nat_traversal.rs`; 2 unit STUN; 1 unit TURN allocate/permission/send/data relay; 1 unit symmetric RTP latching + STUN; 1 config test `turn_config_parses`.
   - Catatan jujur: TURN belum autentikasi long-term/channel binding; ICE/TURN client penuh belum terintegrasi.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **181 passed, 0 failed, 0 ignored**; clippy `pbx-media`, `pbx-sip`, `pbx-server` tanpa error dan tanpa warning baru.
-- [ ] **R-304** SRTP SDES + DTLS-SRTP
+- [x] **R-304** SRTP SDES + DTLS-SRTP — 2026-12-16
+  - `crates/pbx-media/src/srtp.rs`: SRTP/SRTCP AES-CM-128 (HMAC-SHA1-80/32) dan AEAD AES-128/256-GCM (RFC 3711/7714) dengan key derivation, ROC/rollover, replay window 64 paket, autentikasi tag; parser/serializer `a=crypto` SDES + helper SDP; `DtlsSrtpEndpoint` di atas dimpl (`str0m-rust-crypto`) menghasilkan keying material DTLS-SRTP dan `SrtpContext` yang interoperabel antar client/server.
+  - `crates/pbx-media/src/lib.rs`: `RtpRelay::set_srtp(caller, callee)` + enkripsi/dekripsi SRTP per leg (termasuk SRTCP) dan menyimpan `caller_crypto`/`callee_crypto`; jalur RTP polos tetap berjalan tanpa SRTP.
+  - `crates/pbx-sip/src/handler.rs`: offer SDP dengan `a=crypto` diparse, callee leg mendapat key baru, answer callee me-restore baris crypto caller, pengaturan relay dilakukan sebelum offer/answer diteruskan; failover trunk ikut menulis ulang crypto callee.
+  - Dependency workspace: `str0m-proto` (feature `dtls`), `str0m-rust-crypto`, `base64`, `getrandom`.
+  - Tes: 4 unit baru `pbx-media::srtp` (SDES parse/rewrite, SRTP replay/tamper, SRTCP, handshake DTLS-SRTP + RTP dua arah), 1 unit relay SRTP dua leg berbeda kunci, 1 integration `crates/pbx-sip/tests/srtp_sdes.rs` (rewrite key offer/answer + relay SRTP dua arah).
+  - Catatan jujur: verifikasi capture Wireshark belum; SDES hanya AES_CM_128; DTLS-SRTP wrapper belum diintegrasikan ke signaling SIP (handler masih SDES; WebRTC memakai str0m sendiri); SRTP rekey/MKI multi-key belum.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test srtp_sdes` → 1 passed; `cargo test --workspace --no-fail-fast` (MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **187 passed, 0 failed, 0 ignored**; clippy `pbx-media`, `pbx-sip` tanpa error dan tanpa warning baru.
 
 Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.
 

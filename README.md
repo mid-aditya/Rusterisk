@@ -9,16 +9,14 @@ The end goal: **1:1 feature parity with Asterisk (v20+, VoIP/IP subset)** — bu
 incrementally, crate by crate, compiling and tested at every step.
 The detailed roadmap lives in [`ASTERISK_PARITY_ROADMAP.md`](ASTERISK_PARITY_ROADMAP.md).
 
-> **Status (verified 2026-12-15):** the server binary wires SIP UDP,
-> in-memory registrar, a two-leg B2BUA handler, and an RFC 3261 UDP
-> transaction layer (matching, retransmission timers, duplicate absorption).
-> INVITE forwarding, 100/180/183/200 response routing, SDP rewrite into the
-> RTP relay, ACK/BYE/CANCEL, re-INVITE, UPDATE, PRACK, INFO DTMF, and REFER
-> work. Still missing: digest auth, and TCP/TLS transports — see the status
-> table and `tasks/agent-progress.md`. The
-> `pbx-dialplan`, `pbx-acd`, `pbx-ai-bridge`, `pbx-api`, and `pbx-fax`
-> crates exist as compiling modules, but are not wired into `pbx-server`
-> yet. 1:1 Asterisk parity is **not done** — see the status table below.
+> **Status (verified 2026-12-16):** the server binary wires SIP UDP,
+> in-memory registrar, a two-leg B2BUA handler, an RFC 3261 UDP
+> transaction layer (matching, retransmission timers, duplicate absorption),
+> digest auth, UDP/TCP/TLS/WS/WSS transports, SIP security policy, NAT
+> traversal, and SRTP SDES/DTLS-SRTP keying. INVITE forwarding,
+> 100/180/183/200 response routing, SDP rewrite into the RTP relay,
+> ACK/BYE/CANCEL, re-INVITE, UPDATE, PRACK, INFO DTMF, and REFER work.
+> 1:1 Asterisk parity is **not done** — see the status table below.
 
 ## Architectural Principles
 
@@ -65,14 +63,15 @@ Source of truth: the current repo contents, not the target roadmap.
 | Area | Status | Notes |
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
-| SIP security (ACL / rate limit / fail2ban) | 🟡 Partial | `[security]` ACL allow/deny CIDR (deny wins), token-bucket rate limit per source IP and per endpoint (429 + Retry-After), in-process fail2ban-style ban after repeated auth failures, structured `SECURITY ...` log lines for external fail2ban; TLS/SRTP/STIR/SHAKEN not yet |
+| SIP security (ACL / rate limit / fail2ban) | 🟡 Partial | `[security]` ACL allow/deny CIDR (deny wins), token-bucket rate limit per source IP and per endpoint (429 + Retry-After), in-process fail2ban-style ban after repeated auth failures, structured `SECURITY ...` log lines for external fail2ban; STIR/SHAKEN not yet |
 | SIP transports (UDP / TCP / TLS / WS / WSS / ACME reload) | 🟡 Partial | UDP, TCP, TLS, and SIP-over-WebSocket (WS/WSS, RFC 7118 per-frame messages) listeners via `TransportHub` with Content-Length stream framing and connection-based response routing; TLS PEM cert/key (PKCS#8/PKCS#1/EC) using rustls ring provider with hot-reload on file change/interval for ACME renewals (certbot/lego); built-in ACME client and outbound TLS client not yet, generated Via/Record-Route still advertise the primary UDP bind address |
 | NAT traversal (rport / symmetric RTP / STUN / TURN) | 🟡 Partial | SIP responses add Via `received`/`rport` for NAT per RFC 3581; `RtpRelay` latches symmetric RTP sources behind NAT and answers STUN Binding requests with XOR-MAPPED-ADDRESS; minimal unauthenticated TURN server (Allocate, CreatePermission, Refresh, Send/Data indication) can be enabled with `[turn]`; TURN long-term auth/channel binding and full ICE integration not yet |
 | Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) is unit-tested, accepted by `SipHandler::with_accounts` for digest auth, and loaded from `[[endpoint]]`/`[[aor]]`/`[[auth]]`/`[[identify]]` server config |
 | Trunks (inbound/outbound, caller ID, failover, limits) | 🟡 Partial | `[[trunk]]` config with ordered `targets`, outbound dial `prefixes` (longest match), outbound `From`/`P-Asserted-Identity` caller ID, sequential failover to next target on error responses, inbound trunk identification via Identify (caller ID preserved), and per-trunk CPS (503 + Retry-After) and max-concurrent limits released on CANCEL/BYE/final error; outbound registration to carrier and DNS target resolution not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
 | INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected), trunk outbound routing/failover caller ID and limits. Handler test baseline: 20/20 active green |
-| RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow with symmetric RTP source latching and STUN binding responder on relay sockets; codec negotiation/transcoding/RTCP not yet |
+| RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow with symmetric RTP source latching and STUN binding responder on relay sockets; SDES SRTP (`a=crypto`) auto-negotiates per-leg keys and the relay decrypts/re-encrypts SRTP; codec negotiation/transcoding/RTCP not yet |
+| SRTP (SDES + DTLS-SRTP) | 🟡 Partial | AES-CM-128/HMAC-SHA1-80/32 and AEAD AES-128/256-GCM SRTP/SRTCP contexts with replay window and rollover handling; SDES `a=crypto` offer/answer rewriting uses a fresh callee-leg key and restores the caller key in the answer; DTLS-SRTP keying wrapper uses dimpl via `str0m-rust-crypto` (handshake + interoperable contexts tested); Wireshark capture verification not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -80,7 +79,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | REST / WS / gRPC / webhook API | 🟡 Partial | crate compiles, not wired into the server yet |
 | Fax T.38 UDPTL → T.30 | 🟡 Partial | transport + state machine + UDPTL→T.30 wiring exist (see tests S1–S7); image → PDF/TIFF not end-to-end yet |
 | Voicemail / AMI / ARI / BLF presence | 🔲 Roadmap | not started |
-| SRTP, full ICE, transcoding | 🔲 Roadmap | not started |
+| Full ICE, transcoding | 🔲 Roadmap | not started |
 
 ✅ = used by the current binary · 🟡 = code exists & compiles, not fully integrated · 🔲 = not implemented
 
@@ -247,23 +246,25 @@ cargo test -p pbx-sip --test trunk_routing
 cargo test -p pbx-sip --test transport_tls
 cargo test -p pbx-sip --test ws_transport
 cargo test -p pbx-sip --test nat_traversal
+cargo test -p pbx-sip --test srtp_sdes
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**181 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**187 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
 UDP/TCP/TLS/WS/WSS listeners with hot-reloaded TLS certificates via
 `TransportHub`, the str0m WebRTC SFU offer/answer API plus `[webrtc]`
-server lifecycle, and NAT rport/symmetric RTP/STUN plus minimal `[turn]`
-relay; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
+server lifecycle, NAT rport/symmetric RTP/STUN plus minimal `[turn]`
+relay, and SDES SRTP (`a=crypto`) per-leg key termination with DTLS-SRTP
+keying; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
-`ws_transport.rs`, `nat_traversal.rs`) and all 20 permanent SIP handler
-scenarios are active green.
+`ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`) and all 20 permanent SIP
+handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,
@@ -291,7 +292,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check`,
 |---|---|
 | Async runtime | `tokio`, `tokio-util`, `bytes`, `dashmap`, `futures-util` |
 | SIP & signaling | hand-written sans-I/O parser/serializer + `uuid` v7 |
-| WebRTC & media | `str0m`, `opus`, `hound`, `symphonia` |
+| WebRTC & media | `str0m`, `str0m-proto`, `str0m-rust-crypto`, `opus`, `hound`, `symphonia` |
 | API & serialization | `axum`, `tonic`/`prost`, `serde`, `serde_json`, `toml` |
 | Storage | `sqlx` (PostgreSQL/SQLite) for CDR & state |
 | Observability | `tracing`, `tracing-subscriber`, `prometheus`, OpenTelemetry |

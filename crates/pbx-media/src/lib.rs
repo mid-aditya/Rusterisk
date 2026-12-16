@@ -1,13 +1,16 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub mod srtp;
 pub mod stun;
 pub mod turn;
 pub mod webrtc;
+
+use srtp::{CryptoAttribute, SrtpContext, SrtpError};
 
 pub struct RtpRelay {
     caller: Arc<UdpSocket>,
@@ -16,6 +19,12 @@ pub struct RtpRelay {
     callee_task: JoinHandle<()>,
     caller_peer: watch::Sender<Option<SocketAddr>>,
     callee_peer: watch::Sender<Option<SocketAddr>>,
+    caller_rx_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    caller_tx_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    callee_rx_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    callee_tx_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    caller_crypto: Mutex<Option<CryptoAttribute>>,
+    callee_crypto: Mutex<Option<CryptoAttribute>>,
 }
 
 impl RtpRelay {
@@ -24,6 +33,10 @@ impl RtpRelay {
         let callee_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
         let (caller_peer, caller_rx) = watch::channel(None);
         let (callee_peer, callee_rx) = watch::channel(None);
+        let caller_rx_srtp = Arc::new(Mutex::new(None));
+        let caller_tx_srtp = Arc::new(Mutex::new(None));
+        let callee_rx_srtp = Arc::new(Mutex::new(None));
+        let callee_tx_srtp = Arc::new(Mutex::new(None));
 
         let caller_task = relay(
             caller_socket.clone(),
@@ -31,6 +44,8 @@ impl RtpRelay {
             caller_peer.clone(),
             caller_rx.clone(),
             callee_rx.clone(),
+            caller_rx_srtp.clone(),
+            callee_tx_srtp.clone(),
         );
         let callee_task = relay(
             callee_socket.clone(),
@@ -38,6 +53,8 @@ impl RtpRelay {
             callee_peer.clone(),
             callee_rx,
             caller_rx,
+            callee_rx_srtp.clone(),
+            caller_tx_srtp.clone(),
         );
 
         Ok(Self {
@@ -47,6 +64,12 @@ impl RtpRelay {
             callee_task,
             caller_peer,
             callee_peer,
+            caller_rx_srtp,
+            caller_tx_srtp,
+            callee_rx_srtp,
+            callee_tx_srtp,
+            caller_crypto: Mutex::new(None),
+            callee_crypto: Mutex::new(None),
         })
     }
 
@@ -79,6 +102,38 @@ impl RtpRelay {
             *self.callee_peer.borrow()
         }
     }
+
+    pub fn set_srtp(
+        &self,
+        caller: Option<&CryptoAttribute>,
+        callee: Option<&CryptoAttribute>,
+    ) -> Result<(), SrtpError> {
+        let caller_rx = caller.map(SrtpContext::from_sdes).transpose()?;
+        let caller_tx = caller.map(SrtpContext::from_sdes).transpose()?;
+        let callee_rx = callee.map(SrtpContext::from_sdes).transpose()?;
+        let callee_tx = callee.map(SrtpContext::from_sdes).transpose()?;
+        *self.caller_rx_srtp.lock().expect("caller rx lock") = caller_rx;
+        *self.caller_tx_srtp.lock().expect("caller tx lock") = caller_tx;
+        *self.callee_rx_srtp.lock().expect("callee rx lock") = callee_rx;
+        *self.callee_tx_srtp.lock().expect("callee tx lock") = callee_tx;
+        *self.caller_crypto.lock().expect("caller crypto lock") = caller.cloned();
+        *self.callee_crypto.lock().expect("callee crypto lock") = callee.cloned();
+        Ok(())
+    }
+
+    pub fn caller_crypto(&self) -> Option<CryptoAttribute> {
+        self.caller_crypto
+            .lock()
+            .expect("caller crypto lock")
+            .clone()
+    }
+
+    pub fn callee_crypto(&self) -> Option<CryptoAttribute> {
+        self.callee_crypto
+            .lock()
+            .expect("callee crypto lock")
+            .clone()
+    }
 }
 
 impl Drop for RtpRelay {
@@ -92,12 +147,18 @@ fn looks_like_rtp(packet: &[u8]) -> bool {
     packet.len() >= 12 && (packet[0] >> 6) == 2
 }
 
+fn looks_like_rtcp(packet: &[u8]) -> bool {
+    packet.len() >= 8 && (packet[0] >> 6) == 2 && matches!(packet[1], 192..=223)
+}
+
 fn relay(
     incoming: Arc<UdpSocket>,
     outgoing: Arc<UdpSocket>,
     own_peer: watch::Sender<Option<SocketAddr>>,
     mut own_peer_rx: watch::Receiver<Option<SocketAddr>>,
     mut destination: watch::Receiver<Option<SocketAddr>>,
+    incoming_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    outgoing_srtp: Arc<Mutex<Option<SrtpContext>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
@@ -127,7 +188,49 @@ fn relay(
             let Some(destination) = *destination.borrow_and_update() else {
                 continue;
             };
-            if let Err(error) = outgoing.send_to(packet, destination).await {
+
+            let rtcp = looks_like_rtcp(packet);
+            let decrypted = {
+                let mut guard = incoming_srtp.lock().expect("incoming SRTP lock");
+                match guard.as_mut() {
+                    Some(context) => {
+                        let result = if rtcp {
+                            context.unprotect_rtcp(packet)
+                        } else {
+                            context.unprotect_rtp(packet)
+                        };
+                        match result {
+                            Ok(plain) => plain,
+                            Err(error) => {
+                                tracing::debug!(error = %error, %source, "SRTP unprotect failed");
+                                continue;
+                            }
+                        }
+                    }
+                    None => packet.to_vec(),
+                }
+            };
+            let outbound = {
+                let mut guard = outgoing_srtp.lock().expect("outgoing SRTP lock");
+                match guard.as_mut() {
+                    Some(context) => {
+                        let result = if rtcp {
+                            context.protect_rtcp(&decrypted)
+                        } else {
+                            context.protect_rtp(&decrypted)
+                        };
+                        match result {
+                            Ok(protected) => protected,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "SRTP protect failed");
+                                continue;
+                            }
+                        }
+                    }
+                    None => decrypted,
+                }
+            };
+            if let Err(error) = outgoing.send_to(&outbound, destination).await {
                 tracing::debug!(error = %error, %destination, "RTP relay send failed");
             }
         }
@@ -261,6 +364,7 @@ pub fn validate_sdp(body: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{rewrite_sdp, sdp_audio_addr, RtpRelay};
+    use crate::srtp::{CryptoAttribute, SrtpContext, SrtpCryptoSuite};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tokio::net::UdpSocket;
     use tokio::time::{timeout, Duration};
@@ -430,5 +534,79 @@ mod tests {
             .expect("caller relay timeout")
             .expect("caller relay");
         assert_eq!(&caller_buffer[..len], callee_reply.as_slice());
+    }
+
+    #[tokio::test]
+    async fn relays_srtp_packets_with_distinct_leg_keys() {
+        let caller_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller socket");
+        let callee_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("relay sockets");
+        relay.set_peer(true, caller_socket.local_addr().expect("caller addr"));
+        relay.set_peer(false, callee_socket.local_addr().expect("callee addr"));
+
+        let caller_attr = CryptoAttribute {
+            tag: 1,
+            suite: SrtpCryptoSuite::AesCm128HmacSha1_80,
+            key: (1..=30u8).collect(),
+        };
+        let callee_attr = CryptoAttribute {
+            tag: 1,
+            suite: SrtpCryptoSuite::AesCm128HmacSha1_80,
+            key: (101..=130u8).collect(),
+        };
+        relay
+            .set_srtp(Some(&caller_attr), Some(&callee_attr))
+            .expect("configure SRTP");
+        let mut caller_ctx = SrtpContext::from_sdes(&caller_attr).expect("caller ctx");
+        let mut callee_ctx = SrtpContext::from_sdes(&callee_attr).expect("callee ctx");
+
+        let plain = rtp_packet(10, b"secure-media");
+        let caller_protected = caller_ctx.protect_rtp(&plain).expect("protect caller");
+        assert_ne!(caller_protected, plain);
+        caller_socket
+            .send_to(
+                &caller_protected,
+                relay
+                    .caller_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .expect("caller relay addr"),
+            )
+            .await
+            .expect("send caller SRTP");
+        let mut buffer = [0u8; 128];
+        let (len, _) = timeout(Duration::from_secs(1), callee_socket.recv_from(&mut buffer))
+            .await
+            .expect("callee SRTP timeout")
+            .expect("callee SRTP");
+        assert_ne!(&buffer[..len], plain.as_slice());
+        let callee_plain = callee_ctx
+            .unprotect_rtp(&buffer[..len])
+            .expect("callee decrypt");
+        assert_eq!(callee_plain, plain);
+
+        let reverse = rtp_packet(20, b"secure-reverse");
+        let callee_protected = callee_ctx.protect_rtp(&reverse).expect("protect callee");
+        callee_socket
+            .send_to(
+                &callee_protected,
+                relay
+                    .callee_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .expect("callee relay addr"),
+            )
+            .await
+            .expect("send callee SRTP");
+        let (len, _) = timeout(Duration::from_secs(1), caller_socket.recv_from(&mut buffer))
+            .await
+            .expect("caller SRTP timeout")
+            .expect("caller SRTP");
+        let caller_plain = caller_ctx
+            .unprotect_rtp(&buffer[..len])
+            .expect("caller decrypt");
+        assert_eq!(caller_plain, reverse);
     }
 }
