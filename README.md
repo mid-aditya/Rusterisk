@@ -66,6 +66,7 @@ Source of truth: the current repo contents, not the target roadmap.
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
 | SIP security (ACL / rate limit / fail2ban) | 🟡 Partial | `[security]` ACL allow/deny CIDR (deny wins), token-bucket rate limit per source IP and per endpoint (429 + Retry-After), in-process fail2ban-style ban after repeated auth failures, structured `SECURITY ...` log lines for external fail2ban; TLS/SRTP/STIR/SHAKEN not yet |
+| SIP transports (UDP / TCP / TLS / ACME reload) | 🟡 Partial | UDP + optional TCP/TLS listeners via `TransportHub` with Content-Length stream framing and connection-based response routing; TLS PEM cert/key (PKCS#8/PKCS#1/EC) using rustls ring provider with hot-reload on file change/interval for ACME renewals (certbot/lego); built-in ACME client and outbound TLS client not yet, generated Via/Record-Route still advertise the primary UDP bind address |
 | Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) is unit-tested, accepted by `SipHandler::with_accounts` for digest auth, and loaded from `[[endpoint]]`/`[[aor]]`/`[[auth]]`/`[[identify]]` server config |
 | Trunks (inbound/outbound, caller ID, failover, limits) | 🟡 Partial | `[[trunk]]` config with ordered `targets`, outbound dial `prefixes` (longest match), outbound `From`/`P-Asserted-Identity` caller ID, sequential failover to next target on error responses, inbound trunk identification via Identify (caller ID preserved), and per-trunk CPS (503 + Retry-After) and max-concurrent limits released on CANCEL/BYE/final error; outbound registration to carrier and DNS target resolution not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
@@ -109,11 +110,11 @@ cargo run -p pbx-server
 ```
 
 The server logs `Rusterisk SIP listening` and shuts down gracefully on `Ctrl+C`.
-Today it can answer REGISTER/OPTIONS, reject unknown extensions with 404,
-forward INVITE to a registered callee (with digest auth when configured), and
-route outbound calls to configured trunks with failover and caller ID. Do not
-expect a complete two-way call or audio yet; that requires the Epic 1 SIP core
-work tracked in `tasks/agent-progress.md`.
+Today it can answer REGISTER/OPTIONS over UDP/TCP/TLS, reject unknown
+extensions with 404, forward INVITE to a registered callee (with digest auth
+when configured), and route outbound calls to configured trunks with failover
+and caller ID. Do not expect a complete two-way call or audio yet; that
+requires the Epic 1 SIP core work tracked in `tasks/agent-progress.md`.
 
 ### Configuration (`config.toml`)
 
@@ -140,6 +141,23 @@ fail2ban_ban_secs = 600
 Without a config file the same defaults apply. A different path can be selected
 with `RUSTERISK_CONFIG`. Every `[security]` setting is optional (`config.toml.example`
 shows them commented out).
+
+Optional TCP/TLS listeners live under `[sip]`:
+
+```toml
+[sip]
+bind = "0.0.0.0:5060"
+tcp_bind = "0.0.0.0:5060"
+tls_bind = "0.0.0.0:5061"
+tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
+tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
+tls_reload_secs = 60
+```
+
+TLS certificate/key files are loaded from PEM and hot-reloaded when their
+size/mtime changes (and periodically every `tls_reload_secs`), so renewals
+written by an external ACME client such as certbot or lego are picked up
+automatically. A built-in ACME client is not implemented yet.
 
 Static accounts and trunks use TOML arrays (all optional; see `config.toml.example`):
 
@@ -209,19 +227,21 @@ cargo test -p pbx-sip --test sip_handler_scenarios
 cargo test -p pbx-sip --test anti_hijack
 cargo test -p pbx-sip --test security_policy
 cargo test -p pbx-sip --test trunk_routing
+cargo test -p pbx-sip --test transport_tls
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**162 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**169 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
-fail2ban via `SipHandler::with_security(SecurityPolicy)`, and trunk routing/
-caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config;
+fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
+caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config, and
+UDP/TCP/TLS listeners with hot-reloaded TLS certificates via `TransportHub`;
 suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`, `anti_hijack.rs`,
-`security_policy.rs`, `trunk_routing.rs`) and all 20 permanent SIP handler
-scenarios are active green.
+`security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`) and all 20
+permanent SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

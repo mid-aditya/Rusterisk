@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,7 +6,9 @@ use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
-use pbx_sip::{SecurityPolicy, SipHandler, TransactionLayer, UdpTransport};
+use pbx_sip::{
+    InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub, TransportHubConfig,
+};
 
 mod config;
 
@@ -22,11 +25,39 @@ fn main() -> Result<(), BoxError> {
 }
 
 async fn run(config: config::Config) -> Result<(), BoxError> {
-    let bind: std::net::SocketAddr = config.sip.bind.parse()?;
-
-    let transport = UdpTransport::bind(bind).await?;
-    let local = transport.local_addr()?;
-    info!(local = %local, "Rusterisk SIP listening");
+    let udp_bind: std::net::SocketAddr = config.sip.bind.parse()?;
+    let tcp_bind = config
+        .sip
+        .tcp_bind
+        .as_deref()
+        .map(str::parse::<std::net::SocketAddr>)
+        .transpose()?;
+    let tls_bind = config
+        .sip
+        .tls_bind
+        .as_deref()
+        .map(str::parse::<std::net::SocketAddr>)
+        .transpose()?;
+    let hub_config = TransportHubConfig {
+        udp_bind: Some(udp_bind),
+        tcp_bind,
+        tls_bind,
+        tls_cert: config.sip.tls_cert.as_ref().map(PathBuf::from),
+        tls_key: config.sip.tls_key.as_ref().map(PathBuf::from),
+        tls_reload_interval: Duration::from_secs(config.sip.tls_reload_secs),
+    };
+    let (hub, mut inbound) = TransportHub::bind(hub_config).await?;
+    let local = hub
+        .udp_addr()
+        .or_else(|| hub.tcp_addr())
+        .or_else(|| hub.tls_addr())
+        .ok_or_else(|| anyhow::anyhow!("no SIP transport bound"))?;
+    info!(
+        udp = ?hub.udp_addr(),
+        tcp = ?hub.tcp_addr(),
+        tls = ?hub.tls_addr(),
+        "Rusterisk SIP listening"
+    );
 
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
@@ -116,33 +147,37 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                     debug!(?timed_out, "SIP transaction timed out");
                 }
                 for outbound in tick.outbound {
-                    if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
+                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
                         warn!(error = %e, addr = %outbound.addr, "send failed");
                     }
                 }
             }
-            res = transport.recv() => {
-                let (data, peer) = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(error = %e, "recv failed");
-                        continue;
-                    }
+            message = inbound.recv() => {
+                let Some(InboundMessage {
+                    data,
+                    peer,
+                    transport,
+                }) = message
+                else {
+                    warn!("all SIP transports closed");
+                    break;
                 };
                 let now = std::time::Instant::now();
                 let received = transactions.receive(&data, peer, now);
                 for outbound in received.outbound {
-                    if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
+                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
                         warn!(error = %e, addr = %outbound.addr, "send failed");
                     }
                 }
                 let Some(deliver) = received.deliver else {
                     continue;
                 };
-                let handler_out = handler.handle_with_media(&deliver, peer).await;
+                let handler_out = handler
+                    .handle_with_media_on(&deliver, peer, transport)
+                    .await;
                 let send_now = std::time::Instant::now();
                 for outbound in transactions.send(handler_out, send_now) {
-                    if let Err(e) = transport.send(&outbound.bytes, outbound.addr).await {
+                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
                         warn!(error = %e, addr = %outbound.addr, "send failed");
                     }
                 }

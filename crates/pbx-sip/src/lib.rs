@@ -6,6 +6,7 @@ pub mod error;
 pub mod handler;
 pub mod message;
 pub mod security;
+pub mod tls;
 pub mod transaction;
 pub mod transport;
 pub mod trunk;
@@ -20,6 +21,9 @@ pub use security::{
     AclAction, AclRule, Fail2banConfig, RateLimitConfig, RequestDecision, SecurityEvent,
     SecurityPolicy,
 };
+pub use tls::{load_server_config, ReloadableTlsAcceptor};
 pub use transaction::{Received, TickResult, TimedOut, TransactionConfig, TransactionLayer};
-pub use transport::{UdpTransport, WsTransport};
+pub use transport::{
+    split_sip_messages, InboundMessage, TransportHub, TransportHubConfig, UdpTransport, WsTransport,
+};
 pub use trunk::{TrunkLimitError, TrunkLimits};

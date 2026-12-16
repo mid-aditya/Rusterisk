@@ -1,12 +1,20 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
+use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::UdpSocket;
+use pbx_core::Transport;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
 use tokio_tungstenite::{
     accept_async, connect_async, tungstenite::protocol::Message, MaybeTlsStream, WebSocketStream,
 };
 
 use crate::error::SipError;
+use crate::tls::ReloadableTlsAcceptor;
 
 /// Minimal UDP SIP transport. One datagram = one SIP message (correct for UDP
 /// SIP; TCP/TLS/WS transports arrive in later phases).
@@ -181,5 +189,377 @@ fn extract_addr_tls(
         _ => Err(SipError::Transport(
             "Unknown MaybeTlsStream variant".to_string(),
         )),
+    }
+}
+
+fn find_stream_header_end(buffer: &[u8]) -> Option<usize> {
+    if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+        return Some(position + 4);
+    }
+    buffer
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|position| position + 2)
+}
+
+pub fn split_sip_messages(buffer: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, SipError> {
+    let mut messages = Vec::new();
+    while let Some(header_end) = find_stream_header_end(buffer) {
+        let content_length = {
+            let head = std::str::from_utf8(&buffer[..header_end])
+                .map_err(|_| SipError::Malformed("stream header is not valid UTF-8".into()))?;
+            let mut length = 0usize;
+            for line in head.lines().skip(1) {
+                if line.is_empty() {
+                    break;
+                }
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim();
+                if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("l") {
+                    length = value.trim().parse::<usize>().map_err(|_| {
+                        SipError::Malformed("invalid Content-Length in stream message".into())
+                    })?;
+                    break;
+                }
+            }
+            length
+        };
+        let total = header_end
+            .checked_add(content_length)
+            .ok_or_else(|| SipError::Malformed("stream message length overflows".into()))?;
+        if buffer.len() < total {
+            break;
+        }
+        messages.push(buffer.drain(..total).collect());
+    }
+    Ok(messages)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundMessage {
+    pub data: Vec<u8>,
+    pub peer: SocketAddr,
+    pub transport: Transport,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransportHubConfig {
+    pub udp_bind: Option<SocketAddr>,
+    pub tcp_bind: Option<SocketAddr>,
+    pub tls_bind: Option<SocketAddr>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_reload_interval: Duration,
+}
+
+impl Default for TransportHubConfig {
+    fn default() -> Self {
+        Self {
+            udp_bind: None,
+            tcp_bind: None,
+            tls_bind: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_reload_interval: Duration::from_secs(60),
+        }
+    }
+}
+
+type ConnectionMap = Arc<DashMap<(Transport, SocketAddr), mpsc::UnboundedSender<Vec<u8>>>>;
+
+pub struct TransportHub {
+    udp: Option<Arc<UdpTransport>>,
+    tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    connections: ConnectionMap,
+    udp_addr: Option<SocketAddr>,
+    tcp_addr: Option<SocketAddr>,
+    tls_addr: Option<SocketAddr>,
+}
+
+impl TransportHub {
+    pub async fn bind(
+        config: TransportHubConfig,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<InboundMessage>), SipError> {
+        let TransportHubConfig {
+            udp_bind,
+            tcp_bind,
+            tls_bind,
+            tls_cert,
+            tls_key,
+            tls_reload_interval,
+        } = config;
+        if udp_bind.is_none() && tcp_bind.is_none() && tls_bind.is_none() {
+            return Err(SipError::Transport(
+                "at least one SIP transport bind address is required".into(),
+            ));
+        }
+        let udp = match udp_bind {
+            Some(addr) => Some(Arc::new(UdpTransport::bind(addr).await?)),
+            None => None,
+        };
+        let udp_addr = match &udp {
+            Some(transport) => Some(transport.local_addr()?),
+            None => None,
+        };
+        let (tcp_listener, tcp_addr) = match tcp_bind {
+            Some(addr) => {
+                let listener = TcpListener::bind(addr).await?;
+                let local = listener.local_addr()?;
+                (Some(listener), Some(local))
+            }
+            None => (None, None),
+        };
+        let (tls_listener, tls_addr, tls_acceptor) = match tls_bind {
+            Some(addr) => {
+                let cert = tls_cert.ok_or_else(|| {
+                    SipError::Transport("tls_cert is required when tls_bind is set".into())
+                })?;
+                let key = tls_key.ok_or_else(|| {
+                    SipError::Transport("tls_key is required when tls_bind is set".into())
+                })?;
+                let acceptor = Arc::new(ReloadableTlsAcceptor::from_files(cert, key)?);
+                let listener = TcpListener::bind(addr).await?;
+                let local = listener.local_addr()?;
+                (Some(listener), Some(local), Some(acceptor))
+            }
+            None => (None, None, None),
+        };
+        let (inbound_tx, inbound_rx) = mpsc::channel(1024);
+        let connections: ConnectionMap = Arc::new(DashMap::new());
+        let hub = Arc::new(Self {
+            udp: udp.clone(),
+            tls_acceptor: tls_acceptor.clone(),
+            connections: connections.clone(),
+            udp_addr,
+            tcp_addr,
+            tls_addr,
+        });
+
+        if let Some(udp) = udp {
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match udp.recv().await {
+                        Ok((data, peer)) => {
+                            let message = InboundMessage {
+                                data,
+                                peer,
+                                transport: Transport::Udp,
+                            };
+                            if inbound_tx.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "UDP recv failed");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(listener) = tcp_listener {
+            let connections = connections.clone();
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            spawn_connection(
+                                stream,
+                                peer,
+                                Transport::Tcp,
+                                connections.clone(),
+                                inbound_tx.clone(),
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "TCP accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let (Some(listener), Some(acceptor)) = (tls_listener, tls_acceptor) {
+            let connections = connections.clone();
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                let reload_every = tls_reload_interval.max(Duration::from_millis(100));
+                let mut reload = tokio::time::interval(reload_every);
+                reload.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = reload.tick() => {
+                            match acceptor.reload_if_changed() {
+                                Ok(true) => tracing::info!("TLS certificate reloaded"),
+                                Ok(false) => {}
+                                Err(error) => tracing::warn!(error = %error, "TLS certificate reload failed"),
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, peer)) => {
+                                    let _ = stream.set_nodelay(true);
+                                    let acceptor = acceptor.clone();
+                                    let connections = connections.clone();
+                                    let inbound_tx = inbound_tx.clone();
+                                    tokio::spawn(async move {
+                                        match acceptor.accept(stream).await {
+                                            Ok(tls_stream) => spawn_connection(
+                                                tls_stream,
+                                                peer,
+                                                Transport::Tls,
+                                                connections,
+                                                inbound_tx,
+                                            ),
+                                            Err(error) => {
+                                                tracing::warn!(error = %error, %peer, "TLS handshake failed");
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(error = %error, "TLS accept failed");
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok((hub, inbound_rx))
+    }
+
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
+        self.udp_addr
+    }
+
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.tcp_addr
+    }
+
+    pub fn tls_addr(&self) -> Option<SocketAddr> {
+        self.tls_addr
+    }
+
+    pub fn reload_tls_if_changed(&self) -> Result<bool, SipError> {
+        match &self.tls_acceptor {
+            Some(acceptor) => acceptor.reload_if_changed(),
+            None => Ok(false),
+        }
+    }
+
+    pub async fn send(&self, bytes: &[u8], target: SocketAddr) -> Result<(), SipError> {
+        for transport in [Transport::Tls, Transport::Tcp] {
+            if let Some(sender) = self.connections.get(&(transport, target)) {
+                return sender
+                    .send(bytes.to_vec())
+                    .map_err(|_| SipError::Transport(format!("connection to {target} is closed")));
+            }
+        }
+        if let Some(udp) = &self.udp {
+            return udp.send(bytes, target).await;
+        }
+        Err(SipError::Transport(format!(
+            "no transport available for {target}"
+        )))
+    }
+}
+
+fn spawn_connection<S>(
+    stream: S,
+    peer: SocketAddr,
+    transport: Transport,
+    connections: ConnectionMap,
+    inbound_tx: mpsc::Sender<InboundMessage>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let key = (transport, peer);
+    connections.insert(key, write_tx);
+    let writer_connections = connections.clone();
+    tokio::spawn(async move {
+        while let Some(bytes) = write_rx.recv().await {
+            if write_half.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.shutdown().await;
+        writer_connections.remove(&key);
+    });
+    let reader_connections = connections;
+    tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match read_half.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    match split_sip_messages(&mut buffer) {
+                        Ok(messages) => {
+                            for data in messages {
+                                let message = InboundMessage {
+                                    data,
+                                    peer,
+                                    transport,
+                                };
+                                if inbound_tx.send(message).await.is_err() {
+                                    reader_connections.remove(&key);
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, %peer, "malformed SIP stream message");
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        reader_connections.remove(&key);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_sip_messages_handles_partial_bodies_and_compact_length() {
+        let first = b"REGISTER sip:server SIP/2.0\r\nContent-Length: 4\r\n\r\nbody";
+        let second = b"OPTIONS sip:server SIP/2.0\r\nl: 0\r\n\r\n";
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(first);
+        buffer.extend_from_slice(&second[..20]);
+        let messages = split_sip_messages(&mut buffer).expect("split");
+        assert_eq!(messages, vec![first.to_vec()]);
+        assert!(!buffer.is_empty());
+
+        buffer.extend_from_slice(&second[20..]);
+        let messages = split_sip_messages(&mut buffer).expect("split rest");
+        assert_eq!(messages, vec![second.to_vec()]);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn split_sip_messages_rejects_invalid_content_length() {
+        let mut buffer = b"INVITE sip:server SIP/2.0\r\nContent-Length: nope\r\n\r\n".to_vec();
+        assert!(matches!(
+            split_sip_messages(&mut buffer),
+            Err(SipError::Malformed(_))
+        ));
     }
 }

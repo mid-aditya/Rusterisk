@@ -216,9 +216,9 @@ impl SipHandler {
         self
     }
 
-    fn inbound_trunk(&self, peer: SocketAddr) -> Option<Trunk> {
+    fn inbound_trunk(&self, peer: SocketAddr, transport: Transport) -> Option<Trunk> {
         let accounts = self.accounts.as_ref()?;
-        let endpoint = accounts.identify_endpoint(peer, Transport::Udp)?;
+        let endpoint = accounts.identify_endpoint(peer, transport)?;
         accounts.trunk_for_endpoint(&endpoint.id)
     }
 
@@ -239,18 +239,30 @@ impl SipHandler {
             .and_then(|endpoint| endpoint.caller_id)
     }
 
-    fn build_forward_invite(&self, msg: &SipMessage, callee_tag: &str) -> SipMessage {
+    fn build_forward_invite(
+        &self,
+        msg: &SipMessage,
+        callee_tag: &str,
+        transport: Transport,
+    ) -> SipMessage {
         let mut fwd = msg.clone();
         strip_authorization(&mut fwd);
         self.pop_own_route(&mut fwd);
-        fwd.push_header(
-            "Via",
-            &format!(
+        let via = if transport == Transport::Udp {
+            format!(
                 "SIP/2.0/UDP {};branch={};rport",
                 self.bind_addr,
                 new_branch()
-            ),
-        );
+            )
+        } else {
+            format!(
+                "SIP/2.0/{} {};branch={}",
+                transport.as_sip_token(),
+                self.bind_addr,
+                new_branch()
+            )
+        };
+        fwd.push_header("Via", &via);
         fwd.push_header("Record-Route", &format!("<sip:{};lr>", self.bind_addr));
         fwd.set_header("Max-Forwards", &decremented_max_forwards(msg));
         if let Some(from_hdr) = msg.header("From") {
@@ -270,7 +282,7 @@ impl SipHandler {
         callee_tag: &str,
         target: SocketAddr,
     ) -> SipMessage {
-        let mut fwd = self.build_forward_invite(msg, callee_tag);
+        let mut fwd = self.build_forward_invite(msg, callee_tag, Transport::Udp);
         let uri = sip_uri_for_target(target_user, target);
         if let StartLine::Request { request_uri, .. } = &mut fwd.start {
             *request_uri = uri;
@@ -356,13 +368,18 @@ impl SipHandler {
         }])
     }
 
-    fn auths_for_aor_or_peer(&self, aor: &str, peer: SocketAddr) -> Vec<pbx_core::Auth> {
+    fn auths_for_aor_or_peer(
+        &self,
+        aor: &str,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<pbx_core::Auth> {
         let Some(accounts) = &self.accounts else {
             return Vec::new();
         };
         let endpoint = accounts
             .endpoint_for_aor(aor)
-            .or_else(|| accounts.identify_endpoint(peer, Transport::Udp));
+            .or_else(|| accounts.identify_endpoint(peer, transport));
         endpoint
             .map(|endpoint| accounts.auths_for_endpoint(&endpoint.id))
             .unwrap_or_default()
@@ -505,7 +522,16 @@ impl SipHandler {
     }
 
     pub async fn handle_with_media(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
-        let mut out = self.handle(bytes, peer);
+        self.handle_with_media_on(bytes, peer, Transport::Udp).await
+    }
+
+    pub async fn handle_with_media_on(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
+        let mut out = self.handle_transport(bytes, peer, transport);
         let Ok(msg) = parse_message(bytes) else {
             return out;
         };
@@ -794,6 +820,15 @@ impl SipHandler {
     /// Handle one inbound datagram and produce zero or more outbound datagrams.
     /// Never panics on malformed input.
     pub fn handle(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
+        self.handle_transport(bytes, peer, Transport::Udp)
+    }
+
+    pub fn handle_transport(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
         let msg = match parse_message(bytes) {
             Ok(m) => m,
             Err(e) => {
@@ -853,7 +888,7 @@ impl SipHandler {
         }
 
         match method {
-            Method::Register => self.handle_register(&msg, peer),
+            Method::Register => self.handle_register(&msg, peer, transport),
             Method::Options => {
                 let mut resp = response_to(&msg, 200, "OK");
                 resp.set_header(
@@ -876,7 +911,7 @@ impl SipHandler {
                 if in_dialog {
                     self.handle_in_dialog_request(&msg, peer)
                 } else {
-                    self.handle_invite(&msg, peer)
+                    self.handle_invite(&msg, peer, transport)
                 }
             }
             Method::Ack
@@ -890,14 +925,19 @@ impl SipHandler {
         }
     }
 
-    fn handle_register(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
+    fn handle_register(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
         let Some(to) = msg.header("To") else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
         let Some(aor) = uri_user(to) else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
-        let auths = self.auths_for_aor_or_peer(&aor, peer);
+        let auths = self.auths_for_aor_or_peer(&aor, peer, transport);
         if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
             return challenge;
         }
@@ -945,7 +985,7 @@ impl SipHandler {
             let endpoint = ContactBinding {
                 aor: aor.clone(),
                 contact: contact.clone(),
-                transport: Transport::Udp,
+                transport,
                 source: peer,
                 expires: contact_expires,
                 registered_at: std::time::SystemTime::now(),
@@ -984,7 +1024,12 @@ impl SipHandler {
         }]
     }
 
-    fn handle_invite(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
+    fn handle_invite(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
         let Some(call_id) = msg.header("Call-ID") else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
@@ -996,7 +1041,7 @@ impl SipHandler {
         };
 
         let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
-        let auths = self.auths_for_aor_or_peer(&caller_aor, peer);
+        let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
         if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
             return challenge;
         }
@@ -1014,7 +1059,7 @@ impl SipHandler {
                 return self.reject(msg, peer, 500, "Server Internal Error");
             }
         };
-        let inbound_trunk = self.inbound_trunk(peer);
+        let inbound_trunk = self.inbound_trunk(peer, transport);
         let outbound_trunk = if callees.is_none() {
             self.outbound_trunk(&target)
         } else {
@@ -1100,7 +1145,7 @@ impl SipHandler {
                 let callee_key = dialog_key(call_id, callee_tag);
                 let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
                 uac_dialog.target = Some(request_uri.to_string());
-                let fwd = self.build_forward_invite(msg, callee_tag);
+                let fwd = self.build_forward_invite(msg, callee_tag, callee.transport);
                 self.dialogs.insert(
                     callee_key.clone(),
                     CallLeg {

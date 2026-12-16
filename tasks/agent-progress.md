@@ -111,7 +111,14 @@ Gerbang Epic 2: trunk sungguhan masuk+keluar berhasil, anti-bajak hijau.
 
 ## Epic 3 — Transport/NAT
 
-- [ ] **R-301** TCP+TLS+ACME
+- [x] **R-301** TCP+TLS+ACME — 2026-12-16
+  - `pbx-sip/src/transport.rs`: `split_sip_messages` (framing CRLFCRLF + Content-Length/compact `l`, partial/multiple pesan, error length invalid); `TransportHub` dengan listener UDP/TCP/TLS, map koneksi per `(Transport, peer)`, pembacaan stream per koneksi, balasan lewat koneksi TCP/TLS atau fallback UDP, task reload TLS periodik.
+  - `pbx-sip/src/tls.rs`: loader PEM cert/key (PKCS#8/PKCS#1/EC) dengan rustls 0.23 provider ring; `ReloadableTlsAcceptor` hot-reload berdasarkan stamp ukuran+mtime file, reload saat accept dan interval; kompatibel dengan output ACME eksternal (certbot/lego), built-in ACME client belum.
+  - `handler.rs`: `handle_transport` dan `handle_with_media_on` transport-aware (Via token UDP/TCP/TLS, `ContactBinding.transport`, Identify per transport, forward INVITE mengikuti transport callee); API lama tetap default UDP.
+  - `pbx-server`: `[sip]` `tcp_bind`, `tls_bind`, `tls_cert`, `tls_key`, `tls_reload_secs`; `main` memakai `TransportHub` + `InboundMessage`; `config.toml.example` dan README diperbarui (termasuk catatan ACME hot-reload).
+  - Dependency: `rustls 0.23` (ring/std/tls12), `tokio-rustls 0.26` (ring/tls12), `rustls-pemfile 1`, dev-dep `rcgen 0.14`.
+  - Tes: 2 unit `transport::tests` (framing partial/compact/invalid); 4 integration `crates/pbx-sip/tests/transport_tls.rs` (UDP hub roundtrip, reload certificate, TCP REGISTER + INVITE forward via koneksi TCP, TLS handshake + REGISTER + INVITE forward via TLS); 1 test config server `tls_transport_config_parses`.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test transport_tls` → 4 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **169 passed, 0 failed, 0 ignored**; clippy `-p pbx-sip --all-targets` dan `-p pbx-server --all-targets` (toolchain GNU terisolasi) tanpa error dan tanpa warning baru.
 - [ ] **R-302** WS/WSS + WebRTC str0m ter-wire
 - [ ] **R-303** NAT rport/symmetric RTP/STUN/TURN
 - [ ] **R-304** SRTP SDES + DTLS-SRTP

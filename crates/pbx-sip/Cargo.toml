@@ -17,5 +17,11 @@ pbx-core = { path = "../pbx-core" }
 pbx-media = { path = "../pbx-media" }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

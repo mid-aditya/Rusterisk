@@ -25,6 +25,20 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 pub struct SipConfig {
     pub bind: String,
+    #[serde(default)]
+    pub tcp_bind: Option<String>,
+    #[serde(default)]
+    pub tls_bind: Option<String>,
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    #[serde(default = "default_tls_reload_secs")]
+    pub tls_reload_secs: u64,
+}
+
+fn default_tls_reload_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +121,11 @@ impl Default for Config {
         Config {
             sip: SipConfig {
                 bind: "0.0.0.0:5060".to_string(),
+                tcp_bind: None,
+                tls_bind: None,
+                tls_cert: None,
+                tls_key: None,
+                tls_reload_secs: default_tls_reload_secs(),
             },
             media: MediaConfig {
                 bind: default_media_bind(),
@@ -131,6 +150,9 @@ mod tests {
         let text = include_str!("../../../config.toml.example");
         let config: Config = toml::from_str(text).expect("config.toml.example must parse");
         assert_eq!(config.sip.bind, "0.0.0.0:5060");
+        assert!(config.sip.tcp_bind.is_none());
+        assert!(config.sip.tls_bind.is_none());
+        assert_eq!(config.sip.tls_reload_secs, 60);
         assert_eq!(config.media.bind, "0.0.0.0");
         assert_eq!(config.media.advertise_ip, "127.0.0.1");
         assert!(config.security.acl.is_empty());
@@ -216,5 +238,26 @@ mod tests {
         assert_eq!(config.security.fail2ban_max_failures, Some(3));
         assert_eq!(config.security.fail2ban_window_secs, 60);
         assert_eq!(config.security.fail2ban_ban_secs, 120);
+    }
+
+    #[test]
+    fn tls_transport_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+            tcp_bind = "0.0.0.0:5060"
+            tls_bind = "0.0.0.0:5061"
+            tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
+            tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
+            tls_reload_secs = 30
+        "#;
+        let config: Config = toml::from_str(text).expect("TLS transport config parses");
+        assert_eq!(config.sip.tcp_bind.as_deref(), Some("0.0.0.0:5060"));
+        assert_eq!(config.sip.tls_bind.as_deref(), Some("0.0.0.0:5061"));
+        assert_eq!(
+            config.sip.tls_cert.as_deref(),
+            Some("/etc/letsencrypt/live/pbx.example/fullchain.pem")
+        );
+        assert_eq!(config.sip.tls_reload_secs, 30);
     }
 }

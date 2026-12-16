@@ -6,6 +6,14 @@
 [sip]
 # SIP UDP listen address.
 bind = "0.0.0.0:5060"
+# Optional SIP TCP listen address.
+# tcp_bind = "0.0.0.0:5060"
+# Optional SIP TLS listen address plus PEM certificate/key paths. Certificate
+# files are hot-reloaded on change (e.g. renewed by certbot/lego via ACME).
+# tls_bind = "0.0.0.0:5061"
+# tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
+# tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
+# tls_reload_secs = 60
 
 [media]
 # Local IP used to bind RTP relay sockets.
