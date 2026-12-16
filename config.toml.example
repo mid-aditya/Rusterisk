@@ -26,3 +26,36 @@ advertise_ip = "127.0.0.1"
 # fail2ban_max_failures = 5
 # fail2ban_window_secs = 300
 # fail2ban_ban_secs = 600
+
+# Optional static PJSIP-style accounts and trunks.
+# [[auth]]
+# id = "auth-trunk"
+# username = "carrier"
+# password = "secret"
+# realm = "*"
+# scheme = "sha-256"
+#
+# [[endpoint]]
+# id = "ep-trunk"
+# aors = ["trunk-aor"]
+# auths = ["auth-trunk"]
+# caller_id = "<sip:+15550000000@pbx.example>"
+#
+# [[aor]]
+# id = "trunk-aor"
+# endpoint = "ep-trunk"
+#
+# [[identify]]
+# id = "id-carrier"
+# endpoint = "ep-trunk"
+# ip = "203.0.113.0/24"
+#
+# [[trunk]]
+# id = "carrier"
+# endpoint = "ep-trunk"
+# direction = "both" # inbound | outbound | both
+# targets = ["203.0.113.10:5060", "203.0.113.11:5060"] # ordered failover targets
+# prefixes = ["1", "+62"] # outbound dial prefixes, longest prefix wins
+# caller_id = "<sip:+15550000000@pbx.example>" # outbound From/PAI; falls back to endpoint.caller_id
+# max_cps = 5
+# max_concurrent = 20

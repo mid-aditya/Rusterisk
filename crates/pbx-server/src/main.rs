@@ -4,6 +4,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
+use pbx_core::EndpointStore;
 use pbx_sip::{SecurityPolicy, SipHandler, TransactionLayer, UdpTransport};
 
 mod config;
@@ -30,6 +31,23 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
+
+    let accounts = EndpointStore::new();
+    for endpoint in &config.endpoints {
+        accounts.add_endpoint(endpoint.clone())?;
+    }
+    for auth in &config.auths {
+        accounts.add_auth(auth.clone())?;
+    }
+    for aor in &config.aors {
+        accounts.add_aor(aor.clone())?;
+    }
+    for identify in &config.identifies {
+        accounts.add_identify(identify.clone())?;
+    }
+    for trunk in &config.trunks {
+        accounts.add_trunk(trunk.clone())?;
+    }
 
     let mut security = SecurityPolicy::new();
     for rule in &config.security.acl {
@@ -64,7 +82,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
     }
     let handler = Arc::new(
-        SipHandler::new(registry, local, media_bind_ip, advertise_ip).with_security(security),
+        SipHandler::new(registry, local, media_bind_ip, advertise_ip)
+            .with_accounts(accounts)
+            .with_security(security),
     );
 
     // Log core events (registrations, call lifecycle) on the event bus.

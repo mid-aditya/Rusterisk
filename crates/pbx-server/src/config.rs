@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use pbx_core::{Aor, Auth, Endpoint, Identify, Trunk};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -9,6 +10,16 @@ pub struct Config {
     pub media: MediaConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default, rename = "auth")]
+    pub auths: Vec<Auth>,
+    #[serde(default, rename = "endpoint")]
+    pub endpoints: Vec<Endpoint>,
+    #[serde(default, rename = "aor")]
+    pub aors: Vec<Aor>,
+    #[serde(default, rename = "identify")]
+    pub identifies: Vec<Identify>,
+    #[serde(default, rename = "trunk")]
+    pub trunks: Vec<Trunk>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +113,11 @@ impl Default for Config {
                 advertise_ip: default_advertise_ip(),
             },
             security: SecurityConfig::default(),
+            auths: Vec::new(),
+            endpoints: Vec::new(),
+            aors: Vec::new(),
+            identifies: Vec::new(),
+            trunks: Vec::new(),
         }
     }
 }
@@ -120,6 +136,63 @@ mod tests {
         assert!(config.security.acl.is_empty());
         assert!(config.security.rate_limit_burst.is_none());
         assert!(config.security.fail2ban_max_failures.is_none());
+        assert!(config.auths.is_empty());
+        assert!(config.endpoints.is_empty());
+        assert!(config.aors.is_empty());
+        assert!(config.identifies.is_empty());
+        assert!(config.trunks.is_empty());
+    }
+
+    #[test]
+    fn trunk_and_account_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [[auth]]
+            id = "auth-trunk"
+            username = "carrier"
+            password = "secret"
+            realm = "*"
+            scheme = "sha-256"
+
+            [[endpoint]]
+            id = "ep-trunk"
+            aors = ["trunk-aor"]
+            auths = ["auth-trunk"]
+            caller_id = "<sip:+15550000000@pbx.example>"
+
+            [[aor]]
+            id = "trunk-aor"
+            endpoint = "ep-trunk"
+
+            [[identify]]
+            id = "id-carrier"
+            endpoint = "ep-trunk"
+            ip = "203.0.113.0/24"
+
+            [[trunk]]
+            id = "carrier"
+            endpoint = "ep-trunk"
+            direction = "both"
+            targets = ["203.0.113.10:5060", "203.0.113.11:5060"]
+            prefixes = ["1", "+62"]
+            caller_id = "<sip:+15550000000@pbx.example>"
+            max_cps = 5
+            max_concurrent = 20
+        "#;
+        let config: Config = toml::from_str(text).expect("trunk config parses");
+        assert_eq!(config.auths.len(), 1);
+        assert_eq!(config.endpoints.len(), 1);
+        assert_eq!(config.aors.len(), 1);
+        assert_eq!(config.identifies.len(), 1);
+        assert_eq!(config.trunks.len(), 1);
+        let trunk = &config.trunks[0];
+        assert_eq!(trunk.id, "carrier");
+        assert_eq!(trunk.targets.len(), 2);
+        assert_eq!(trunk.prefixes, vec!["1", "+62"]);
+        assert_eq!(trunk.max_cps, Some(5));
+        assert_eq!(trunk.max_concurrent, Some(20));
     }
 
     #[test]

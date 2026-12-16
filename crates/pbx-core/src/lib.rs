@@ -7,7 +7,9 @@ pub mod events;
 pub mod model;
 pub mod registry;
 
-pub use accounts::{Aor, Auth, AuthScheme, Endpoint, EndpointStore, Identify};
+pub use accounts::{
+    Aor, Auth, AuthScheme, Endpoint, EndpointStore, Identify, Trunk, TrunkDirection,
+};
 pub use error::CoreError;
 pub use events::Event;
 pub use model::{

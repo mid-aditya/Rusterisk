@@ -10,8 +10,21 @@ use crate::model::Transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuthScheme {
+    #[serde(alias = "md5", alias = "MD5")]
     Md5,
+    #[serde(
+        alias = "sha-256",
+        alias = "SHA-256",
+        alias = "sha256",
+        alias = "SHA256"
+    )]
     Sha256,
+    #[serde(
+        alias = "sha-512-256",
+        alias = "SHA-512-256",
+        alias = "sha512-256",
+        alias = "SHA512-256"
+    )]
     Sha512_256,
 }
 
@@ -80,6 +93,11 @@ impl Endpoint {
 
     pub fn with_transport(mut self, transport: Transport) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    pub fn with_caller_id(mut self, caller_id: impl Into<String>) -> Self {
+        self.caller_id = Some(caller_id.into());
         self
     }
 }
@@ -249,12 +267,99 @@ fn ip_matches(pattern: &str, ip: IpAddr) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TrunkDirection {
+    Inbound,
+    Outbound,
+    #[default]
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trunk {
+    pub id: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub direction: TrunkDirection,
+    #[serde(default)]
+    pub targets: Vec<SocketAddr>,
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    #[serde(default)]
+    pub caller_id: Option<String>,
+    #[serde(default)]
+    pub max_cps: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent: Option<u32>,
+}
+
+impl Trunk {
+    pub fn new(id: impl Into<String>, endpoint: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            endpoint: endpoint.into(),
+            direction: TrunkDirection::Both,
+            targets: Vec::new(),
+            prefixes: Vec::new(),
+            caller_id: None,
+            max_cps: None,
+            max_concurrent: None,
+        }
+    }
+
+    pub fn with_direction(mut self, direction: TrunkDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn with_target(mut self, target: SocketAddr) -> Self {
+        self.targets.push(target);
+        self
+    }
+
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefixes.push(prefix.into());
+        self
+    }
+
+    pub fn with_caller_id(mut self, caller_id: impl Into<String>) -> Self {
+        self.caller_id = Some(caller_id.into());
+        self
+    }
+
+    pub fn with_max_cps(mut self, max_cps: u32) -> Self {
+        self.max_cps = Some(max_cps);
+        self
+    }
+
+    pub fn with_max_concurrent(mut self, max_concurrent: u32) -> Self {
+        self.max_concurrent = Some(max_concurrent);
+        self
+    }
+
+    pub fn allows_inbound(&self) -> bool {
+        matches!(
+            self.direction,
+            TrunkDirection::Inbound | TrunkDirection::Both
+        )
+    }
+
+    pub fn allows_outbound(&self) -> bool {
+        matches!(
+            self.direction,
+            TrunkDirection::Outbound | TrunkDirection::Both
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EndpointStore {
     endpoints: DashMap<String, Endpoint>,
     aors: DashMap<String, Aor>,
     auths: DashMap<String, Auth>,
     identifies: DashMap<String, Identify>,
+    trunks: DashMap<String, Trunk>,
 }
 
 impl EndpointStore {
@@ -349,6 +454,73 @@ impl EndpointStore {
             .find(|entry| entry.value().matches(addr, transport))
             .map(|entry| entry.value().endpoint.clone())?;
         self.endpoint(&endpoint_id)
+    }
+
+    pub fn add_trunk(&self, trunk: Trunk) -> Result<(), CoreError> {
+        if trunk.id.trim().is_empty() {
+            return Err(CoreError::InvalidConfig("trunk id is empty".into()));
+        }
+        if self.trunks.contains_key(&trunk.id) {
+            return Err(CoreError::InvalidConfig(format!(
+                "trunk `{}` already exists",
+                trunk.id
+            )));
+        }
+        if !self.endpoints.contains_key(&trunk.endpoint) {
+            return Err(CoreError::EndpointNotFound(trunk.endpoint));
+        }
+        if trunk.allows_outbound() && trunk.targets.is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "outbound trunk `{}` has no targets",
+                trunk.id
+            )));
+        }
+        self.trunks.insert(trunk.id.clone(), trunk);
+        Ok(())
+    }
+
+    pub fn trunk(&self, id: &str) -> Option<Trunk> {
+        self.trunks.get(id).map(|entry| entry.clone())
+    }
+
+    pub fn trunk_for_endpoint(&self, endpoint_id: &str) -> Option<Trunk> {
+        self.trunks
+            .iter()
+            .find(|entry| entry.value().endpoint == endpoint_id && entry.value().allows_inbound())
+            .map(|entry| entry.value().clone())
+    }
+
+    pub fn trunk_for_number(&self, dialed: &str) -> Option<Trunk> {
+        let mut best: Option<(usize, Trunk)> = None;
+        for entry in self.trunks.iter() {
+            let trunk = entry.value();
+            if !trunk.allows_outbound() || trunk.targets.is_empty() {
+                continue;
+            }
+            let matches = trunk.prefixes.is_empty()
+                || trunk
+                    .prefixes
+                    .iter()
+                    .any(|prefix| dialed.starts_with(prefix.as_str()));
+            if !matches {
+                continue;
+            }
+            let prefix_len = trunk
+                .prefixes
+                .iter()
+                .filter(|prefix| dialed.starts_with(prefix.as_str()))
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
+            let replace = match &best {
+                None => true,
+                Some((best_len, _)) => prefix_len > *best_len,
+            };
+            if replace {
+                best = Some((prefix_len, trunk.clone()));
+            }
+        }
+        best.map(|(_, trunk)| trunk)
     }
 
     pub fn endpoint_count(&self) -> usize {
@@ -453,5 +625,53 @@ mod tests {
         assert!(store
             .identify_endpoint(SocketAddr::from(([192, 168, 1, 1], 5060)), Transport::Udp)
             .is_none());
+    }
+
+    #[test]
+    fn store_validates_and_routes_trunks_by_prefix() {
+        let store = EndpointStore::new();
+        store.add_endpoint(Endpoint::new("ep-trunk")).unwrap();
+        let target = SocketAddr::from(([10, 0, 0, 1], 5060));
+        let trunk = Trunk::new("carrier", "ep-trunk")
+            .with_target(target)
+            .with_prefix("1")
+            .with_max_cps(5)
+            .with_max_concurrent(10);
+        store.add_trunk(trunk.clone()).unwrap();
+        assert_eq!(store.trunk("carrier"), Some(trunk.clone()));
+        assert_eq!(
+            store.trunk_for_endpoint("ep-trunk").map(|trunk| trunk.id),
+            Some("carrier".to_string())
+        );
+        assert_eq!(
+            store.trunk_for_number("18005550100").map(|trunk| trunk.id),
+            Some("carrier".to_string())
+        );
+        assert!(store.trunk_for_number("2001").is_none());
+
+        store
+            .add_trunk(
+                Trunk::new("specific", "ep-trunk")
+                    .with_target(SocketAddr::from(([10, 0, 0, 2], 5060)))
+                    .with_prefix("1800"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.trunk_for_number("18005550100").map(|trunk| trunk.id),
+            Some("specific".to_string())
+        );
+
+        assert!(matches!(
+            store.add_trunk(Trunk::new("bad", "missing")),
+            Err(CoreError::EndpointNotFound(_))
+        ));
+        assert!(matches!(
+            store.add_trunk(Trunk::new("no-targets", "ep-trunk")),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            store.add_trunk(trunk),
+            Err(CoreError::InvalidConfig(_))
+        ));
     }
 }

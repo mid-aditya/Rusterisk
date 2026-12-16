@@ -8,6 +8,7 @@ pub mod message;
 pub mod security;
 pub mod transaction;
 pub mod transport;
+pub mod trunk;
 
 pub use error::SipError;
 pub use handler::{Outbound, SipHandler};
@@ -21,3 +22,4 @@ pub use security::{
 };
 pub use transaction::{Received, TickResult, TimedOut, TransactionConfig, TransactionLayer};
 pub use transport::{UdpTransport, WsTransport};
+pub use trunk::{TrunkLimitError, TrunkLimits};
