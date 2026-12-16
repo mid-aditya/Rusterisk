@@ -1,7 +1,7 @@
 # Rusterisk Agent Progress
 
 Sumber kebenaran progress task R-001 s.d. R-1207.
-Update terakhir: 2026-12-15
+Update terakhir: 2026-12-16
 
 ## Catatan Lingkungan Tes (Windows)
 
@@ -82,7 +82,12 @@ Gerbang Epic 1: 20/20 skenario lolos, SIPp dasar lolos, dua softphone LAN panggi
   - Modul baru `crates/pbx-core/src/accounts.rs`: `Endpoint` (aors/auths/transport/context/caller_id), `Aor` (endpoint/max_contacts/remove_existing/qualify_frequency), `Auth` (username/password/realm/scheme), `AuthScheme` (MD5/SHA-256/SHA-512-256 + token parser), `Identify` (IP exact atau CIDR IPv4/IPv6 + port + transport matcher), `EndpointStore` (validasi add, lookup endpoint/aor/auth/identify, `endpoint_for_aor`, `auths_for_endpoint`, `auth_for_username`, `identify_endpoint`); serde derives + `CoreError::InvalidConfig`.
   - Tes: 4 unit test `accounts::tests` (auth scheme parse/default, identify CIDR/port/transport, store AOR→endpoint+auth, identify resolution).
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo clippy -p pbx-core -p pbx-sip --all-targets` exit 0; `cargo test --workspace --no-fail-fast` → **122 passed, 0 failed, 1 ignored**.
-- [ ] **R-202** Digest auth MD5+SHA-256 REGISTER/INVITE
+- [x] **R-202** Digest auth MD5+SHA-256 REGISTER/INVITE — 2026-12-16
+  - `crates/pbx-sip/src/digest.rs` (baru): parser `Authorization`/challenge Digest, `verify_digest` untuk MD5/SHA-256/SHA-512-256 (termasuk test vector RFC 2617), qop `auth` atau legacy tanpa qop, perbandingan response case-insensitive constant-time.
+  - `handler.rs`: `SipHandler::with_accounts(EndpointStore)` (opsional; behavior tanpa akun tidak berubah), lookup endpoint via AOR lalu Identify, challenge `401` + `WWW-Authenticate: Digest realm=..., nonce=..., algorithm=..., qop="auth"` untuk REGISTER dan INVITE awal; nonce store `DashMap` kedaluwarsa 300 detik + `stale=true`; validasi username/realm/uri/algorithm/response; header `Authorization` dibuang sebelum INVITE diteruskan.
+  - Tes baru `crates/pbx-sip/tests/digest_auth.rs` (5): MD5 challenge+authorize lalu INVITE diteruskan, password salah ditolak tanpa binding, SHA-256 challenge+response (MD5 ditolak), INVITE caller ber-auth + Authorization di-strip, nonce tak dikenal → 401 `stale=true`. Skenario 19 di-unignore dan disesuaikan memakai endpoint ber-auth: re-REGISTER tanpa auth dari alamat baru → 401, binding lama tetap menerima INVITE; 20/20 skenario aktif.
+  - Dependency baru: `md-5 = "0.10"`, `sha2 = "0.10"`, `hex = "0.4"` (workspace + `pbx-sip`).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test digest_auth` → 5 passed, 0 failed; `cargo test -p pbx-sip` → 65 passed, 0 failed, 0 ignored; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **131 passed, 0 failed, 0 ignored**; `cargo clippy -p pbx-sip --all-targets` (toolchain GNU terisolasi) selesai tanpa error dan tanpa warning baru.
 - [ ] **R-203** Tes anti-bajak
 - [ ] **R-204** Rate limit/ACL/fail2ban
 - [ ] **R-205** Trunk masuk/keluar, caller ID, failover, batas CPS/konkurensi

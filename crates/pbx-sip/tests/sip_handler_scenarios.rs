@@ -1,16 +1,19 @@
 //! Permanent handler-level integration scenarios for the SIP dispatcher.
 //!
-//! Scenarios 1-18 and 20 exercise behavior supported by the two-leg B2BUA
-//! handler, parser, and in-dialog dispatcher. Scenario 19 encodes the
-//! remaining anti-hijack behavior and is marked `#[ignore]` until R-202
-//! lands.
+//! All 20 scenarios exercise the two-leg B2BUA handler, parser, in-dialog
+//! dispatcher, and digest authentication. Scenario 19 covers anti-hijack
+//! behavior on re-REGISTER from a new address.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use md5::Md5;
+use pbx_core::accounts::{Aor, Auth, Endpoint, EndpointStore};
 use pbx_core::events::Event;
 use pbx_core::registry::Registry;
+use pbx_sip::digest::parse_challenge;
 use pbx_sip::message::{new_branch, parse_message, Method};
 use pbx_sip::{parameter, Outbound, SipHandler};
+use sha2::Digest as _;
 
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -641,16 +644,89 @@ fn scenario_18_refer_returns_202_and_invites_target() {
 }
 
 #[test]
-#[ignore = "R-202: re-REGISTER from another address must be challenged (anti-hijack)"]
 fn scenario_19_register_from_other_address_requires_auth() {
-    let (handler, _events) = setup();
+    let (registry, _events) = Registry::new();
+    let store = EndpointStore::new();
+    store
+        .add_auth(Auth::new("auth-alice", "alice", "secret").with_realm("localhost"))
+        .unwrap();
+    store
+        .add_endpoint(
+            Endpoint::new("ep-alice")
+                .with_aor("alice")
+                .with_auth("auth-alice"),
+        )
+        .unwrap();
+    store.add_aor(Aor::new("alice", "ep-alice")).unwrap();
+    let handler = SipHandler::new(
+        registry,
+        loopback(5060),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    )
+    .with_accounts(store);
+
     let caller = loopback(5100);
     let original_peer = loopback(5200);
     let attacker = loopback(5400);
-    register_user(&handler, "alice", original_peer, 300);
+    let uri = "sip:127.0.0.1:5060";
+
+    let initial = format!(
+        "REGISTER {uri} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {original_peer};branch={branch}\r\n\
+         From: <sip:alice@localhost>;tag=reg-alice\r\n\
+         To: <sip:alice@localhost>\r\n\
+         Call-ID: reg-alice\r\n\
+         CSeq: 1 REGISTER\r\n\
+         Contact: <sip:alice@{original_peer}>\r\n\
+         Expires: 300\r\n\
+         Content-Length: 0\r\n\r\n",
+        branch = new_branch()
+    );
+    let out = parse_outbound(&handler.handle(initial.as_bytes(), original_peer));
+    let resp = &out.first().expect("challenge response").1;
+    assert_eq!(resp.status_code(), Some(401));
+    let challenge = parse_challenge(
+        resp.header("WWW-Authenticate")
+            .expect("WWW-Authenticate present"),
+    )
+    .expect("valid challenge");
+    let ha1 = hex::encode(Md5::digest(
+        format!("alice:{}:secret", challenge.realm).as_bytes(),
+    ));
+    let ha2 = hex::encode(Md5::digest(format!("REGISTER:{uri}").as_bytes()));
+    let digest = hex::encode(Md5::digest(
+        format!("{ha1}:{}:00000001:cnonce-19:auth:{ha2}", challenge.nonce).as_bytes(),
+    ));
+    let auth = format!(
+        "Digest username=\"alice\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", \
+         response=\"{digest}\", algorithm=MD5, qop=auth, nc=00000001, cnonce=\"cnonce-19\"",
+        challenge.realm, challenge.nonce
+    );
+    let authenticated = format!(
+        "REGISTER {uri} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {original_peer};branch={branch}\r\n\
+         From: <sip:alice@localhost>;tag=reg-alice\r\n\
+         To: <sip:alice@localhost>\r\n\
+         Call-ID: reg-alice\r\n\
+         CSeq: 2 REGISTER\r\n\
+         Contact: <sip:alice@{original_peer}>\r\n\
+         Expires: 300\r\n\
+         Authorization: {auth}\r\n\
+         Content-Length: 0\r\n\r\n",
+        branch = new_branch()
+    );
+    let out = parse_outbound(&handler.handle(authenticated.as_bytes(), original_peer));
+    assert_eq!(
+        out.first()
+            .expect("authenticated REGISTER response")
+            .1
+            .status_code(),
+        Some(200)
+    );
 
     let raw = format!(
-        "REGISTER sip:127.0.0.1:5060 SIP/2.0\r\n\
+        "REGISTER {uri} SIP/2.0\r\n\
          Via: SIP/2.0/UDP {attacker};branch={branch}\r\n\
          From: <sip:alice@localhost>;tag=attacker\r\n\
          To: <sip:alice@localhost>\r\n\
@@ -668,10 +744,19 @@ fn scenario_19_register_from_other_address_requires_auth() {
         "unauthenticated re-REGISTER from new address should be rejected, got {status:?}"
     );
 
-    let invite = parse_outbound(&handler.handle(
-        &make_invite(caller, "alice", "call-hijack-check", ""),
-        caller,
-    ));
+    let contact = format!("<sip:carol@{caller}>");
+    let invite_raw = raw_request(
+        "INVITE",
+        "sip:alice@localhost",
+        "<sip:carol@localhost>;tag=carol",
+        "<sip:alice@localhost>",
+        "call-hijack-check",
+        1,
+        Some(&contact),
+        &[],
+        "",
+    );
+    let invite = parse_outbound(&handler.handle(&invite_raw, caller));
     assert!(invite
         .iter()
         .any(|(addr, msg)| *addr == original_peer && msg.method() == Some(&Method::Invite)));

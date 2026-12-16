@@ -6,9 +6,11 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use fastrand;
+use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
 use pbx_core::model::{
     CallSession, CallState, ContactBinding, Dialog, DialogRole, Transport, UacEvent, UasEvent,
@@ -17,10 +19,13 @@ use pbx_core::registry::Registry;
 use pbx_media::{rewrite_sdp, RtpRelay};
 use tracing::{debug, trace, warn};
 
+use crate::digest;
 use crate::message::{
     cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     DEFAULT_EXPIRES,
 };
+
+const NONCE_LIFETIME: Duration = Duration::from_secs(300);
 
 /// A datagram to emit in response to a handled message.
 #[derive(Debug, Clone)]
@@ -120,6 +125,8 @@ pub struct SipHandler {
     registry: Registry,
     /// Active dialogs, keyed by Call-ID + local tag
     dialogs: DashMap<String, CallLeg>,
+    accounts: Option<EndpointStore>,
+    nonces: DashMap<String, Instant>,
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
     advertise_ip: IpAddr,
@@ -135,10 +142,93 @@ impl SipHandler {
         Self {
             registry,
             dialogs: DashMap::new(),
+            accounts: None,
+            nonces: DashMap::new(),
             bind_addr,
             media_bind_ip,
             advertise_ip,
         }
+    }
+
+    pub fn with_accounts(mut self, accounts: EndpointStore) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    fn auths_for_aor_or_peer(&self, aor: &str, peer: SocketAddr) -> Vec<pbx_core::Auth> {
+        let Some(accounts) = &self.accounts else {
+            return Vec::new();
+        };
+        let endpoint = accounts
+            .endpoint_for_aor(aor)
+            .or_else(|| accounts.identify_endpoint(peer, Transport::Udp));
+        endpoint
+            .map(|endpoint| accounts.auths_for_endpoint(&endpoint.id))
+            .unwrap_or_default()
+    }
+
+    fn issue_nonce(&self) -> String {
+        self.nonces
+            .retain(|_, issued| issued.elapsed() < NONCE_LIFETIME);
+        let nonce = format!("{}{:x}", crate::message::new_token("n"), fastrand::u64(..));
+        self.nonces.insert(nonce.clone(), Instant::now());
+        nonce
+    }
+
+    fn nonce_is_valid(&self, nonce: &str) -> bool {
+        if let Some(issued) = self.nonces.get(nonce) {
+            if issued.elapsed() < NONCE_LIFETIME {
+                return true;
+            }
+        }
+        self.nonces.remove(nonce);
+        false
+    }
+
+    fn check_endpoint_auth(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        auths: &[pbx_core::Auth],
+    ) -> Result<(), Vec<Outbound>> {
+        if auths.is_empty() {
+            return Ok(());
+        }
+        let method = msg
+            .method()
+            .map(|method| method.as_str().to_ascii_uppercase())
+            .unwrap_or_default();
+        let request_uri = msg.request_uri().unwrap_or("");
+        let mut selected = None;
+        let mut stale = false;
+        if let Some(header) = msg.header("Authorization") {
+            if let Some(cred) = digest::parse_authorization(header) {
+                if let Some(auth) = auths.iter().find(|auth| auth.username == cred.username) {
+                    let nonce_ok = self.nonce_is_valid(&cred.nonce);
+                    stale = !nonce_ok;
+                    if nonce_ok && digest::verify_digest(auth, &cred, &method, request_uri) {
+                        return Ok(());
+                    }
+                    selected = Some(auth);
+                }
+            }
+        }
+        let Some(auth) = selected.or_else(|| auths.first()) else {
+            return Ok(());
+        };
+        let realm = digest::effective_realm(auth);
+        let nonce = self.issue_nonce();
+        let mut challenge = digest::challenge_value(realm, &nonce, auth.scheme);
+        if stale {
+            challenge.push_str(", stale=true");
+        }
+        let mut resp = response_to(msg, 401, "Unauthorized");
+        resp.set_header("WWW-Authenticate", &challenge);
+        resp.set_header("Server", "Rusterisk/0.1");
+        Err(vec![Outbound {
+            bytes: resp.into_bytes(),
+            addr: peer,
+        }])
     }
 
     pub async fn handle_with_media(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
@@ -504,6 +594,10 @@ impl SipHandler {
         let Some(aor) = uri_user(to) else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
+        let auths = self.auths_for_aor_or_peer(&aor, peer);
+        if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
+            return challenge;
+        }
 
         let contacts: Vec<String> = msg
             .header_all("Contact")
@@ -598,6 +692,12 @@ impl SipHandler {
             return self.reject(msg, peer, 484, "Address Incomplete");
         };
 
+        let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let auths = self.auths_for_aor_or_peer(&caller_aor, peer);
+        if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
+            return challenge;
+        }
+
         // Check for Replaces header (RFC 3891) - call pickup
         if let Some(replaces) = msg.header("Replaces") {
             return self.handle_replaces_invite(msg, peer, call_id, replaces);
@@ -680,6 +780,7 @@ impl SipHandler {
             uac_dialog.target = Some(request_uri.to_string());
 
             let mut fwd = msg.clone();
+            strip_authorization(&mut fwd);
             self.pop_own_route(&mut fwd);
             fwd.push_header(
                 "Via",
@@ -962,6 +1063,7 @@ impl SipHandler {
         );
 
         let mut fwd = msg.clone();
+        strip_authorization(&mut fwd);
         fwd.push_header(
             "Via",
             &format!(
@@ -1874,6 +1976,11 @@ impl SipHandler {
             addr: peer,
         }]
     }
+}
+
+fn strip_authorization(msg: &mut SipMessage) {
+    msg.headers
+        .retain(|header| !header.name.eq_ignore_ascii_case("Authorization"));
 }
 
 fn strip_top(msg: &mut SipMessage, name: &str) {
