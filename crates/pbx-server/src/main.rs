@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
-use pbx_sip::{SipHandler, TransactionLayer, UdpTransport};
+use pbx_sip::{SecurityPolicy, SipHandler, TransactionLayer, UdpTransport};
 
 mod config;
 
@@ -29,12 +30,42 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
-    let handler = Arc::new(SipHandler::new(
-        registry,
-        local,
-        media_bind_ip,
-        advertise_ip,
-    ));
+
+    let mut security = SecurityPolicy::new();
+    for rule in &config.security.acl {
+        security = security.rule(rule)?;
+    }
+    match (
+        config.security.rate_limit_burst,
+        config.security.rate_limit_refill_per_second,
+    ) {
+        (Some(burst), Some(refill)) => {
+            security = security.with_rate_limit(burst, refill);
+        }
+        (Some(_), None) => {
+            return Err(anyhow::anyhow!(
+                "security.rate_limit_refill_per_second is required when rate_limit_burst is set"
+            )
+            .into());
+        }
+        (None, Some(_)) => {
+            return Err(anyhow::anyhow!(
+                "security.rate_limit_burst is required when rate_limit_refill_per_second is set"
+            )
+            .into());
+        }
+        (None, None) => {}
+    }
+    if let Some(max_failures) = config.security.fail2ban_max_failures {
+        security = security.with_fail2ban(
+            max_failures,
+            Duration::from_secs(config.security.fail2ban_window_secs),
+            Duration::from_secs(config.security.fail2ban_ban_secs),
+        );
+    }
+    let handler = Arc::new(
+        SipHandler::new(registry, local, media_bind_ip, advertise_ip).with_security(security),
+    );
 
     // Log core events (registrations, call lifecycle) on the event bus.
     tokio::spawn(async move {

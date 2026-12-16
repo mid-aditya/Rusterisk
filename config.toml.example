@@ -12,3 +12,17 @@ bind = "0.0.0.0:5060"
 bind = "0.0.0.0"
 # IP written into SDP when advertising the RTP relay (set to your reachable/public IP).
 advertise_ip = "127.0.0.1"
+
+[security]
+# Optional ACL rules: "allow <ip|cidr>" / "deny <ip|cidr>". Deny wins; if any
+# allow rule exists, unmatched sources are denied.
+# acl = ["allow 10.0.0.0/8", "deny 203.0.113.0/24"]
+
+# Optional token-bucket rate limit per source IP and per endpoint (AOR).
+# rate_limit_burst = 120
+# rate_limit_refill_per_second = 20.0
+
+# Optional in-process fail2ban-style ban after repeated auth failures.
+# fail2ban_max_failures = 5
+# fail2ban_window_secs = 300
+# fail2ban_ban_secs = 600

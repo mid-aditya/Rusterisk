@@ -65,6 +65,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Area | Status | Notes |
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
+| SIP security (ACL / rate limit / fail2ban) | 🟡 Partial | `[security]` ACL allow/deny CIDR (deny wins), token-bucket rate limit per source IP and per endpoint (429 + Retry-After), in-process fail2ban-style ban after repeated auth failures, structured `SECURITY ...` log lines for external fail2ban; TLS/SRTP/STIR/SHAKEN not yet |
 | Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) exists, is unit-tested, and is accepted by `SipHandler::with_accounts` for digest auth; server config wiring not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
 | INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected). Handler test baseline: 20/20 active green |
@@ -121,10 +122,52 @@ bind = "0.0.0.0:5060"
 [media]
 bind = "0.0.0.0"           # RTP socket bind IP
 advertise_ip = "127.0.0.1" # IP written into SDP
+
+[security]
+# Optional. Deny wins; when any allow rule exists, unmatched sources are denied.
+acl = ["allow 10.0.0.0/8", "deny 203.0.113.0/24"]
+# Optional token bucket per source IP and per endpoint (AOR).
+rate_limit_burst = 120
+rate_limit_refill_per_second = 20.0
+# Optional in-process fail2ban-style ban after repeated auth failures.
+fail2ban_max_failures = 5
+fail2ban_window_secs = 300
+fail2ban_ban_secs = 600
 ```
 
 Without a config file the same defaults apply. A different path can be selected
-with `RUSTERISK_CONFIG`.
+with `RUSTERISK_CONFIG`. Every `[security]` setting is optional (`config.toml.example`
+shows them commented out).
+
+### Fail2ban log integration
+
+Security events are emitted as single lines with the `SECURITY` prefix:
+
+```
+SECURITY auth_failure ip=203.0.113.10 username=alice
+SECURITY auth_banned ip=203.0.113.10 failures=5 ban_seconds=600
+SECURITY rate_limited ip=203.0.113.20 retry_after=10
+SECURITY acl_denied ip=192.0.2.10
+```
+
+Example `/etc/fail2ban/filter.d/rusterisk-sip.conf`:
+
+```ini
+[Definition]
+failregex = ^.*SECURITY auth_failure ip=<HOST> username=
+ignoreregex =
+```
+
+Example jail:
+
+```ini
+[rusterisk-sip]
+enabled = true
+filter = rusterisk-sip
+logpath = /var/log/rusterisk.log
+maxretry = 5
+bantime = 600
+```
 
 ## Tests
 
@@ -132,16 +175,19 @@ with `RUSTERISK_CONFIG`.
 cargo test --workspace --no-fail-fast          # all unit + integration tests
 cargo test -p pbx-sip --test sip_handler_scenarios
 cargo test -p pbx-sip --test anti_hijack
+cargo test -p pbx-sip --test security_policy
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**140 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
-the handler via `SipHandler::with_accounts(EndpointStore)` and covered by
-`crates/pbx-sip/tests/digest_auth.rs` and `crates/pbx-sip/tests/anti_hijack.rs`;
-all 20 permanent SIP handler scenarios are active green.
+**151 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
+fail2ban are wired via `SipHandler::with_security(SecurityPolicy)` and the
+`[security]` server config; suites live in `crates/pbx-sip/tests/`
+(`digest_auth.rs`, `anti_hijack.rs`, `security_policy.rs`) and all 20 permanent
+SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

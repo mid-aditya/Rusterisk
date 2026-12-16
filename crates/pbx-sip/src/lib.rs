@@ -5,6 +5,7 @@ pub mod digest;
 pub mod error;
 pub mod handler;
 pub mod message;
+pub mod security;
 pub mod transaction;
 pub mod transport;
 
@@ -13,6 +14,10 @@ pub use handler::{Outbound, SipHandler};
 pub use message::{
     cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
     SIP_VERSION,
+};
+pub use security::{
+    AclAction, AclRule, Fail2banConfig, RateLimitConfig, RequestDecision, SecurityEvent,
+    SecurityPolicy,
 };
 pub use transaction::{Received, TickResult, TimedOut, TransactionConfig, TransactionLayer};
 pub use transport::{UdpTransport, WsTransport};

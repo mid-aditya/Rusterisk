@@ -7,11 +7,50 @@ pub struct Config {
     pub sip: SipConfig,
     #[serde(default)]
     pub media: MediaConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SipConfig {
     pub bind: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub acl: Vec<String>,
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
+    #[serde(default)]
+    pub rate_limit_refill_per_second: Option<f64>,
+    #[serde(default)]
+    pub fail2ban_max_failures: Option<u32>,
+    #[serde(default = "default_fail2ban_window_secs")]
+    pub fail2ban_window_secs: u64,
+    #[serde(default = "default_fail2ban_ban_secs")]
+    pub fail2ban_ban_secs: u64,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            acl: Vec::new(),
+            rate_limit_burst: None,
+            rate_limit_refill_per_second: None,
+            fail2ban_max_failures: None,
+            fail2ban_window_secs: default_fail2ban_window_secs(),
+            fail2ban_ban_secs: default_fail2ban_ban_secs(),
+        }
+    }
+}
+
+fn default_fail2ban_window_secs() -> u64 {
+    300
+}
+
+fn default_fail2ban_ban_secs() -> u64 {
+    600
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +101,7 @@ impl Default for Config {
                 bind: default_media_bind(),
                 advertise_ip: default_advertise_ip(),
             },
+            security: SecurityConfig::default(),
         }
     }
 }
@@ -77,5 +117,31 @@ mod tests {
         assert_eq!(config.sip.bind, "0.0.0.0:5060");
         assert_eq!(config.media.bind, "0.0.0.0");
         assert_eq!(config.media.advertise_ip, "127.0.0.1");
+        assert!(config.security.acl.is_empty());
+        assert!(config.security.rate_limit_burst.is_none());
+        assert!(config.security.fail2ban_max_failures.is_none());
+    }
+
+    #[test]
+    fn security_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [security]
+            acl = ["allow 10.0.0.0/8", "deny 192.0.2.0/24"]
+            rate_limit_burst = 10
+            rate_limit_refill_per_second = 2.5
+            fail2ban_max_failures = 3
+            fail2ban_window_secs = 60
+            fail2ban_ban_secs = 120
+        "#;
+        let config: Config = toml::from_str(text).expect("security config parses");
+        assert_eq!(config.security.acl.len(), 2);
+        assert_eq!(config.security.rate_limit_burst, Some(10));
+        assert_eq!(config.security.rate_limit_refill_per_second, Some(2.5));
+        assert_eq!(config.security.fail2ban_max_failures, Some(3));
+        assert_eq!(config.security.fail2ban_window_secs, 60);
+        assert_eq!(config.security.fail2ban_ban_secs, 120);
     }
 }

@@ -25,6 +25,7 @@ use crate::message::{
     cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     DEFAULT_EXPIRES,
 };
+use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
 
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -138,6 +139,7 @@ pub struct SipHandler {
     /// Active dialogs, keyed by Call-ID + local tag
     dialogs: DashMap<String, CallLeg>,
     accounts: Option<EndpointStore>,
+    security: Option<SecurityPolicy>,
     nonces: DashMap<String, NonceEntry>,
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
@@ -155,6 +157,7 @@ impl SipHandler {
             registry,
             dialogs: DashMap::new(),
             accounts: None,
+            security: None,
             nonces: DashMap::new(),
             bind_addr,
             media_bind_ip,
@@ -164,6 +167,11 @@ impl SipHandler {
 
     pub fn with_accounts(mut self, accounts: EndpointStore) -> Self {
         self.accounts = Some(accounts);
+        self
+    }
+
+    pub fn with_security(mut self, security: SecurityPolicy) -> Self {
+        self.security = Some(security);
         self
     }
 
@@ -238,6 +246,19 @@ impl SipHandler {
         }
     }
 
+    fn record_auth_failure(&self, ip: IpAddr, username: Option<&str>) {
+        let events = match &self.security {
+            Some(security) => security.record_auth_failure(ip, username, Instant::now()),
+            None => vec![SecurityEvent::AuthFailed {
+                ip,
+                username: username.map(str::to_owned),
+            }],
+        };
+        for event in events {
+            warn!(target: "rusterisk::security", "{}", event.log_line());
+        }
+    }
+
     fn check_endpoint_auth(
         &self,
         msg: &SipMessage,
@@ -254,17 +275,35 @@ impl SipHandler {
         let request_uri = msg.request_uri().unwrap_or("");
         let mut selected = None;
         let mut stale = false;
+        let mut attempted_username = None;
+        let mut auth_failed = false;
         if let Some(header) = msg.header("Authorization") {
             if let Some(cred) = digest::parse_authorization(header) {
+                attempted_username = Some(cred.username.clone());
                 if let Some(auth) = auths.iter().find(|auth| auth.username == cred.username) {
                     match self.verify_request_auth(auth, &cred, &method, request_uri) {
-                        AuthOutcome::Accepted => return Ok(()),
-                        AuthOutcome::Stale => stale = true,
-                        AuthOutcome::Rejected => {}
+                        AuthOutcome::Accepted => {
+                            if let Some(security) = &self.security {
+                                security.record_auth_success(peer.ip());
+                            }
+                            return Ok(());
+                        }
+                        AuthOutcome::Stale => {
+                            stale = true;
+                            auth_failed = true;
+                        }
+                        AuthOutcome::Rejected => auth_failed = true,
                     }
                     selected = Some(auth);
+                } else {
+                    auth_failed = true;
                 }
+            } else {
+                auth_failed = true;
             }
+        }
+        if auth_failed {
+            self.record_auth_failure(peer.ip(), attempted_username.as_deref());
         }
         let Some(auth) = selected.or_else(|| auths.first()) else {
             return Ok(());
@@ -589,6 +628,36 @@ impl SipHandler {
         let Some(method) = msg.method() else {
             return Vec::new();
         };
+        if let Some(security) = &self.security {
+            let endpoint = match method {
+                Method::Register => msg.header("To").and_then(uri_user),
+                Method::Invite => msg.header("From").and_then(uri_user),
+                _ => None,
+            };
+            match security.check_request(peer.ip(), endpoint.as_deref(), Instant::now()) {
+                RequestDecision::Allow => {}
+                RequestDecision::Deny {
+                    status,
+                    reason,
+                    retry_after_secs,
+                    event,
+                } => {
+                    warn!(target: "rusterisk::security", "{}", event.log_line());
+                    if *method == Method::Ack {
+                        return Vec::new();
+                    }
+                    let mut resp = response_to(&msg, status, reason);
+                    resp.set_header("Server", "Rusterisk/0.1");
+                    if let Some(secs) = retry_after_secs {
+                        resp.set_header("Retry-After", &secs.to_string());
+                    }
+                    return vec![Outbound {
+                        bytes: resp.into_bytes(),
+                        addr: peer,
+                    }];
+                }
+            }
+        }
         if self.is_looped_request(&msg) {
             if *method == Method::Ack {
                 return Vec::new();
