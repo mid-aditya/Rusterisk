@@ -65,9 +65,9 @@ Source of truth: the current repo contents, not the target roadmap.
 | Area | Status | Notes |
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
-| Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) exists and is unit-tested; not wired to SIP handler yet (R-202) |
-| SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; no digest auth yet (anti-hijack) |
-| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth and anti-hijack still missing. Handler test baseline: 19/20 active green, 1 ignored failure (anti-hijack) |
+| Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) exists, is unit-tested, and is accepted by `SipHandler::with_accounts` for digest auth; server config wiring not yet |
+| SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
+| INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected). Handler test baseline: 20/20 active green |
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow; codec negotiation/transcoding/RTCP not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | module exists, full SFU not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -131,17 +131,17 @@ with `RUSTERISK_CONFIG`.
 ```powershell
 cargo test --workspace --no-fail-fast          # all unit + integration tests
 cargo test -p pbx-sip --test sip_handler_scenarios
+cargo test -p pbx-sip --test anti_hijack
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**122 passed, 0 failed, 1 ignored**. The 1 ignored test in
-`crates/pbx-sip/tests/sip_handler_scenarios.rs` encodes the remaining
-anti-hijack re-REGISTER behavior (R-202); running it with `-- --ignored`
-currently fails 1/1. Do not describe that behavior as working until R-202
-turns it green.
+**140 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+the handler via `SipHandler::with_accounts(EndpointStore)` and covered by
+`crates/pbx-sip/tests/digest_auth.rs` and `crates/pbx-sip/tests/anti_hijack.rs`;
+all 20 permanent SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

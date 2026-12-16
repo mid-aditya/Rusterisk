@@ -4,6 +4,7 @@
 //! separate dialogs for each call leg (caller and callee) with proper state
 //! transitions per RFC 3261.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +27,17 @@ use crate::message::{
 };
 
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
+
+struct NonceEntry {
+    issued_at: Instant,
+    last_nc: HashMap<String, u32>,
+}
+
+enum AuthOutcome {
+    Accepted,
+    Stale,
+    Rejected,
+}
 
 /// A datagram to emit in response to a handled message.
 #[derive(Debug, Clone)]
@@ -126,7 +138,7 @@ pub struct SipHandler {
     /// Active dialogs, keyed by Call-ID + local tag
     dialogs: DashMap<String, CallLeg>,
     accounts: Option<EndpointStore>,
-    nonces: DashMap<String, Instant>,
+    nonces: DashMap<String, NonceEntry>,
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
     advertise_ip: IpAddr,
@@ -169,20 +181,61 @@ impl SipHandler {
 
     fn issue_nonce(&self) -> String {
         self.nonces
-            .retain(|_, issued| issued.elapsed() < NONCE_LIFETIME);
+            .retain(|_, entry| entry.issued_at.elapsed() < NONCE_LIFETIME);
         let nonce = format!("{}{:x}", crate::message::new_token("n"), fastrand::u64(..));
-        self.nonces.insert(nonce.clone(), Instant::now());
+        self.nonces.insert(
+            nonce.clone(),
+            NonceEntry {
+                issued_at: Instant::now(),
+                last_nc: HashMap::new(),
+            },
+        );
         nonce
     }
 
-    fn nonce_is_valid(&self, nonce: &str) -> bool {
-        if let Some(issued) = self.nonces.get(nonce) {
-            if issued.elapsed() < NONCE_LIFETIME {
-                return true;
-            }
+    fn verify_request_auth(
+        &self,
+        auth: &pbx_core::Auth,
+        cred: &digest::DigestCredentials,
+        method: &str,
+        request_uri: &str,
+    ) -> AuthOutcome {
+        let Some(mut entry) = self.nonces.get_mut(&cred.nonce) else {
+            return AuthOutcome::Stale;
+        };
+        if entry.issued_at.elapsed() >= NONCE_LIFETIME {
+            drop(entry);
+            self.nonces.remove(&cred.nonce);
+            return AuthOutcome::Stale;
         }
-        self.nonces.remove(nonce);
-        false
+        if !digest::verify_digest(auth, cred, method, request_uri) {
+            return AuthOutcome::Rejected;
+        }
+        let qop_auth = cred
+            .qop
+            .as_deref()
+            .is_some_and(|qop| qop.eq_ignore_ascii_case("auth"));
+        if qop_auth {
+            let Some(nc_str) = cred.nc.as_deref() else {
+                return AuthOutcome::Rejected;
+            };
+            let Some(cnonce) = cred.cnonce.as_deref() else {
+                return AuthOutcome::Rejected;
+            };
+            let Ok(nc) = u32::from_str_radix(nc_str.trim(), 16) else {
+                return AuthOutcome::Rejected;
+            };
+            let last = entry.last_nc.get(cnonce).copied().unwrap_or(0);
+            if nc <= last {
+                return AuthOutcome::Rejected;
+            }
+            entry.last_nc.insert(cnonce.to_string(), nc);
+            AuthOutcome::Accepted
+        } else {
+            drop(entry);
+            self.nonces.remove(&cred.nonce);
+            AuthOutcome::Accepted
+        }
     }
 
     fn check_endpoint_auth(
@@ -204,10 +257,10 @@ impl SipHandler {
         if let Some(header) = msg.header("Authorization") {
             if let Some(cred) = digest::parse_authorization(header) {
                 if let Some(auth) = auths.iter().find(|auth| auth.username == cred.username) {
-                    let nonce_ok = self.nonce_is_valid(&cred.nonce);
-                    stale = !nonce_ok;
-                    if nonce_ok && digest::verify_digest(auth, &cred, &method, request_uri) {
-                        return Ok(());
+                    match self.verify_request_auth(auth, &cred, &method, request_uri) {
+                        AuthOutcome::Accepted => return Ok(()),
+                        AuthOutcome::Stale => stale = true,
+                        AuthOutcome::Rejected => {}
                     }
                     selected = Some(auth);
                 }
@@ -1091,7 +1144,7 @@ impl SipHandler {
         out
     }
 
-    fn handle_response(&self, msg: &SipMessage, _peer: SocketAddr) -> Vec<Outbound> {
+    fn handle_response(&self, msg: &SipMessage, peer: SocketAddr) -> Vec<Outbound> {
         let Some(call_id) = msg.header("Call-ID") else {
             return Vec::new();
         };
@@ -1132,6 +1185,15 @@ impl SipHandler {
         let Some(source_leg) = self.dialogs.get(&source_key).map(|leg| leg.clone()) else {
             return Vec::new();
         };
+        if source_leg.remote_addr != peer {
+            trace!(
+                call_id = %call_id,
+                expected = %source_leg.remote_addr,
+                got = %peer,
+                "response from unexpected source; ignoring"
+            );
+            return Vec::new();
+        }
 
         if let Some(num) = cseq_num {
             if let Err(e) = source_leg
@@ -1260,6 +1322,18 @@ impl SipHandler {
         let Some(mut source_leg) = self.dialogs.get(&source_key).map(|leg| leg.clone()) else {
             return self.reject(msg, peer, 481, "Call/Transaction Does Not Exist");
         };
+        if source_leg.remote_addr != peer {
+            trace!(
+                call_id = %call_id,
+                expected = %source_leg.remote_addr,
+                got = %peer,
+                "in-dialog request from unexpected source"
+            );
+            if *method == Method::Ack {
+                return Vec::new();
+            }
+            return self.reject(msg, peer, 403, "Forbidden");
+        }
         if let Some(num) = cseq_num {
             if let Err(e) = source_leg
                 .dialog
