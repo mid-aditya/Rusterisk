@@ -119,7 +119,14 @@ Gerbang Epic 2: trunk sungguhan masuk+keluar berhasil, anti-bajak hijau.
   - Dependency: `rustls 0.23` (ring/std/tls12), `tokio-rustls 0.26` (ring/tls12), `rustls-pemfile 1`, dev-dep `rcgen 0.14`.
   - Tes: 2 unit `transport::tests` (framing partial/compact/invalid); 4 integration `crates/pbx-sip/tests/transport_tls.rs` (UDP hub roundtrip, reload certificate, TCP REGISTER + INVITE forward via koneksi TCP, TLS handshake + REGISTER + INVITE forward via TLS); 1 test config server `tls_transport_config_parses`.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test transport_tls` → 4 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **169 passed, 0 failed, 0 ignored**; clippy `-p pbx-sip --all-targets` dan `-p pbx-server --all-targets` (toolchain GNU terisolasi) tanpa error dan tanpa warning baru.
-- [ ] **R-302** WS/WSS + WebRTC str0m ter-wire
+- [x] **R-302** WS/WSS + WebRTC str0m ter-wire — 2026-12-16
+  - `pbx-sip/src/transport.rs`: `TransportHubConfig` + listener `ws_bind`/`wss_bind` (WSS memakai cert/key TLS yang sama), handshake `accept_async` (WS) / TLS→`accept_async` (WSS), `spawn_ws_connection` framing satu frame WebSocket = satu pesan SIP (Text/Binary) dan balasan `Message::Binary` lewat map koneksi `(Transport::Ws, peer)`; reload TLS tetap jalan.
+  - `pbx-server`: `[sip]` `ws_bind`/`wss_bind` + `[webrtc] enabled/bind_ip`; main bind/start `WebRtcSfu` dan log event; `config.toml.example` + README diperbarui.
+  - `pbx-media/src/webrtc.rs`: `WebRtcSfu::accept_offer` memakai str0m `SdpOffer::from_sdp_string` + `Rtc::sdp_api().accept_offer` untuk menghasilkan SDP answer (ICE-lite), simpan peer, emit `PeerJoined`.
+  - Handler existing `Transport::Ws` aware (Via token WS, `ContactBinding.transport`, Identify transport); forward INVITE ke callee WS/WSS lewat koneksi WS.
+  - Tes: 2 integration `crates/pbx-sip/tests/ws_transport.rs` (WS REGISTER + INVITE forward, WSS TLS+WS handshake + REGISTER + INVITE forward); 1 unit `pbx-media::webrtc::tests::accept_offer_returns_answer_accepted_by_offerer`; 1 config test `webrtc_config_parses` (+ asserts default/example).
+  - Catatan jujur: bridge SDP/media SIP↔WebRTC penuh, ICE trickle, dan forwarding video SFU belum; lifecycle SFU di server sudah ter-wire.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test ws_transport` → 2 passed; `cargo test -p pbx-media` → 7 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **173 passed, 0 failed, 0 ignored**; clippy `pbx-sip`, `pbx-media`, `pbx-server` tanpa error dan tanpa warning baru.
 - [ ] **R-303** NAT rport/symmetric RTP/STUN/TURN
 - [ ] **R-304** SRTP SDES + DTLS-SRTP
 

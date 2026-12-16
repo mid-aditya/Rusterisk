@@ -6,6 +6,7 @@ use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
+use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{
     InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub, TransportHubConfig,
 };
@@ -38,10 +39,24 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         .as_deref()
         .map(str::parse::<std::net::SocketAddr>)
         .transpose()?;
+    let ws_bind = config
+        .sip
+        .ws_bind
+        .as_deref()
+        .map(str::parse::<std::net::SocketAddr>)
+        .transpose()?;
+    let wss_bind = config
+        .sip
+        .wss_bind
+        .as_deref()
+        .map(str::parse::<std::net::SocketAddr>)
+        .transpose()?;
     let hub_config = TransportHubConfig {
         udp_bind: Some(udp_bind),
         tcp_bind,
         tls_bind,
+        ws_bind,
+        wss_bind,
         tls_cert: config.sip.tls_cert.as_ref().map(PathBuf::from),
         tls_key: config.sip.tls_key.as_ref().map(PathBuf::from),
         tls_reload_interval: Duration::from_secs(config.sip.tls_reload_secs),
@@ -51,17 +66,33 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         .udp_addr()
         .or_else(|| hub.tcp_addr())
         .or_else(|| hub.tls_addr())
+        .or_else(|| hub.ws_addr())
+        .or_else(|| hub.wss_addr())
         .ok_or_else(|| anyhow::anyhow!("no SIP transport bound"))?;
     info!(
         udp = ?hub.udp_addr(),
         tcp = ?hub.tcp_addr(),
         tls = ?hub.tls_addr(),
+        ws = ?hub.ws_addr(),
+        wss = ?hub.wss_addr(),
         "Rusterisk SIP listening"
     );
 
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
+
+    if config.webrtc.enabled {
+        let bind_ip: std::net::IpAddr = config.webrtc.bind_ip.parse()?;
+        let (mut sfu, mut sfu_events) = WebRtcSfu::bind(bind_ip).await?;
+        info!(webrtc = %sfu.local_addr()?, "WebRTC SFU bound (str0m)");
+        sfu.start();
+        tokio::spawn(async move {
+            while let Some(event) = sfu_events.recv().await {
+                info!(?event, "webrtc sfu event");
+            }
+        });
+    }
 
     let accounts = EndpointStore::new();
     for endpoint in &config.endpoints {

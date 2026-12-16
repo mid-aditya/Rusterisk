@@ -66,13 +66,13 @@ Source of truth: the current repo contents, not the target roadmap.
 |---|---|---|
 | Workspace & TOML config | ✅ Working | `pbx-server` reads `config.toml` / `RUSTERISK_CONFIG` |
 | SIP security (ACL / rate limit / fail2ban) | 🟡 Partial | `[security]` ACL allow/deny CIDR (deny wins), token-bucket rate limit per source IP and per endpoint (429 + Retry-After), in-process fail2ban-style ban after repeated auth failures, structured `SECURITY ...` log lines for external fail2ban; TLS/SRTP/STIR/SHAKEN not yet |
-| SIP transports (UDP / TCP / TLS / ACME reload) | 🟡 Partial | UDP + optional TCP/TLS listeners via `TransportHub` with Content-Length stream framing and connection-based response routing; TLS PEM cert/key (PKCS#8/PKCS#1/EC) using rustls ring provider with hot-reload on file change/interval for ACME renewals (certbot/lego); built-in ACME client and outbound TLS client not yet, generated Via/Record-Route still advertise the primary UDP bind address |
+| SIP transports (UDP / TCP / TLS / WS / WSS / ACME reload) | 🟡 Partial | UDP, TCP, TLS, and SIP-over-WebSocket (WS/WSS, RFC 7118 per-frame messages) listeners via `TransportHub` with Content-Length stream framing and connection-based response routing; TLS PEM cert/key (PKCS#8/PKCS#1/EC) using rustls ring provider with hot-reload on file change/interval for ACME renewals (certbot/lego); built-in ACME client and outbound TLS client not yet, generated Via/Record-Route still advertise the primary UDP bind address |
 | Endpoint/AOR/Auth/Identify model | 🟡 Partial | PJSIP-style model + in-memory `EndpointStore` (endpoint, AOR, auth schemes MD5/SHA-256/SHA-512-256, Identify IP/CIDR+port+transport) is unit-tested, accepted by `SipHandler::with_accounts` for digest auth, and loaded from `[[endpoint]]`/`[[aor]]`/`[[auth]]`/`[[identify]]` server config |
 | Trunks (inbound/outbound, caller ID, failover, limits) | 🟡 Partial | `[[trunk]]` config with ordered `targets`, outbound dial `prefixes` (longest match), outbound `From`/`P-Asserted-Identity` caller ID, sequential failover to next target on error responses, inbound trunk identification via Identify (caller ID preserved), and per-trunk CPS (503 + Retry-After) and max-concurrent limits released on CANCEL/BYE/final error; outbound registration to carrier and DNS target resolution not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
 | INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected), trunk outbound routing/failover caller ID and limits. Handler test baseline: 20/20 active green |
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow; codec negotiation/transcoding/RTCP not yet |
-| WebRTC media (`str0m`) | 🟡 Partial | module exists, full SFU not yet |
+| WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -110,7 +110,7 @@ cargo run -p pbx-server
 ```
 
 The server logs `Rusterisk SIP listening` and shuts down gracefully on `Ctrl+C`.
-Today it can answer REGISTER/OPTIONS over UDP/TCP/TLS, reject unknown
+Today it can answer REGISTER/OPTIONS over UDP/TCP/TLS/WS/WSS, reject unknown
 extensions with 404, forward INVITE to a registered callee (with digest auth
 when configured), and route outbound calls to configured trunks with failover
 and caller ID. Do not expect a complete two-way call or audio yet; that
@@ -149,10 +149,20 @@ Optional TCP/TLS listeners live under `[sip]`:
 bind = "0.0.0.0:5060"
 tcp_bind = "0.0.0.0:5060"
 tls_bind = "0.0.0.0:5061"
+ws_bind = "0.0.0.0:8080"
+wss_bind = "0.0.0.0:8443"
 tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
 tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
 tls_reload_secs = 60
+
+[webrtc]
+enabled = false
+bind_ip = "0.0.0.0"
 ```
+
+`ws_bind`/`wss_bind` expose SIP-over-WebSocket (RFC 7118); WSS reuses
+`tls_cert`/`tls_key`. When `[webrtc] enabled = true`, the server binds and
+starts the str0m SFU on `bind_ip` and logs SFU events.
 
 TLS certificate/key files are loaded from PEM and hot-reloaded when their
 size/mtime changes (and periodically every `tls_reload_secs`), so renewals
@@ -228,20 +238,22 @@ cargo test -p pbx-sip --test anti_hijack
 cargo test -p pbx-sip --test security_policy
 cargo test -p pbx-sip --test trunk_routing
 cargo test -p pbx-sip --test transport_tls
+cargo test -p pbx-sip --test ws_transport
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**169 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**173 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
-caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config, and
-UDP/TCP/TLS listeners with hot-reloaded TLS certificates via `TransportHub`;
-suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`, `anti_hijack.rs`,
-`security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`) and all 20
-permanent SIP handler scenarios are active green.
+caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
+UDP/TCP/TLS/WS/WSS listeners with hot-reloaded TLS certificates via
+`TransportHub`, and the str0m WebRTC SFU offer/answer API plus `[webrtc]`
+server lifecycle; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
+`anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
+`ws_transport.rs`) and all 20 permanent SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

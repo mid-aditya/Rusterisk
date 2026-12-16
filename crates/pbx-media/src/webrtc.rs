@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use fastrand;
-use str0m::change::{SdpAnswer, SdpApi, SdpPendingOffer};
+use str0m::change::{SdpAnswer, SdpApi, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
@@ -175,6 +175,48 @@ impl WebRtcSfu {
             sdp: sdp.clone(),
         });
 
+        Ok(sdp)
+    }
+
+    /// Accept a remote SDP offer for a new peer and return the local SDP answer.
+    pub fn accept_offer(
+        &mut self,
+        peer_id: &str,
+        media_kind: MediaKind,
+        offer_sdp: &str,
+    ) -> Result<String, String> {
+        if self.peers.contains_key(peer_id) {
+            return Err(format!("Peer {peer_id} already exists"));
+        }
+        let offer =
+            SdpOffer::from_sdp_string(offer_sdp).map_err(|e| format!("Invalid SDP offer: {e}"))?;
+        let ssrc = fastrand::u32(1..=0xFFFF_FFFE);
+        let mut rtc = RtcConfig::new().set_ice_lite(true).build(Instant::now());
+        let local_addr = self.socket.local_addr().map_err(|e| e.to_string())?;
+        let candidate = Candidate::host(local_addr, "udp")
+            .map_err(|e| format!("Failed to create candidate: {e}"))?;
+        rtc.add_local_candidate(candidate);
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| format!("Failed to accept offer: {e}"))?;
+        let sdp = answer.to_sdp_string();
+        self.peers.insert(
+            peer_id.to_string(),
+            WebRtcPeer {
+                peer_id: peer_id.to_string(),
+                rtc,
+                media_mid: None,
+                state: PeerState::Connecting,
+                media_kind,
+                ssrc,
+                pending_offer: None,
+            },
+        );
+        let _ = self.event_tx.send(SfuEvent::PeerJoined {
+            peer_id: peer_id.to_string(),
+            media_kind,
+        });
         Ok(sdp)
     }
 
@@ -467,5 +509,30 @@ mod tests {
 
         assert!(offer.contains("v=0"));
         assert!(offer.contains("m=audio"));
+    }
+
+    #[tokio::test]
+    async fn accept_offer_returns_answer_accepted_by_offerer() {
+        let (mut sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("Failed to bind SFU");
+
+        let mut offerer = RtcConfig::new().build(Instant::now());
+        let mut sdp_api = offerer.sdp_api();
+        sdp_api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let Some((offer, pending)) = sdp_api.apply() else {
+            panic!("offer should be generated");
+        };
+        let offer_sdp = offer.to_sdp_string();
+        let answer_sdp = sfu
+            .accept_offer("peer-in", MediaKind::Audio, &offer_sdp)
+            .expect("accept offer");
+        assert!(answer_sdp.contains("v=0"));
+        assert!(answer_sdp.contains("m=audio"));
+        let answer = SdpAnswer::from_sdp_string(&answer_sdp).expect("parse answer");
+        offerer
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("offerer accepts answer");
     }
 }

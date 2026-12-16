@@ -14,6 +14,9 @@ bind = "0.0.0.0:5060"
 # tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
 # tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
 # tls_reload_secs = 60
+# Optional SIP-over-WebSocket (RFC 7118) listeners (WSS uses tls_cert/tls_key).
+# ws_bind = "0.0.0.0:8080"
+# wss_bind = "0.0.0.0:8443"
 
 [media]
 # Local IP used to bind RTP relay sockets.
@@ -34,6 +37,11 @@ advertise_ip = "127.0.0.1"
 # fail2ban_max_failures = 5
 # fail2ban_window_secs = 300
 # fail2ban_ban_secs = 600
+
+[webrtc]
+# Optional str0m WebRTC SFU lifecycle.
+# enabled = false
+# bind_ip = "0.0.0.0"
 
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]

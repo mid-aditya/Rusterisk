@@ -249,6 +249,8 @@ pub struct TransportHubConfig {
     pub udp_bind: Option<SocketAddr>,
     pub tcp_bind: Option<SocketAddr>,
     pub tls_bind: Option<SocketAddr>,
+    pub ws_bind: Option<SocketAddr>,
+    pub wss_bind: Option<SocketAddr>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_reload_interval: Duration,
@@ -260,6 +262,8 @@ impl Default for TransportHubConfig {
             udp_bind: None,
             tcp_bind: None,
             tls_bind: None,
+            ws_bind: None,
+            wss_bind: None,
             tls_cert: None,
             tls_key: None,
             tls_reload_interval: Duration::from_secs(60),
@@ -276,6 +280,8 @@ pub struct TransportHub {
     udp_addr: Option<SocketAddr>,
     tcp_addr: Option<SocketAddr>,
     tls_addr: Option<SocketAddr>,
+    ws_addr: Option<SocketAddr>,
+    wss_addr: Option<SocketAddr>,
 }
 
 impl TransportHub {
@@ -286,11 +292,18 @@ impl TransportHub {
             udp_bind,
             tcp_bind,
             tls_bind,
+            ws_bind,
+            wss_bind,
             tls_cert,
             tls_key,
             tls_reload_interval,
         } = config;
-        if udp_bind.is_none() && tcp_bind.is_none() && tls_bind.is_none() {
+        if udp_bind.is_none()
+            && tcp_bind.is_none()
+            && tls_bind.is_none()
+            && ws_bind.is_none()
+            && wss_bind.is_none()
+        {
             return Err(SipError::Transport(
                 "at least one SIP transport bind address is required".into(),
             ));
@@ -311,20 +324,40 @@ impl TransportHub {
             }
             None => (None, None),
         };
-        let (tls_listener, tls_addr, tls_acceptor) = match tls_bind {
+        let tls_acceptor = if tls_bind.is_some() || wss_bind.is_some() {
+            let cert = tls_cert.ok_or_else(|| {
+                SipError::Transport("tls_cert is required when tls_bind/wss_bind is set".into())
+            })?;
+            let key = tls_key.ok_or_else(|| {
+                SipError::Transport("tls_key is required when tls_bind/wss_bind is set".into())
+            })?;
+            Some(Arc::new(ReloadableTlsAcceptor::from_files(cert, key)?))
+        } else {
+            None
+        };
+        let (tls_listener, tls_addr) = match tls_bind {
             Some(addr) => {
-                let cert = tls_cert.ok_or_else(|| {
-                    SipError::Transport("tls_cert is required when tls_bind is set".into())
-                })?;
-                let key = tls_key.ok_or_else(|| {
-                    SipError::Transport("tls_key is required when tls_bind is set".into())
-                })?;
-                let acceptor = Arc::new(ReloadableTlsAcceptor::from_files(cert, key)?);
                 let listener = TcpListener::bind(addr).await?;
                 let local = listener.local_addr()?;
-                (Some(listener), Some(local), Some(acceptor))
+                (Some(listener), Some(local))
             }
-            None => (None, None, None),
+            None => (None, None),
+        };
+        let (ws_listener, ws_addr) = match ws_bind {
+            Some(addr) => {
+                let listener = TcpListener::bind(addr).await?;
+                let local = listener.local_addr()?;
+                (Some(listener), Some(local))
+            }
+            None => (None, None),
+        };
+        let (wss_listener, wss_addr) = match wss_bind {
+            Some(addr) => {
+                let listener = TcpListener::bind(addr).await?;
+                let local = listener.local_addr()?;
+                (Some(listener), Some(local))
+            }
+            None => (None, None),
         };
         let (inbound_tx, inbound_rx) = mpsc::channel(1024);
         let connections: ConnectionMap = Arc::new(DashMap::new());
@@ -335,6 +368,8 @@ impl TransportHub {
             udp_addr,
             tcp_addr,
             tls_addr,
+            ws_addr,
+            wss_addr,
         });
 
         if let Some(udp) = udp {
@@ -386,49 +421,127 @@ impl TransportHub {
             });
         }
 
-        if let (Some(listener), Some(acceptor)) = (tls_listener, tls_acceptor) {
-            let connections = connections.clone();
-            let inbound_tx = inbound_tx.clone();
+        if let Some(acceptor) = tls_acceptor.clone() {
+            let reload_every = tls_reload_interval.max(Duration::from_millis(100));
             tokio::spawn(async move {
-                let reload_every = tls_reload_interval.max(Duration::from_millis(100));
                 let mut reload = tokio::time::interval(reload_every);
                 reload.tick().await;
                 loop {
-                    tokio::select! {
-                        _ = reload.tick() => {
-                            match acceptor.reload_if_changed() {
-                                Ok(true) => tracing::info!("TLS certificate reloaded"),
-                                Ok(false) => {}
-                                Err(error) => tracing::warn!(error = %error, "TLS certificate reload failed"),
-                            }
+                    reload.tick().await;
+                    match acceptor.reload_if_changed() {
+                        Ok(true) => tracing::info!("TLS certificate reloaded"),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(error = %error, "TLS certificate reload failed")
                         }
-                        accepted = listener.accept() => {
-                            match accepted {
-                                Ok((stream, peer)) => {
-                                    let _ = stream.set_nodelay(true);
-                                    let acceptor = acceptor.clone();
-                                    let connections = connections.clone();
-                                    let inbound_tx = inbound_tx.clone();
-                                    tokio::spawn(async move {
-                                        match acceptor.accept(stream).await {
-                                            Ok(tls_stream) => spawn_connection(
-                                                tls_stream,
-                                                peer,
-                                                Transport::Tls,
-                                                connections,
-                                                inbound_tx,
-                                            ),
-                                            Err(error) => {
-                                                tracing::warn!(error = %error, %peer, "TLS handshake failed");
-                                            }
+                    }
+                }
+            });
+        }
+
+        if let (Some(listener), Some(acceptor)) = (tls_listener, tls_acceptor.clone()) {
+            let connections = connections.clone();
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let acceptor = acceptor.clone();
+                            let connections = connections.clone();
+                            let inbound_tx = inbound_tx.clone();
+                            tokio::spawn(async move {
+                                match acceptor.accept(stream).await {
+                                    Ok(tls_stream) => spawn_connection(
+                                        tls_stream,
+                                        peer,
+                                        Transport::Tls,
+                                        connections,
+                                        inbound_tx,
+                                    ),
+                                    Err(error) => {
+                                        tracing::warn!(error = %error, %peer, "TLS handshake failed");
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "TLS accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(listener) = ws_listener {
+            let connections = connections.clone();
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let connections = connections.clone();
+                            let inbound_tx = inbound_tx.clone();
+                            tokio::spawn(async move {
+                                match accept_async(stream).await {
+                                    Ok(ws) => spawn_ws_connection(
+                                        ws,
+                                        peer,
+                                        Transport::Ws,
+                                        connections,
+                                        inbound_tx,
+                                    ),
+                                    Err(error) => {
+                                        tracing::warn!(error = %error, %peer, "WebSocket handshake failed");
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "WS accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let (Some(listener), Some(acceptor)) = (wss_listener, tls_acceptor.clone()) {
+            let connections = connections.clone();
+            let inbound_tx = inbound_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let acceptor = acceptor.clone();
+                            let connections = connections.clone();
+                            let inbound_tx = inbound_tx.clone();
+                            tokio::spawn(async move {
+                                match acceptor.accept(stream).await {
+                                    Ok(tls_stream) => match accept_async(tls_stream).await {
+                                        Ok(ws) => spawn_ws_connection(
+                                            ws,
+                                            peer,
+                                            Transport::Ws,
+                                            connections,
+                                            inbound_tx,
+                                        ),
+                                        Err(error) => {
+                                            tracing::warn!(error = %error, %peer, "WSS WebSocket handshake failed");
                                         }
-                                    });
+                                    },
+                                    Err(error) => {
+                                        tracing::warn!(error = %error, %peer, "WSS TLS handshake failed");
+                                    }
                                 }
-                                Err(error) => {
-                                    tracing::warn!(error = %error, "TLS accept failed");
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                            }
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "WSS accept failed");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -450,6 +563,14 @@ impl TransportHub {
         self.tls_addr
     }
 
+    pub fn ws_addr(&self) -> Option<SocketAddr> {
+        self.ws_addr
+    }
+
+    pub fn wss_addr(&self) -> Option<SocketAddr> {
+        self.wss_addr
+    }
+
     pub fn reload_tls_if_changed(&self) -> Result<bool, SipError> {
         match &self.tls_acceptor {
             Some(acceptor) => acceptor.reload_if_changed(),
@@ -458,7 +579,7 @@ impl TransportHub {
     }
 
     pub async fn send(&self, bytes: &[u8], target: SocketAddr) -> Result<(), SipError> {
-        for transport in [Transport::Tls, Transport::Tcp] {
+        for transport in [Transport::Tls, Transport::Tcp, Transport::Ws] {
             if let Some(sender) = self.connections.get(&(transport, target)) {
                 return sender
                     .send(bytes.to_vec())
@@ -527,6 +648,55 @@ fn spawn_connection<S>(
                     }
                 }
                 Err(_) => break,
+            }
+        }
+        reader_connections.remove(&key);
+    });
+}
+
+fn spawn_ws_connection<S>(
+    ws: WebSocketStream<S>,
+    peer: SocketAddr,
+    transport: Transport,
+    connections: ConnectionMap,
+    inbound_tx: mpsc::Sender<InboundMessage>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let key = (transport, peer);
+    connections.insert(key, write_tx);
+    let writer_connections = connections.clone();
+    tokio::spawn(async move {
+        while let Some(bytes) = write_rx.recv().await {
+            if sink.send(Message::Binary(bytes)).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+        writer_connections.remove(&key);
+    });
+    let reader_connections = connections;
+    tokio::spawn(async move {
+        loop {
+            let data = match stream.next().await {
+                Some(Ok(Message::Binary(data))) => data,
+                Some(Ok(Message::Text(text))) => text.into_bytes(),
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => {
+                    tracing::warn!(error = %error, %peer, "WebSocket receive failed");
+                    break;
+                }
+            };
+            let message = InboundMessage {
+                data,
+                peer,
+                transport,
+            };
+            if inbound_tx.send(message).await.is_err() {
+                break;
             }
         }
         reader_connections.remove(&key);

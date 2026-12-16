@@ -10,6 +10,8 @@ pub struct Config {
     pub media: MediaConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub webrtc: WebRtcConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -29,6 +31,10 @@ pub struct SipConfig {
     pub tcp_bind: Option<String>,
     #[serde(default)]
     pub tls_bind: Option<String>,
+    #[serde(default)]
+    pub ws_bind: Option<String>,
+    #[serde(default)]
+    pub wss_bind: Option<String>,
     #[serde(default)]
     pub tls_cert: Option<String>,
     #[serde(default)]
@@ -103,6 +109,27 @@ impl Default for MediaConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WebRtcConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_webrtc_bind_ip")]
+    pub bind_ip: String,
+}
+
+fn default_webrtc_bind_ip() -> String {
+    "0.0.0.0".to_string()
+}
+
+impl Default for WebRtcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_ip: default_webrtc_bind_ip(),
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -123,6 +150,8 @@ impl Default for Config {
                 bind: "0.0.0.0:5060".to_string(),
                 tcp_bind: None,
                 tls_bind: None,
+                ws_bind: None,
+                wss_bind: None,
                 tls_cert: None,
                 tls_key: None,
                 tls_reload_secs: default_tls_reload_secs(),
@@ -132,6 +161,7 @@ impl Default for Config {
                 advertise_ip: default_advertise_ip(),
             },
             security: SecurityConfig::default(),
+            webrtc: WebRtcConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -152,12 +182,16 @@ mod tests {
         assert_eq!(config.sip.bind, "0.0.0.0:5060");
         assert!(config.sip.tcp_bind.is_none());
         assert!(config.sip.tls_bind.is_none());
+        assert!(config.sip.ws_bind.is_none());
+        assert!(config.sip.wss_bind.is_none());
         assert_eq!(config.sip.tls_reload_secs, 60);
         assert_eq!(config.media.bind, "0.0.0.0");
         assert_eq!(config.media.advertise_ip, "127.0.0.1");
         assert!(config.security.acl.is_empty());
         assert!(config.security.rate_limit_burst.is_none());
         assert!(config.security.fail2ban_max_failures.is_none());
+        assert!(!config.webrtc.enabled);
+        assert_eq!(config.webrtc.bind_ip, "0.0.0.0");
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -247,6 +281,8 @@ mod tests {
             bind = "0.0.0.0:5060"
             tcp_bind = "0.0.0.0:5060"
             tls_bind = "0.0.0.0:5061"
+            ws_bind = "0.0.0.0:8080"
+            wss_bind = "0.0.0.0:8443"
             tls_cert = "/etc/letsencrypt/live/pbx.example/fullchain.pem"
             tls_key = "/etc/letsencrypt/live/pbx.example/privkey.pem"
             tls_reload_secs = 30
@@ -254,10 +290,27 @@ mod tests {
         let config: Config = toml::from_str(text).expect("TLS transport config parses");
         assert_eq!(config.sip.tcp_bind.as_deref(), Some("0.0.0.0:5060"));
         assert_eq!(config.sip.tls_bind.as_deref(), Some("0.0.0.0:5061"));
+        assert_eq!(config.sip.ws_bind.as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(config.sip.wss_bind.as_deref(), Some("0.0.0.0:8443"));
         assert_eq!(
             config.sip.tls_cert.as_deref(),
             Some("/etc/letsencrypt/live/pbx.example/fullchain.pem")
         );
         assert_eq!(config.sip.tls_reload_secs, 30);
+    }
+
+    #[test]
+    fn webrtc_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [webrtc]
+            enabled = true
+            bind_ip = "127.0.0.1"
+        "#;
+        let config: Config = toml::from_str(text).expect("webrtc config parses");
+        assert!(config.webrtc.enabled);
+        assert_eq!(config.webrtc.bind_ip, "127.0.0.1");
     }
 }
