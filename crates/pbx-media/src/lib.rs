@@ -5,6 +5,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub mod rtcp;
+pub mod sdp;
 pub mod srtp;
 pub mod stun;
 pub mod turn;
@@ -12,7 +14,7 @@ pub mod webrtc;
 
 use srtp::{CryptoAttribute, SrtpContext, SrtpError};
 
-pub struct RtpRelay {
+struct RelayStream {
     caller: Arc<UdpSocket>,
     callee: Arc<UdpSocket>,
     caller_task: JoinHandle<()>,
@@ -27,80 +29,153 @@ pub struct RtpRelay {
     callee_crypto: Mutex<Option<CryptoAttribute>>,
 }
 
+pub struct RtpRelay {
+    streams: Vec<RelayStream>,
+}
+
 impl RtpRelay {
     pub async fn bind(bind_ip: IpAddr) -> std::io::Result<Self> {
-        let caller_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
-        let callee_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
-        let (caller_peer, caller_rx) = watch::channel(None);
-        let (callee_peer, callee_rx) = watch::channel(None);
-        let caller_rx_srtp = Arc::new(Mutex::new(None));
-        let caller_tx_srtp = Arc::new(Mutex::new(None));
-        let callee_rx_srtp = Arc::new(Mutex::new(None));
-        let callee_tx_srtp = Arc::new(Mutex::new(None));
+        Self::bind_streams(bind_ip, 1).await
+    }
 
-        let caller_task = relay(
-            caller_socket.clone(),
-            callee_socket.clone(),
-            caller_peer.clone(),
-            caller_rx.clone(),
-            callee_rx.clone(),
-            caller_rx_srtp.clone(),
-            callee_tx_srtp.clone(),
-        );
-        let callee_task = relay(
-            callee_socket.clone(),
-            caller_socket.clone(),
-            callee_peer.clone(),
-            callee_rx,
-            caller_rx,
-            callee_rx_srtp.clone(),
-            caller_tx_srtp.clone(),
-        );
+    pub async fn bind_streams(bind_ip: IpAddr, stream_count: usize) -> std::io::Result<Self> {
+        let stream_count = stream_count.max(1);
+        let mut streams = Vec::with_capacity(stream_count);
+        for _ in 0..stream_count {
+            let caller_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+            let callee_socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?);
+            let (caller_peer, caller_rx) = watch::channel(None);
+            let (callee_peer, callee_rx) = watch::channel(None);
+            let caller_rx_srtp = Arc::new(Mutex::new(None));
+            let caller_tx_srtp = Arc::new(Mutex::new(None));
+            let callee_rx_srtp = Arc::new(Mutex::new(None));
+            let callee_tx_srtp = Arc::new(Mutex::new(None));
 
-        Ok(Self {
-            caller: caller_socket,
-            callee: callee_socket,
-            caller_task,
-            callee_task,
-            caller_peer,
-            callee_peer,
-            caller_rx_srtp,
-            caller_tx_srtp,
-            callee_rx_srtp,
-            callee_tx_srtp,
-            caller_crypto: Mutex::new(None),
-            callee_crypto: Mutex::new(None),
-        })
+            let caller_task = relay(
+                caller_socket.clone(),
+                callee_socket.clone(),
+                caller_peer.clone(),
+                caller_rx.clone(),
+                callee_rx.clone(),
+                caller_rx_srtp.clone(),
+                callee_tx_srtp.clone(),
+            );
+            let callee_task = relay(
+                callee_socket.clone(),
+                caller_socket.clone(),
+                callee_peer.clone(),
+                callee_rx,
+                caller_rx,
+                callee_rx_srtp.clone(),
+                caller_tx_srtp.clone(),
+            );
+
+            streams.push(RelayStream {
+                caller: caller_socket,
+                callee: callee_socket,
+                caller_task,
+                callee_task,
+                caller_peer,
+                callee_peer,
+                caller_rx_srtp,
+                caller_tx_srtp,
+                callee_rx_srtp,
+                callee_tx_srtp,
+                caller_crypto: Mutex::new(None),
+                callee_crypto: Mutex::new(None),
+            });
+        }
+        Ok(Self { streams })
+    }
+
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn caller_addr_at(
+        &self,
+        index: usize,
+        advertise_ip: IpAddr,
+    ) -> std::io::Result<SocketAddr> {
+        let stream = self.streams.get(index).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "relay stream index")
+        })?;
+        Ok(SocketAddr::new(
+            advertise_ip,
+            stream.caller.local_addr()?.port(),
+        ))
+    }
+
+    pub fn callee_addr_at(
+        &self,
+        index: usize,
+        advertise_ip: IpAddr,
+    ) -> std::io::Result<SocketAddr> {
+        let stream = self.streams.get(index).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "relay stream index")
+        })?;
+        Ok(SocketAddr::new(
+            advertise_ip,
+            stream.callee.local_addr()?.port(),
+        ))
     }
 
     pub fn caller_addr(&self, advertise_ip: IpAddr) -> std::io::Result<SocketAddr> {
-        Ok(SocketAddr::new(
-            advertise_ip,
-            self.caller.local_addr()?.port(),
-        ))
+        self.caller_addr_at(0, advertise_ip)
     }
 
     pub fn callee_addr(&self, advertise_ip: IpAddr) -> std::io::Result<SocketAddr> {
-        Ok(SocketAddr::new(
-            advertise_ip,
-            self.callee.local_addr()?.port(),
-        ))
+        self.callee_addr_at(0, advertise_ip)
     }
 
-    pub fn set_peer(&self, caller: bool, peer: SocketAddr) {
+    pub fn set_peer_at(&self, index: usize, caller: bool, peer: SocketAddr) {
+        let Some(stream) = self.streams.get(index) else {
+            return;
+        };
         let _ = if caller {
-            self.caller_peer.send(Some(peer))
+            stream.caller_peer.send(Some(peer))
         } else {
-            self.callee_peer.send(Some(peer))
+            stream.callee_peer.send(Some(peer))
         };
     }
 
-    pub fn peer_addr(&self, caller: bool) -> Option<SocketAddr> {
+    pub fn set_peer(&self, caller: bool, peer: SocketAddr) {
+        self.set_peer_at(0, caller, peer);
+    }
+
+    pub fn peer_addr_at(&self, index: usize, caller: bool) -> Option<SocketAddr> {
+        let stream = self.streams.get(index)?;
         if caller {
-            *self.caller_peer.borrow()
+            *stream.caller_peer.borrow()
         } else {
-            *self.callee_peer.borrow()
+            *stream.callee_peer.borrow()
         }
+    }
+
+    pub fn peer_addr(&self, caller: bool) -> Option<SocketAddr> {
+        self.peer_addr_at(0, caller)
+    }
+
+    pub fn set_srtp_at(
+        &self,
+        index: usize,
+        caller: Option<&CryptoAttribute>,
+        callee: Option<&CryptoAttribute>,
+    ) -> Result<(), SrtpError> {
+        let Some(stream) = self.streams.get(index) else {
+            return Ok(());
+        };
+        let caller_rx = caller.map(SrtpContext::from_sdes).transpose()?;
+        let caller_tx = caller.map(SrtpContext::from_sdes).transpose()?;
+        let callee_rx = callee.map(SrtpContext::from_sdes).transpose()?;
+        let callee_tx = callee.map(SrtpContext::from_sdes).transpose()?;
+        *stream.caller_rx_srtp.lock().expect("caller rx lock") = caller_rx;
+        *stream.caller_tx_srtp.lock().expect("caller tx lock") = caller_tx;
+        *stream.callee_rx_srtp.lock().expect("callee rx lock") = callee_rx;
+        *stream.callee_tx_srtp.lock().expect("callee tx lock") = callee_tx;
+        *stream.caller_crypto.lock().expect("caller crypto lock") = caller.cloned();
+        *stream.callee_crypto.lock().expect("callee crypto lock") = callee.cloned();
+        Ok(())
     }
 
     pub fn set_srtp(
@@ -108,47 +183,47 @@ impl RtpRelay {
         caller: Option<&CryptoAttribute>,
         callee: Option<&CryptoAttribute>,
     ) -> Result<(), SrtpError> {
-        let caller_rx = caller.map(SrtpContext::from_sdes).transpose()?;
-        let caller_tx = caller.map(SrtpContext::from_sdes).transpose()?;
-        let callee_rx = callee.map(SrtpContext::from_sdes).transpose()?;
-        let callee_tx = callee.map(SrtpContext::from_sdes).transpose()?;
-        *self.caller_rx_srtp.lock().expect("caller rx lock") = caller_rx;
-        *self.caller_tx_srtp.lock().expect("caller tx lock") = caller_tx;
-        *self.callee_rx_srtp.lock().expect("callee rx lock") = callee_rx;
-        *self.callee_tx_srtp.lock().expect("callee tx lock") = callee_tx;
-        *self.caller_crypto.lock().expect("caller crypto lock") = caller.cloned();
-        *self.callee_crypto.lock().expect("callee crypto lock") = callee.cloned();
-        Ok(())
+        self.set_srtp_at(0, caller, callee)
     }
 
-    pub fn caller_crypto(&self) -> Option<CryptoAttribute> {
-        self.caller_crypto
+    pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
+        self.streams
+            .get(index)?
+            .caller_crypto
             .lock()
             .expect("caller crypto lock")
             .clone()
     }
 
-    pub fn callee_crypto(&self) -> Option<CryptoAttribute> {
-        self.callee_crypto
+    pub fn callee_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
+        self.streams
+            .get(index)?
+            .callee_crypto
             .lock()
             .expect("callee crypto lock")
             .clone()
+    }
+
+    pub fn caller_crypto(&self) -> Option<CryptoAttribute> {
+        self.caller_crypto_at(0)
+    }
+
+    pub fn callee_crypto(&self) -> Option<CryptoAttribute> {
+        self.callee_crypto_at(0)
     }
 }
 
 impl Drop for RtpRelay {
     fn drop(&mut self) {
-        self.caller_task.abort();
-        self.callee_task.abort();
+        for stream in &self.streams {
+            stream.caller_task.abort();
+            stream.callee_task.abort();
+        }
     }
 }
 
 fn looks_like_rtp(packet: &[u8]) -> bool {
     packet.len() >= 12 && (packet[0] >> 6) == 2
-}
-
-fn looks_like_rtcp(packet: &[u8]) -> bool {
-    packet.len() >= 8 && (packet[0] >> 6) == 2 && matches!(packet[1], 192..=223)
 }
 
 fn relay(
@@ -189,7 +264,7 @@ fn relay(
                 continue;
             };
 
-            let rtcp = looks_like_rtcp(packet);
+            let rtcp = rtcp::looks_like_rtcp(packet);
             let decrypted = {
                 let mut guard = incoming_srtp.lock().expect("incoming SRTP lock");
                 match guard.as_mut() {
@@ -378,6 +453,124 @@ mod tests {
         let result = String::from_utf8(result).expect("UTF-8 SDP");
         assert!(result.contains("c=IN IP4 127.0.0.1"));
         assert!(result.contains("m=audio 40000 RTP/AVP 0 8"));
+    }
+
+    #[tokio::test]
+    async fn multi_stream_relay_forwards_each_media_stream_independently() {
+        let caller_audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller audio");
+        let callee_audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee audio");
+        let caller_video = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller video");
+        let callee_video = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee video");
+        let relay = RtpRelay::bind_streams(IpAddr::V4(Ipv4Addr::LOCALHOST), 2)
+            .await
+            .expect("relay");
+        assert_eq!(relay.stream_count(), 2);
+        relay.set_peer_at(0, true, caller_audio.local_addr().expect("addr"));
+        relay.set_peer_at(0, false, callee_audio.local_addr().expect("addr"));
+        relay.set_peer_at(1, true, caller_video.local_addr().expect("addr"));
+        relay.set_peer_at(1, false, callee_video.local_addr().expect("addr"));
+
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let audio_to_callee = relay.caller_addr_at(0, ip).expect("audio caller addr");
+        let video_to_callee = relay.caller_addr_at(1, ip).expect("video caller addr");
+        assert_ne!(audio_to_callee, video_to_callee);
+
+        caller_audio
+            .send_to(b"audio", audio_to_callee)
+            .await
+            .expect("send audio");
+        caller_video
+            .send_to(b"video", video_to_callee)
+            .await
+            .expect("send video");
+
+        let mut buffer = [0u8; 64];
+        let (len, _) = timeout(Duration::from_secs(1), callee_audio.recv_from(&mut buffer))
+            .await
+            .expect("audio timeout")
+            .expect("audio recv");
+        assert_eq!(&buffer[..len], b"audio");
+        let (len, _) = timeout(Duration::from_secs(1), callee_video.recv_from(&mut buffer))
+            .await
+            .expect("video timeout")
+            .expect("video recv");
+        assert_eq!(&buffer[..len], b"video");
+
+        let audio_to_caller = relay.callee_addr_at(0, ip).expect("audio callee addr");
+        let video_to_caller = relay.callee_addr_at(1, ip).expect("video callee addr");
+        callee_audio
+            .send_to(b"audio-back", audio_to_caller)
+            .await
+            .expect("send audio back");
+        callee_video
+            .send_to(b"video-back", video_to_caller)
+            .await
+            .expect("send video back");
+        let (len, _) = timeout(Duration::from_secs(1), caller_audio.recv_from(&mut buffer))
+            .await
+            .expect("caller audio timeout")
+            .expect("caller audio recv");
+        assert_eq!(&buffer[..len], b"audio-back");
+        let (len, _) = timeout(Duration::from_secs(1), caller_video.recv_from(&mut buffer))
+            .await
+            .expect("caller video timeout")
+            .expect("caller video recv");
+        assert_eq!(&buffer[..len], b"video-back");
+    }
+
+    #[tokio::test]
+    async fn relay_forwards_rtcp_with_protocol_validation() {
+        let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller socket");
+        let callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("relay");
+        relay.set_peer(true, caller.local_addr().expect("addr"));
+        relay.set_peer(false, callee.local_addr().expect("addr"));
+
+        let rr = crate::rtcp::ReceiverReport {
+            ssrc: 0x0102_0304,
+            reports: vec![crate::rtcp::ReportBlock {
+                ssrc: 0x0506_0708,
+                fraction_lost: 1,
+                cumulative_lost: -2,
+                extended_highest_seq: 10,
+                jitter: 3,
+                last_sr: 4,
+                delay_since_last_sr: 5,
+            }],
+        };
+        let packet = crate::rtcp::encode_receiver_report(&rr);
+        caller
+            .send_to(
+                &packet,
+                relay
+                    .caller_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .expect("addr"),
+            )
+            .await
+            .expect("send RTCP");
+        let mut buffer = [0u8; 128];
+        let (len, _) = timeout(Duration::from_secs(1), callee.recv_from(&mut buffer))
+            .await
+            .expect("RTCP timeout")
+            .expect("RTCP recv");
+        assert_eq!(
+            crate::rtcp::parse_rtcp(&buffer[..len]).expect("parse RTCP"),
+            vec![crate::rtcp::RtcpPacket::ReceiverReport(rr)]
+        );
     }
 
     #[tokio::test]

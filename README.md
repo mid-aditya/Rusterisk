@@ -70,7 +70,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Trunks (inbound/outbound, caller ID, failover, limits) | 🟡 Partial | `[[trunk]]` config with ordered `targets`, outbound dial `prefixes` (longest match), outbound `From`/`P-Asserted-Identity` caller ID, sequential failover to next target on error responses, inbound trunk identification via Identify (caller ID preserved), and per-trunk CPS (503 + Retry-After) and max-concurrent limits released on CANCEL/BYE/final error; outbound registration to carrier and DNS target resolution not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
 | INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected), trunk outbound routing/failover caller ID and limits. Handler test baseline: 20/20 active green |
-| RTP relay + SDP rewriting between endpoints | 🟡 Partial | relay + SDP rewrite wired into B2BUA offer/answer flow with symmetric RTP source latching and STUN binding responder on relay sockets; SDES SRTP (`a=crypto`) auto-negotiates per-leg keys and the relay decrypts/re-encrypts SRTP; codec negotiation/transcoding/RTCP not yet |
+| RTP relay + SDP rewriting between endpoints | 🟡 Partial | multi m-line SDP parser/rewriter (`SdpSession`) wired into B2BUA offer/answer/failover flow; `RtpRelay` binds one caller/callee socket pair per media stream with symmetric RTP source latching and STUN binding responder per stream; per-m-line `a=rtcp`/`a=crypto` rewriting with distinct per-stream SDES keys; RTCP SR/RR/BYE parse/encode and forwarding with protocol validation; codec negotiation/transcoding, RTCP stats generation/XR/NACK, and re-INVITE streams beyond the initial offer's stream count not yet |
 | SRTP (SDES + DTLS-SRTP) | 🟡 Partial | AES-CM-128/HMAC-SHA1-80/32 and AEAD AES-128/256-GCM SRTP/SRTCP contexts with replay window and rollover handling; SDES `a=crypto` offer/answer rewriting uses a fresh callee-leg key and restores the caller key in the answer; DTLS-SRTP keying wrapper uses dimpl via `str0m-rust-crypto` (handshake + interoperable contexts tested); Wireshark capture verification not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -247,23 +247,25 @@ cargo test -p pbx-sip --test transport_tls
 cargo test -p pbx-sip --test ws_transport
 cargo test -p pbx-sip --test nat_traversal
 cargo test -p pbx-sip --test srtp_sdes
+cargo test -p pbx-sip --test sdp_multiline
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**187 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**190 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
 UDP/TCP/TLS/WS/WSS listeners with hot-reloaded TLS certificates via
 `TransportHub`, the str0m WebRTC SFU offer/answer API plus `[webrtc]`
 server lifecycle, NAT rport/symmetric RTP/STUN plus minimal `[turn]`
-relay, and SDES SRTP (`a=crypto`) per-leg key termination with DTLS-SRTP
-keying; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
+relay, SDES SRTP (`a=crypto`) per-leg key termination with DTLS-SRTP
+keying, and multi m-line SDP rewrite with per-stream RTP relays plus RTCP
+SR/RR/BYE framing/forwarding; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
-`ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`) and all 20 permanent SIP
+`ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`) and all 20 permanent SIP
 handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,

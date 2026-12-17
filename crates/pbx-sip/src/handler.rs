@@ -18,8 +18,9 @@ use pbx_core::model::{
 };
 use pbx_core::registry::Registry;
 use pbx_core::Trunk;
-use pbx_media::srtp::{find_crypto_in_sdp, replace_crypto_in_sdp, CryptoAttribute};
-use pbx_media::{rewrite_sdp, RtpRelay};
+use pbx_media::sdp::SdpSession;
+use pbx_media::srtp::CryptoAttribute;
+use pbx_media::RtpRelay;
 use tracing::{debug, trace, warn};
 
 use crate::digest;
@@ -105,14 +106,6 @@ fn dialog_response(req: &SipMessage, code: u16, reason: &str, local_tag: &str) -
 
 fn b2bua_contact(bind_addr: SocketAddr) -> String {
     format!("<sip:rusterisk@{bind_addr}>")
-}
-
-fn apply_sdes_to_sdp(body: &[u8], attr: &CryptoAttribute) -> Vec<u8> {
-    std::str::from_utf8(body)
-        .ok()
-        .and_then(|text| replace_crypto_in_sdp(text, attr))
-        .map(String::into_bytes)
-        .unwrap_or_else(|| body.to_vec())
 }
 
 fn sent_by_host(sent_by: &str) -> &str {
@@ -426,14 +419,23 @@ impl SipHandler {
                 .header("Content-Type")
                 .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"));
             if is_sdp && !fwd.body.is_empty() {
-                if let Ok(relay_addr) = relay.callee_addr(self.advertise_ip) {
-                    if let Some(rewritten) = rewrite_sdp(&fwd.body, self.advertise_ip, relay_addr) {
-                        let rewritten = relay
-                            .callee_crypto()
-                            .map(|attr| apply_sdes_to_sdp(&rewritten, &attr))
-                            .unwrap_or(rewritten);
-                        fwd.body = rewritten;
-                        fwd.set_header("Content-Length", &fwd.body.len().to_string());
+                if let Some(session) = SdpSession::parse(&fwd.body) {
+                    let media_count = session.media.len();
+                    let relay_addrs: Vec<SocketAddr> = (0..media_count)
+                        .filter_map(|index| relay.callee_addr_at(index, self.advertise_ip).ok())
+                        .collect();
+                    let crypto_overrides: Vec<Option<CryptoAttribute>> = (0..media_count)
+                        .map(|index| relay.callee_crypto_at(index))
+                        .collect();
+                    if relay_addrs.len() == media_count {
+                        if let Some(rewritten) = session.rewrite_streams(
+                            self.advertise_ip,
+                            &relay_addrs,
+                            &crypto_overrides,
+                        ) {
+                            fwd.body = rewritten;
+                            fwd.set_header("Content-Length", &fwd.body.len().to_string());
+                        }
                     }
                 }
             }
@@ -650,9 +652,10 @@ impl SipHandler {
         if msg.body.is_empty() {
             return out;
         }
-        let Some(rtp_peer) = pbx_media::sdp_audio_addr(&msg.body) else {
+        let Some(session) = SdpSession::parse(&msg.body) else {
             return out;
         };
+        let media_count = session.media.len();
         let Some(caller_key) = self.find_caller_key(&call_id) else {
             return out;
         };
@@ -676,7 +679,7 @@ impl SipHandler {
             });
             let relay = match existing {
                 Some(relay) => relay,
-                None => match RtpRelay::bind(self.media_bind_ip).await {
+                None => match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
                     Ok(relay) => {
                         let relay = Arc::new(relay);
                         if let Some(mut leg) = self.dialogs.get_mut(&caller_key) {
@@ -699,29 +702,55 @@ impl SipHandler {
                     }
                 },
             };
-            let Ok(relay_addr) = relay.callee_addr(self.advertise_ip) else {
+            if relay.stream_count() < media_count {
+                warn!(
+                    %call_id,
+                    streams = relay.stream_count(),
+                    media = media_count,
+                    "relay has too few streams for SDP offer"
+                );
                 return out;
-            };
-            let Some(mut rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
-                return out;
-            };
-            let caller_crypto =
-                find_crypto_in_sdp(std::str::from_utf8(&msg.body).unwrap_or_default());
-            if let Some(caller_attr) = caller_crypto {
-                let Ok(callee_attr) = CryptoAttribute::random(caller_attr.tag, caller_attr.suite)
-                else {
-                    warn!(%call_id, "failed to generate callee SRTP key");
+            }
+            let mut relay_addrs = Vec::with_capacity(media_count);
+            for index in 0..media_count {
+                let Ok(relay_addr) = relay.callee_addr_at(index, self.advertise_ip) else {
                     return out;
                 };
-                if let Err(error) = relay.set_srtp(Some(&caller_attr), Some(&callee_attr)) {
-                    warn!(%call_id, error = %error, "failed to configure SRTP relay");
-                    return out;
-                }
-                rewritten = apply_sdes_to_sdp(&rewritten, &callee_attr);
-            } else {
-                let _ = relay.set_srtp(None, None);
+                relay_addrs.push(relay_addr);
             }
-            relay.set_peer(true, rtp_peer);
+            let mut crypto_overrides = Vec::with_capacity(media_count);
+            for (index, media) in session.media.iter().enumerate() {
+                let override_attr = match &media.crypto {
+                    Some(caller_attr) => {
+                        let Ok(callee_attr) =
+                            CryptoAttribute::random(caller_attr.tag, caller_attr.suite)
+                        else {
+                            warn!(%call_id, "failed to generate callee SRTP key");
+                            return out;
+                        };
+                        if let Err(error) =
+                            relay.set_srtp_at(index, Some(caller_attr), Some(&callee_attr))
+                        {
+                            warn!(%call_id, error = %error, "failed to configure SRTP relay");
+                            return out;
+                        }
+                        Some(callee_attr)
+                    }
+                    None => {
+                        let _ = relay.set_srtp_at(index, None, None);
+                        None
+                    }
+                };
+                crypto_overrides.push(override_attr);
+            }
+            let Some(rewritten) =
+                session.rewrite_streams(self.advertise_ip, &relay_addrs, &crypto_overrides)
+            else {
+                return out;
+            };
+            for endpoint in session.media_endpoints().unwrap_or_default() {
+                relay.set_peer_at(endpoint.index, true, endpoint.addr);
+            }
             let callee_addrs: Vec<SocketAddr> = callee_keys
                 .iter()
                 .filter_map(|key| self.dialogs.get(key).map(|leg| leg.remote_addr))
@@ -756,16 +785,27 @@ impl SipHandler {
             }) else {
                 return out;
             };
-            let Ok(relay_addr) = relay.caller_addr(self.advertise_ip) else {
+            if relay.stream_count() < media_count {
                 return out;
-            };
-            let Some(mut rewritten) = rewrite_sdp(&msg.body, self.advertise_ip, relay_addr) else {
-                return out;
-            };
-            if let Some(caller_attr) = relay.caller_crypto() {
-                rewritten = apply_sdes_to_sdp(&rewritten, &caller_attr);
             }
-            relay.set_peer(false, rtp_peer);
+            let mut relay_addrs = Vec::with_capacity(media_count);
+            for index in 0..media_count {
+                let Ok(relay_addr) = relay.caller_addr_at(index, self.advertise_ip) else {
+                    return out;
+                };
+                relay_addrs.push(relay_addr);
+            }
+            let crypto_overrides: Vec<Option<CryptoAttribute>> = (0..media_count)
+                .map(|index| relay.caller_crypto_at(index))
+                .collect();
+            let Some(rewritten) =
+                session.rewrite_streams(self.advertise_ip, &relay_addrs, &crypto_overrides)
+            else {
+                return out;
+            };
+            for endpoint in session.media_endpoints().unwrap_or_default() {
+                relay.set_peer_at(endpoint.index, false, endpoint.addr);
+            }
             let status = msg.status_code();
             for item in &mut out {
                 if item.addr != caller_leg.remote_addr {

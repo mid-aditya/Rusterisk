@@ -148,7 +148,14 @@ Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.
 
 ## Epic 4 — Media
 
-- [ ] **R-401** SDP multi m-line + rewrite relay + RTCP
+- [x] **R-401** SDP multi m-line + rewrite relay + RTCP — 2026-12-17
+  - `crates/pbx-media/src/sdp.rs` (baru): parser `SdpSession` multi `m=` (kind/port/protocol/formats, `c` per m-line, `a=rtcp`, `a=rtcp-mux`, `a=crypto`), `MediaEndpoint` + `media_endpoints()`/`audio_addr()`, `rewrite_streams()` menulis ulang semua m-line aktif ke relay port per stream, `a=rtcp` dengan alamat advertise, dan override `a=crypto` per m-line; media port 0 (rejected) dipertahankan.
+  - `crates/pbx-media/src/rtcp.rs` (baru): encode/parse RTCP compound SR/RR/BYE (report block 24 byte termasuk SSRC, cumulative lost signed 24-bit, BYE reason) + `looks_like_rtcp` dengan validasi panjang; PT lain diteruskan sebagai `Other`.
+  - `crates/pbx-media/src/lib.rs`: `RtpRelay` refactor ke `Vec<RelayStream>` — `bind_streams(ip, n)` satu pasang socket caller/callee + task latching/STUN/SRTP per stream, API `*_at(index, ..)` (API lama tetap delegasi ke stream 0), abort semua task saat drop; forwarder RTCP memakai validator `rtcp::looks_like_rtcp`.
+  - `crates/pbx-sip/src/handler.rs`: offer/answer/trunk-failover memakai `SdpSession::rewrite_streams`; relay di-bind sesuai jumlah m-line offer, peer per endpoint media, key SDES baru per m-line bercrypto, jawaban me-restore crypto caller per stream; helper single-stream lama (`rewrite_sdp`/`sdp_audio_addr`/`apply_sdes_to_sdp`) tidak dipakai handler lagi.
+  - Tes: 3 unit `pbx-media::sdp`, 3 unit `pbx-media::rtcp`, 2 unit relay (`multi_stream_relay_forwards_each_media_stream_independently`, `relay_forwards_rtcp_with_protocol_validation`), 1 integration `crates/pbx-sip/tests/sdp_multiline.rs` (offer audio+video → dua relay stream beda port, `a=rtcp` di-rewrite, crypto per stream, answer restore key caller, SRTP audio dua arah + RTP video terpisah).
+  - Catatan jujur: RTCP generation dari statistik relay (SR/RR otomatis), XR/NACK/PLI, dan re-INVITE yang menambah m-line melebihi jumlah stream awal belum; `rewrite_sdp`/`sdp_audio_addr` lama masih ada sebagai API publik untuk kompatibilitas.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-media` → 24 passed; `cargo test -p pbx-sip --test sdp_multiline --test srtp_sdes` → 2 passed; `cargo test --workspace --no-fail-fast` (MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **190 passed, 0 failed, 0 ignored**; `cargo clippy -p pbx-media -p pbx-sip --all-targets` (MSVC) tanpa error dan tanpa warning baru pada file yang diubah.
 - [ ] **R-402** Codec PCMU/PCMA/Opus/G.722 + transcoding
 - [ ] **R-403** DTMF 4733/INFO/in-band
 - [ ] **R-404** Jitter buffer + PLC
