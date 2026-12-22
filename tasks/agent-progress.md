@@ -206,7 +206,13 @@ Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.
   - Catatan jujur: rekaman hanya dipicu API relay (belum dari dialplan/queue sebagai per-R-501/ACD); decode ulang per leg memakai decoder terpisah (biaya CPU tambahan saat rekaman aktif); format hanya WAV PCM 16-bit (belum Opus/MP3 atau kompresi), belum ada metadata CDR terkait file rekaman.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-media --no-fail-fast` → **61 lib** + 3 codec_relay + 2 dtmf_relay + 2 jitter_relay + 2 playback_relay + 1 recording_relay passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **257 passed, 0 failed, 0 ignored**.
   - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
-- [ ] **R-407** Conference bridge audio
+- [x] **R-407** Conference bridge audio — 2026-12-22
+  - `crates/pbx-media/src/conference.rs` (baru): `Mixer` sans-I/O (`join` sampai `max_participants`, `leave`, `push` frame per peserta dengan padding/trim + energi, `mix()` menjumlahkan frame peserta lain dengan gain lalu clamp `i16`, `set_mute`, `set_volume`, `active_speaker`), `MixedFrame`, `MixerConfig`.
+  - `ConferenceBridge` async: satu socket/port per room, task `select!` antara `recv_from` dan tick 20 ms; peserta auto-join berdasarkan alamat sumber (dibatasi `BridgeConfig::max_participants`), `PcmDecoder`/`PcmEncoder` per peserta dengan codec room, loop mixing meng-encode hasil mix dan mengirim ke tiap peserta (seq/ts/ssrc per peserta, ts naik `clock * 20 ms`), API `addr()` untuk SDP, `participant_count`, `active_speaker`, `mute`, `stop`.
+  - Tes: 5 unit `conference::tests` (mix 3 peserta tanpa echo, saturasi + mute, batas peserta/leave, active speaker + gain, padding/trim frame) dan 1 integration `crates/pbx-media/tests/conference_bridge.rs` (3 socket PCMU level 4 000/8 000/12 000 → tiap peserta menerima jumlah dua peserta lain dalam toleransi 20%).
+  - Catatan jujur: room belum di-join dari SIP/dialplan (belum ada routing nomor konferensi), satu codec per room (peserta wajib bicara codec room), peserta tidak timeout/keluar otomatis, tanpa RTCP/NACK, video SFU belum; crate `pbx-confbridge` terpisah belum dibuat (implementasi ada di `pbx-media`).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-media --no-fail-fast` → **66 lib** + 3 codec_relay + 1 conference_bridge + 2 dtmf_relay + 2 jitter_relay + 2 playback_relay + 1 recording_relay passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **263 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 
 Gerbang Epic 4: Opus-PCMU transcode bersih, IVR DTMF jalan, recording terputar, konferensi 3 pihak jalan.
 

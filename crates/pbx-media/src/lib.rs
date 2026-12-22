@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub mod codec;
+pub mod conference;
 pub mod dtmf;
 pub mod jitter;
 pub mod playback;
