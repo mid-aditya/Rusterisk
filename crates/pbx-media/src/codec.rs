@@ -476,6 +476,50 @@ impl Transcoder {
     }
 }
 
+/// Encodes PCM frames into one codec, for playback and announcements.
+pub struct PcmEncoder {
+    codec: Codec,
+    opus: Option<OpusState>,
+    g722: Option<G722Encoder>,
+}
+
+impl PcmEncoder {
+    pub fn new(codec: Codec) -> Result<Self, CodecError> {
+        Ok(Self {
+            codec,
+            opus: (codec == Codec::Opus).then(OpusState::new).transpose()?,
+            g722: (codec == Codec::G722).then(G722Encoder::new),
+        })
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::new();
+        match self.codec {
+            Codec::Pcmu => out.extend(pcm.iter().map(|&sample| mulaw_encode(sample))),
+            Codec::Pcma => out.extend(pcm.iter().map(|&sample| alaw_encode(sample))),
+            Codec::G722 => {
+                let encoder = self
+                    .g722
+                    .as_mut()
+                    .ok_or(CodecError::UnsupportedCodec("G722"))?;
+                out.extend_from_slice(&encoder.encode_pcm16(pcm));
+            }
+            Codec::Opus => {
+                let opus = self
+                    .opus
+                    .as_mut()
+                    .ok_or(CodecError::UnsupportedCodec("opus"))?;
+                out.extend_from_slice(&opus.encode(pcm)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Maps RTP timestamps between two clock rates.
 struct RtpTimestampMapper {
     from_rate: u32,

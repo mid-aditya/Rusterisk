@@ -82,6 +82,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Codecs (PCMU / PCMA / G.722 / Opus) | 🟡 Partial | encode/decode plus `Transcoder`/`RtpTranscoder` and handler negotiation: `[[endpoint]] codecs` is advertised to that leg, the caller keeps its own codec, and the relay transcodes per stream (PCMU/PCMA/G.722/Opus, with timestamp-clock rescaling); G.722 uses the MIT `oxideav-g722` crate (bit-exact against the ITU-T G.191 conformance corpus); Opus is terminated as 48 kHz mono, video streams are not transcoded, and re-INVITE does not renegotiate |
 | DTMF (RFC 4733 / INFO / in-band) | 🟡 Partial | `telephone-event` is offered to the codec-rewritten leg and mirrored back to the caller with its own payload type; the relay rewrites telephone-event payload types between legs and can inject RFC 4733 bursts (`RtpRelay::send_dtmf_at`, SRTP-protected); INFO DTMF (`application/dtmf-relay` and `application/dtmf`) is parsed, raised as `DtmfReceived`, and converted to RTP when the peer negotiated telephone-event (otherwise INFO is forwarded); an in-band Goertzel detector (20 ms blocks, dominance/twist checks) is unit-tested but not yet wired to an IVR |
 | Jitter buffer + PLC | 🟡 Partial | `jitter::JitterBuffer` (sans-I/O) reorders by extended sequence, drops duplicates/late packets, bounds depth, estimates interarrival jitter (RFC 3550 style) to pick an adaptive playout depth, and reports losses; `RtpRelay::set_jitter_at` runs a per-direction playout task (`packet_ms` ticks, SRTP-protected output) and conceals gaps via `RtpTranscoder::conceal` (libopus PLC for Opus, decaying frame repeat for G.711/G.722); RTCP bypasses the buffer; jitter is opt-in (no server config yet) and PLC only applies when the stream transcodes |
+| IVR playback / background / MoH | 🟡 Partial | `playback::AudioClip` decodes WAV (8/16/24/32-bit int, 32-bit float) to mono 8 kHz with resampling and gain, `Playlist`/`PlaybackSource` produce 20 ms frames (loop = MoH), and `RtpRelay::play_at` streams a playlist toward one leg encoded into the negotiated codec (G.711/G.722/Opus), SRTP-protected, with a `PlaybackHandle` for interrupting (background) playback; `pbx-acd` MoH now loads WAV files/directories and loops them; not yet driven by a dialplan and no MP3/Ogg/Opus file decoding |
 | Full ICE | 🔲 Roadmap | not started |
 
 ✅ = used by the current binary · 🟡 = code exists & compiles, not fully integrated · 🔲 = not implemented
@@ -257,13 +258,15 @@ cargo test -p pbx-media                        # codecs, DTMF, SDP/SRTP/STUN/TUR
 cargo test -p pbx-media --test codec_relay     # codec transcoding through the RTP relay
 cargo test -p pbx-media --test dtmf_relay      # RFC 4733 injection and payload-type rewrite
 cargo test -p pbx-media --test jitter_relay    # buffered playout, reordering and PLC concealment
+cargo test -p pbx-media --test playback_relay  # playlist playback toward a leg, stop on demand
+cargo test -p pbx-acd                          # ACD queues/CDR and WAV-backed MoH
 cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + transcoding over SIP
 cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**245 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**253 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -280,8 +283,8 @@ INFO→RTP bridging, in-band detection); suites live in
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
 `ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
 `codec_negotiation.rs`, `dtmf_bridge.rs`),
-`crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs`,
-and all 20 permanent SIP handler scenarios are active green.
+`crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs` /
+`playback_relay.rs`, and all 20 permanent SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,

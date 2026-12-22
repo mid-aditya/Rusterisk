@@ -17,3 +17,4 @@ thiserror = { workspace = true }
 fastrand = { workspace = true }
 opus = { workspace = true }
 oxideav-g722 = { workspace = true }
+hound = { workspace = true }

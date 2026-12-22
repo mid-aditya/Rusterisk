@@ -188,7 +188,16 @@ Gerbang Epic 3: softphone belakang NAT audio dua arah; WebRTC browser jalan.
   - Catatan jujur: jitter belum diekspos ke config server (`set_jitter` hanya API); PLC hanya jalan bila stream melakukan transcoding (dua leg codec berbeda) karena pass-through tidak punya state codec; task playout mengeluarkan maksimal 8 paket per tick; belum ada metrik/statistik jitter yang diekspos keluar.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-media --no-fail-fast` → **53 lib** + 3 codec_relay + 2 dtmf_relay + 2 jitter_relay passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **245 passed, 0 failed, 0 ignored**.
   - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
-- [ ] **R-405** IVR Playback/Background + MoH
+- [x] **R-405** IVR Playback/Background + MoH — 2026-12-22
+  - `crates/pbx-media/src/playback.rs` (baru): `AudioClip` (decode WAV 8/16/24/32-bit int dan 32-bit float via hound, downmix stereo→mono, resample ke 8 kHz pakai `Resampler`, `with_gain`, `duration_ms`), `Playlist` (kumpulan clip + mode loop; loop = sumber MoH), `PlaybackSource` (`next_frame`/`next_frame_of` 20 ms, frame ekor di-pad nol, `is_finished`, `reset`), konstanta `FRAME_SAMPLES`/`FRAME_MS`.
+  - `crates/pbx-media/src/codec.rs`: `PcmEncoder` (encode PCM ke PCMU/PCMA/G.722/Opus) untuk playback/announcement; state Opus/G.722 per encoder.
+  - `crates/pbx-media/src/lib.rs`: `PlaybackHandle` (`stop()` untuk interrupt/Background, `is_finished()`); `RtpRelay::play_at(index, to_caller, source, payload)`/`play` — task 20 ms yang membaca frame playlist, resample 8 kHz → PCM rate codec, encode, susun header RTP (PT/seq/ts/ssrc), lindungi SRTP leg tujuan, kirim ke peer; berhenti saat playlist habis atau `stop()`.
+  - `crates/pbx-acd/src/moh.rs`: `MohPlayer` sekarang memuat file WAV (dan direktori `*.wav` terurut) lewat `AudioClip`, memutar berurutan/loop dengan state di `Mutex` (menghapus `static mut` tone generator), `reset()` baru; `MusicOnHold::generate_audio` tetap menerapkan volume per kelas.
+  - Dependency: `hound` ditambahkan ke `pbx-media` (sudah ada di workspace dan `pbx-acd`).
+  - Tes: 5 unit `pbx-media::playback` (WAV 16 kHz stereo → mono 8 kHz + durasi, tolak WAV invalid/kosong, frame ekor di-pad lalu selesai, playlist loop, gain), 2 integration `crates/pbx-media/tests/playback_relay.rs` (playlist 80 ms → 4 paket PCMU dengan payload benar lalu task selesai; playback loop dihentikan `PlaybackHandle::stop` tanpa paket lanjutan), 1 tes `pbx-acd` (WAV sementara diputar berulang tanpa senyap).
+  - Catatan jujur: playback belum dipicu dialplan/IVR (`R-501`), hanya API relay + crate; `Background` = playback + `stop()` (belum ada auto-stop dari DTMF karena belum ada pemicu); MoH baru mendukung WAV (MP3/Ogg/Opus belum — `symphonia` belum dipakai), mode random belum diimplementasi; `Stream`/`LiveInput` tetap senyap.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-media -p pbx-acd --no-fail-fast` → pbx-media 58 lib + 3 codec_relay + 2 dtmf_relay + 2 jitter_relay + 2 playback_relay, pbx-acd 14 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **253 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 - [ ] **R-406** Recording
 - [ ] **R-407** Conference bridge audio
 

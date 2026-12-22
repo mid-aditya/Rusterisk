@@ -1,6 +1,7 @@
 //! Music on Hold (MoH) streaming for ACD
 
 use dashmap::DashMap;
+use pbx_media::playback::AudioClip;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -75,106 +76,131 @@ pub enum MohSource {
 /// MoH player for a specific class
 pub struct MohPlayer {
     config: MohClassConfig,
-    current_file: std::sync::Mutex<Option<usize>>,
-    samples: Arc<std::sync::Mutex<Option<Vec<i16>>>>, // cached audio samples
+    state: std::sync::Mutex<MohState>,
+}
+
+#[derive(Default)]
+struct MohState {
+    clips: Option<Vec<Vec<i16>>>,
+    clip_index: usize,
+    position: usize,
+    phase1: f64,
+    phase2: f64,
 }
 
 impl MohPlayer {
     pub fn new(config: MohClassConfig) -> Self {
         Self {
             config,
-            current_file: std::sync::Mutex::new(None),
-            samples: Arc::new(std::sync::Mutex::new(None)),
+            state: std::sync::Mutex::new(MohState::default()),
         }
     }
 
-    /// Get next audio frame (blocking - loads if needed)
+    /// Get the next audio frame (loads WAV files on first use).
     pub fn next_frame(&self, frame_size: usize) -> Vec<i16> {
+        let mut state = self.state.lock().expect("MoH state lock");
         match self.config.source {
-            MohSource::Builtin => self.generate_tone(frame_size),
-            MohSource::Files => self.next_file_frame(frame_size),
-            MohSource::Stream(_) => self.generate_silence(frame_size), // Would need streaming impl
-            MohSource::LiveInput => self.generate_silence(frame_size), // Would need live input impl
+            MohSource::Builtin => tone_frame(&mut state, frame_size),
+            MohSource::Files => self.file_frame(&mut state, frame_size),
+            MohSource::Stream(_) | MohSource::LiveInput => vec![0; frame_size],
         }
     }
 
-    fn generate_tone(&self, frame_size: usize) -> Vec<i16> {
-        // Generate a simple comfort tone (440Hz + 480Hz = US dial tone-ish)
-        // For MoH we typically use music, but this is a fallback
-        static mut PHASE1: f64 = 0.0;
-        static mut PHASE2: f64 = 0.0;
-        const SAMPLE_RATE: f64 = 8000.0;
-        const FREQ1: f64 = 440.0;
-        const FREQ2: f64 = 480.0;
+    pub fn reset(&self) {
+        let mut state = self.state.lock().expect("MoH state lock");
+        state.clip_index = 0;
+        state.position = 0;
+    }
 
+    fn file_frame(&self, state: &mut MohState, frame_size: usize) -> Vec<i16> {
+        if state.clips.is_none() {
+            state.clips = Some(self.load_clips());
+        }
+        let Some(clips) = state.clips.as_ref() else {
+            return vec![0; frame_size];
+        };
+        if clips.is_empty() || frame_size == 0 {
+            return vec![0; frame_size];
+        }
         let mut frame = Vec::with_capacity(frame_size);
-        for _ in 0..frame_size {
-            unsafe {
-                let sample = ((PHASE1.sin() + PHASE2.sin()) * 0.1 * 32767.0) as i16;
-                frame.push(sample);
-                PHASE1 += 2.0 * std::f64::consts::PI * FREQ1 / SAMPLE_RATE;
-                PHASE2 += 2.0 * std::f64::consts::PI * FREQ2 / SAMPLE_RATE;
-                if PHASE1 > 2.0 * std::f64::consts::PI {
-                    PHASE1 -= 2.0 * std::f64::consts::PI;
-                }
-                if PHASE2 > 2.0 * std::f64::consts::PI {
-                    PHASE2 -= 2.0 * std::f64::consts::PI;
-                }
-            }
-        }
-        frame
-    }
-
-    fn next_file_frame(&self, frame_size: usize) -> Vec<i16> {
-        // Load audio files if not cached
-        if self.samples.lock().unwrap().is_none() {
-            self.load_audio_files();
-        }
-
-        let samples_guard = self.samples.lock().unwrap();
-        if let Some(samples) = samples_guard.as_ref() {
-            if samples.is_empty() {
-                return self.generate_silence(frame_size);
-            }
-
-            let mut current_idx = self.current_file.lock().unwrap().unwrap_or(0);
-            let mut frame = Vec::with_capacity(frame_size);
-
-            for _ in 0..frame_size {
-                frame.push(samples[current_idx]);
-                current_idx += 1;
-                if current_idx >= samples.len() {
+        while frame.len() < frame_size {
+            let clip = &clips[state.clip_index.min(clips.len() - 1)];
+            if state.position >= clip.len() {
+                state.clip_index += 1;
+                state.position = 0;
+                if state.clip_index >= clips.len() {
                     if self.config.loop_playback {
-                        current_idx = 0;
-                        // If random order, pick next random file
-                        if self.config.random_order && self.config.files.len() > 1 {
-                            // Would need to reload different file
-                        }
+                        state.clip_index = 0;
                     } else {
-                        // Pad with silence
-                        frame.extend(vec![0; frame_size - frame.len()]);
                         break;
                     }
                 }
+                continue;
             }
+            let take = (clip.len() - state.position).min(frame_size - frame.len());
+            frame.extend_from_slice(&clip[state.position..state.position + take]);
+            state.position += take;
+        }
+        frame.resize(frame_size, 0);
+        frame
+    }
 
-            *self.current_file.lock().unwrap() = Some(current_idx);
-            frame
-        } else {
-            self.generate_silence(frame_size)
+    fn load_clips(&self) -> Vec<Vec<i16>> {
+        let mut paths = self.config.files.clone();
+        if let Some(directory) = &self.config.directory {
+            if let Ok(entries) = std::fs::read_dir(directory) {
+                let mut discovered: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+                    })
+                    .collect();
+                discovered.sort();
+                paths.extend(discovered);
+            }
+        }
+        let mut clips = Vec::new();
+        for path in paths {
+            match std::fs::read(&path) {
+                Ok(bytes) => match AudioClip::from_wav(&bytes) {
+                    Ok(clip) => clips.push(clip.samples().to_vec()),
+                    Err(error) => {
+                        warn!(path = %path.display(), %error, "MoH clip decode failed");
+                    }
+                },
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "MoH clip read failed");
+                }
+            }
+        }
+        if clips.is_empty() {
+            warn!("MoH has no playable WAV clips; holding silence");
+        }
+        clips
+    }
+}
+
+fn tone_frame(state: &mut MohState, frame_size: usize) -> Vec<i16> {
+    const SAMPLE_RATE: f64 = 8000.0;
+    const FREQ1: f64 = 440.0;
+    const FREQ2: f64 = 480.0;
+    let mut frame = Vec::with_capacity(frame_size);
+    for _ in 0..frame_size {
+        let sample = ((state.phase1.sin() + state.phase2.sin()) * 0.1 * 32767.0) as i16;
+        frame.push(sample);
+        state.phase1 += 2.0 * std::f64::consts::PI * FREQ1 / SAMPLE_RATE;
+        state.phase2 += 2.0 * std::f64::consts::PI * FREQ2 / SAMPLE_RATE;
+        if state.phase1 > 2.0 * std::f64::consts::PI {
+            state.phase1 -= 2.0 * std::f64::consts::PI;
+        }
+        if state.phase2 > 2.0 * std::f64::consts::PI {
+            state.phase2 -= 2.0 * std::f64::consts::PI;
         }
     }
-
-    fn load_audio_files(&self) {
-        // This would load and resample audio files to the target sample rate
-        // For now, just generate silence as placeholder
-        warn!("MoH file loading not fully implemented - using silence");
-        *self.samples.lock().unwrap() = Some(vec![]);
-    }
-
-    fn generate_silence(&self, frame_size: usize) -> Vec<i16> {
-        vec![0; frame_size]
-    }
+    frame
 }
 
 /// Music on Hold manager
@@ -290,5 +316,58 @@ mod tests {
 
         // Tone should be different (continuously generated)
         assert_ne!(frame1, frame2);
+    }
+
+    fn write_wav(path: &std::path::Path, samples: &[i16]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).expect("wav writer");
+        for &sample in samples {
+            writer.write_sample(sample).expect("sample");
+        }
+        writer.finalize().expect("finalize");
+    }
+
+    #[test]
+    fn plays_wav_files_and_loops() {
+        let path = std::env::temp_dir().join(format!("rusterisk-moh-{}.wav", Uuid::new_v4()));
+        let samples: Vec<i16> = (0..400)
+            .map(|index| ((index as f32 * 0.3).sin() * 8_000.0) as i16)
+            .collect();
+        write_wav(&path, &samples);
+
+        let mut classes = HashMap::new();
+        classes.insert(
+            "music".to_string(),
+            MohClassConfig {
+                name: "music".to_string(),
+                source: MohSource::Files,
+                files: vec![path.clone()],
+                directory: None,
+                random_order: false,
+                volume: 1.0,
+                loop_playback: true,
+            },
+        );
+        let moh = MusicOnHold::new(MohConfig {
+            default_class: "music".to_string(),
+            classes,
+            sample_rate: 8_000,
+            channels: 1,
+            loop_playback: true,
+        });
+        for _ in 0..6 {
+            let frame = moh.generate_audio("music", 160, 8_000);
+            assert_eq!(frame.len(), 160);
+            assert!(
+                frame.iter().any(|&sample| sample != 0),
+                "expected audio from the WAV clip"
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

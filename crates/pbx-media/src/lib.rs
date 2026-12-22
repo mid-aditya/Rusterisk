@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,6 +10,7 @@ use tokio::task::JoinHandle;
 pub mod codec;
 pub mod dtmf;
 pub mod jitter;
+pub mod playback;
 pub mod rtcp;
 pub mod sdp;
 pub mod srtp;
@@ -16,9 +18,10 @@ pub mod stun;
 pub mod turn;
 pub mod webrtc;
 
-use codec::{CodecError, PayloadCodec, RtpTranscoder};
+use codec::{CodecError, PayloadCodec, PcmEncoder, Resampler, RtpTranscoder};
 use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
 use jitter::{JitterBuffer, JitterConfig, JitterEvent};
+use playback::PlaybackSource;
 use srtp::{CryptoAttribute, SrtpContext, SrtpError};
 
 #[derive(Default)]
@@ -55,6 +58,24 @@ struct RelayStream {
 
 pub struct RtpRelay {
     streams: Vec<RelayStream>,
+}
+
+/// Handle to a running playback stream; dropping it leaves playback running,
+/// so call [`PlaybackHandle::stop`] to interrupt (for example on DTMF).
+pub struct PlaybackHandle {
+    stop: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl PlaybackHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.abort();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
 }
 
 impl RtpRelay {
@@ -391,6 +412,109 @@ impl RtpRelay {
 
     pub fn send_dtmf(&self, to_caller: bool, digit: DtmfDigit, duration_ms: u32) -> bool {
         self.send_dtmf_at(0, to_caller, digit, duration_ms)
+    }
+
+    /// Stream a playlist toward one leg as RTP, paced at 20 ms.
+    ///
+    /// The audio is encoded into `payload`'s codec, resampled from the clip's
+    /// 8 kHz PCM when needed, and protected with the leg's SRTP keys. Returns
+    /// `None` when the stream index or the leg's media address is unknown.
+    pub fn play_at(
+        &self,
+        index: usize,
+        to_caller: bool,
+        mut source: PlaybackSource,
+        payload: PayloadCodec,
+    ) -> Option<PlaybackHandle> {
+        let stream = self.streams.get(index)?;
+        let peer = if to_caller {
+            *stream.caller_peer.borrow()
+        } else {
+            *stream.callee_peer.borrow()
+        }?;
+        let socket = if to_caller {
+            stream.callee.clone()
+        } else {
+            stream.caller.clone()
+        };
+        let srtp = if to_caller {
+            stream.caller_tx_srtp.clone()
+        } else {
+            stream.callee_tx_srtp.clone()
+        };
+        let mut encoder = PcmEncoder::new(payload.codec).ok()?;
+        let mut resampler = Resampler::new(8_000, payload.codec.pcm_sample_rate());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let timestamp_step = payload.codec.rtp_clock_rate() * playback::FRAME_MS / 1_000;
+        let task = tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_millis(playback::FRAME_MS as u64));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let ssrc = fastrand::u32(..);
+            let mut sequence: u16 = fastrand::u16(..);
+            let mut timestamp: u32 = fastrand::u32(..);
+            let mut resampled = Vec::new();
+            loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(frame) = source.next_frame() else {
+                    break;
+                };
+                let pcm = if payload.codec.pcm_sample_rate() == 8_000 {
+                    frame
+                } else {
+                    resampled.clear();
+                    resampler.process(&frame, &mut resampled);
+                    resampled.clone()
+                };
+                let encoded = match encoder.encode(&pcm) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        tracing::debug!(error = %error, "playback encode failed");
+                        break;
+                    }
+                };
+                let mut packet = Vec::with_capacity(12 + encoded.len());
+                packet.push(0x80);
+                packet.push(payload.payload_type & 0x7F);
+                packet.extend_from_slice(&sequence.to_be_bytes());
+                packet.extend_from_slice(&timestamp.to_be_bytes());
+                packet.extend_from_slice(&ssrc.to_be_bytes());
+                packet.extend_from_slice(&encoded);
+                sequence = sequence.wrapping_add(1);
+                timestamp = timestamp.wrapping_add(timestamp_step);
+                let outbound = {
+                    let mut guard = srtp.lock().expect("playback SRTP lock");
+                    match guard.as_mut() {
+                        Some(context) => match context.protect_rtp(&packet) {
+                            Ok(protected) => protected,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "playback SRTP protect failed");
+                                continue;
+                            }
+                        },
+                        None => packet,
+                    }
+                };
+                if let Err(error) = socket.send_to(&outbound, peer).await {
+                    tracing::debug!(error = %error, %peer, "playback send failed");
+                    break;
+                }
+                interval.tick().await;
+            }
+        });
+        Some(PlaybackHandle { stop, task })
+    }
+
+    pub fn play(
+        &self,
+        to_caller: bool,
+        source: PlaybackSource,
+        payload: PayloadCodec,
+    ) -> Option<PlaybackHandle> {
+        self.play_at(0, to_caller, source, payload)
     }
 
     pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
