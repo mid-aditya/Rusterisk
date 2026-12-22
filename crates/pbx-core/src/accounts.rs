@@ -67,6 +67,9 @@ pub struct Endpoint {
     pub context: Option<String>,
     #[serde(default)]
     pub caller_id: Option<String>,
+    /// Preferred codecs for this endpoint, most preferred first (`ulaw`, `alaw`, `g722`, `opus`).
+    #[serde(default)]
+    pub codecs: Vec<String>,
 }
 
 impl Endpoint {
@@ -78,6 +81,7 @@ impl Endpoint {
             transport: None,
             context: None,
             caller_id: None,
+            codecs: Vec::new(),
         }
     }
 
@@ -370,6 +374,9 @@ impl EndpointStore {
     pub fn add_endpoint(&self, endpoint: Endpoint) -> Result<(), CoreError> {
         if endpoint.id.trim().is_empty() {
             return Err(CoreError::InvalidConfig("endpoint id is empty".into()));
+        }
+        if endpoint.codecs.iter().any(|codec| codec.trim().is_empty()) {
+            return Err(CoreError::InvalidConfig("endpoint codec is empty".into()));
         }
         if self.endpoints.contains_key(&endpoint.id) {
             return Err(CoreError::EndpointAlreadyRegistered(endpoint.id));

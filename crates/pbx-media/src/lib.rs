@@ -5,6 +5,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub mod codec;
+pub mod dtmf;
 pub mod rtcp;
 pub mod sdp;
 pub mod srtp;
@@ -12,7 +14,16 @@ pub mod stun;
 pub mod turn;
 pub mod webrtc;
 
+use codec::{CodecError, PayloadCodec, RtpTranscoder};
+use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
 use srtp::{CryptoAttribute, SrtpContext, SrtpError};
+
+#[derive(Default)]
+struct DtmfSenderState {
+    ssrc: Option<u32>,
+    sequence: u16,
+    timestamp: u32,
+}
 
 struct RelayStream {
     caller: Arc<UdpSocket>,
@@ -27,6 +38,12 @@ struct RelayStream {
     callee_tx_srtp: Arc<Mutex<Option<SrtpContext>>>,
     caller_crypto: Mutex<Option<CryptoAttribute>>,
     callee_crypto: Mutex<Option<CryptoAttribute>>,
+    caller_transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
+    callee_transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
+    caller_dtmf: Mutex<Option<u8>>,
+    callee_dtmf: Mutex<Option<u8>>,
+    caller_dtmf_state: Arc<Mutex<DtmfSenderState>>,
+    callee_dtmf_state: Arc<Mutex<DtmfSenderState>>,
 }
 
 pub struct RtpRelay {
@@ -50,6 +67,8 @@ impl RtpRelay {
             let caller_tx_srtp = Arc::new(Mutex::new(None));
             let callee_rx_srtp = Arc::new(Mutex::new(None));
             let callee_tx_srtp = Arc::new(Mutex::new(None));
+            let caller_transcoder = Arc::new(Mutex::new(None));
+            let callee_transcoder = Arc::new(Mutex::new(None));
 
             let caller_task = relay(
                 caller_socket.clone(),
@@ -59,6 +78,7 @@ impl RtpRelay {
                 callee_rx.clone(),
                 caller_rx_srtp.clone(),
                 callee_tx_srtp.clone(),
+                caller_transcoder.clone(),
             );
             let callee_task = relay(
                 callee_socket.clone(),
@@ -68,6 +88,7 @@ impl RtpRelay {
                 caller_rx,
                 callee_rx_srtp.clone(),
                 caller_tx_srtp.clone(),
+                callee_transcoder.clone(),
             );
 
             streams.push(RelayStream {
@@ -83,6 +104,12 @@ impl RtpRelay {
                 callee_tx_srtp,
                 caller_crypto: Mutex::new(None),
                 callee_crypto: Mutex::new(None),
+                caller_transcoder,
+                callee_transcoder,
+                caller_dtmf: Mutex::new(None),
+                callee_dtmf: Mutex::new(None),
+                caller_dtmf_state: Arc::new(Mutex::new(DtmfSenderState::default())),
+                callee_dtmf_state: Arc::new(Mutex::new(DtmfSenderState::default())),
             });
         }
         Ok(Self { streams })
@@ -186,6 +213,171 @@ impl RtpRelay {
         self.set_srtp_at(0, caller, callee)
     }
 
+    /// Configure per-leg negotiation so the relay transcodes between codecs.
+    ///
+    /// Passing `None` for either leg leaves the stream as pure RTP forwarding.
+    pub fn set_codecs_at(
+        &self,
+        index: usize,
+        caller: Option<PayloadCodec>,
+        callee: Option<PayloadCodec>,
+    ) -> Result<(), CodecError> {
+        let Some(stream) = self.streams.get(index) else {
+            return Ok(());
+        };
+        let (caller_to_callee, callee_to_caller) = match (caller, callee) {
+            (Some(caller), Some(callee)) if caller != callee => (
+                Some(RtpTranscoder::new(caller, callee)?),
+                Some(RtpTranscoder::new(callee, caller)?),
+            ),
+            _ => (None, None),
+        };
+        *stream
+            .caller_transcoder
+            .lock()
+            .expect("caller transcoder lock") = caller_to_callee;
+        *stream
+            .callee_transcoder
+            .lock()
+            .expect("callee transcoder lock") = callee_to_caller;
+        Ok(())
+    }
+
+    pub fn set_codecs(
+        &self,
+        caller: Option<PayloadCodec>,
+        callee: Option<PayloadCodec>,
+    ) -> Result<(), CodecError> {
+        self.set_codecs_at(0, caller, callee)
+    }
+
+    /// Register the telephone-event payload type negotiated on each leg.
+    ///
+    /// DTMF packets already flowing through the relay get their payload type
+    /// rewritten; nothing is injected until [`RtpRelay::send_dtmf_at`] is used.
+    pub fn set_dtmf_at(&self, index: usize, caller: Option<u8>, callee: Option<u8>) {
+        let Some(stream) = self.streams.get(index) else {
+            return;
+        };
+        *stream.caller_dtmf.lock().expect("caller DTMF lock") = caller;
+        *stream.callee_dtmf.lock().expect("callee DTMF lock") = callee;
+        if let Some(transcoder) = stream
+            .caller_transcoder
+            .lock()
+            .expect("caller transcoder lock")
+            .as_mut()
+        {
+            transcoder.set_dtmf(caller, callee);
+        }
+        if let Some(transcoder) = stream
+            .callee_transcoder
+            .lock()
+            .expect("callee transcoder lock")
+            .as_mut()
+        {
+            transcoder.set_dtmf(callee, caller);
+        }
+    }
+
+    /// Send a DTMF digit toward one leg as RFC 4733 telephone-events.
+    ///
+    /// Returns `false` when that leg did not negotiate a telephone-event
+    /// payload type or its media address is still unknown.
+    pub fn send_dtmf_at(
+        &self,
+        index: usize,
+        to_caller: bool,
+        digit: DtmfDigit,
+        duration_ms: u32,
+    ) -> bool {
+        let Some(stream) = self.streams.get(index) else {
+            return false;
+        };
+        let payload_type = if to_caller {
+            *stream.caller_dtmf.lock().expect("caller DTMF lock")
+        } else {
+            *stream.callee_dtmf.lock().expect("callee DTMF lock")
+        };
+        let Some(payload_type) = payload_type else {
+            return false;
+        };
+        let peer = if to_caller {
+            *stream.caller_peer.borrow()
+        } else {
+            *stream.callee_peer.borrow()
+        };
+        let Some(peer) = peer else {
+            return false;
+        };
+        let socket = if to_caller {
+            stream.callee.clone()
+        } else {
+            stream.caller.clone()
+        };
+        let srtp = if to_caller {
+            stream.caller_tx_srtp.clone()
+        } else {
+            stream.callee_tx_srtp.clone()
+        };
+        let state = if to_caller {
+            stream.caller_dtmf_state.clone()
+        } else {
+            stream.callee_dtmf_state.clone()
+        };
+        let duration_ms = duration_ms.clamp(60, 5_000);
+        tokio::spawn(async move {
+            let (mut sequence, mut timestamp, ssrc) = {
+                let mut guard = state.lock().expect("DTMF state lock");
+                let ssrc = *guard.ssrc.get_or_insert_with(|| fastrand::u32(..));
+                (guard.sequence, guard.timestamp, ssrc)
+            };
+            let packets = (duration_ms / 20).max(3);
+            for step in 1..=packets {
+                let elapsed = step * 20;
+                let event = if step == packets {
+                    TelephoneEvent::end(digit, duration_units(elapsed))
+                } else {
+                    TelephoneEvent::new(digit, duration_units(elapsed))
+                };
+                let mut packet = Vec::with_capacity(16);
+                packet.push(0x80);
+                packet.push(payload_type & 0x7F);
+                packet.extend_from_slice(&sequence.to_be_bytes());
+                packet.extend_from_slice(&timestamp.to_be_bytes());
+                packet.extend_from_slice(&ssrc.to_be_bytes());
+                packet.extend_from_slice(&event.encode());
+                sequence = sequence.wrapping_add(1);
+                timestamp = timestamp.wrapping_add(160);
+                let outbound = {
+                    let mut guard = srtp.lock().expect("DTMF SRTP lock");
+                    match guard.as_mut() {
+                        Some(context) => match context.protect_rtp(&packet) {
+                            Ok(protected) => protected,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "DTMF SRTP protect failed");
+                                continue;
+                            }
+                        },
+                        None => packet,
+                    }
+                };
+                if let Err(error) = socket.send_to(&outbound, peer).await {
+                    tracing::debug!(error = %error, %peer, "DTMF send failed");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut guard = state.lock().expect("DTMF state lock");
+            guard.sequence = sequence;
+            guard.timestamp = timestamp;
+        });
+        true
+    }
+
+    pub fn send_dtmf(&self, to_caller: bool, digit: DtmfDigit, duration_ms: u32) -> bool {
+        self.send_dtmf_at(0, to_caller, digit, duration_ms)
+    }
+
     pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
         self.streams
             .get(index)?
@@ -234,6 +426,7 @@ fn relay(
     mut destination: watch::Receiver<Option<SocketAddr>>,
     incoming_srtp: Arc<Mutex<Option<SrtpContext>>>,
     outgoing_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
@@ -285,14 +478,27 @@ fn relay(
                     None => packet.to_vec(),
                 }
             };
+            let media = {
+                let mut guard = transcoder.lock().expect("RTP transcoder lock");
+                match guard.as_mut() {
+                    Some(active) if !rtcp => match active.rewrite(&decrypted) {
+                        Ok(packet) => packet,
+                        Err(error) => {
+                            tracing::debug!(error = %error, %source, "RTP transcode failed");
+                            continue;
+                        }
+                    },
+                    _ => decrypted,
+                }
+            };
             let outbound = {
                 let mut guard = outgoing_srtp.lock().expect("outgoing SRTP lock");
                 match guard.as_mut() {
                     Some(context) => {
                         let result = if rtcp {
-                            context.protect_rtcp(&decrypted)
+                            context.protect_rtcp(&media)
                         } else {
-                            context.protect_rtp(&decrypted)
+                            context.protect_rtp(&media)
                         };
                         match result {
                             Ok(protected) => protected,
@@ -302,7 +508,7 @@ fn relay(
                             }
                         }
                     }
-                    None => decrypted,
+                    None => media,
                 }
             };
             if let Err(error) = outgoing.send_to(&outbound, destination).await {

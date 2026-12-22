@@ -64,6 +64,10 @@ advertise_ip = "127.0.0.1"
 # aors = ["trunk-aor"]
 # auths = ["auth-trunk"]
 # caller_id = "<sip:+15550000000@pbx.example>"
+# Preferred codecs for this endpoint, most preferred first (`ulaw`, `alaw`, `g722`, `opus`).
+# When set, calls to this endpoint advertise only these codecs and the relay
+# transcodes between this leg and the caller's codec.
+# codecs = ["ulaw", "opus"]
 #
 # [[aor]]
 # id = "trunk-aor"

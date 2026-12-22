@@ -18,7 +18,7 @@ use pbx_core::model::{
 };
 use pbx_core::registry::Registry;
 use pbx_core::Trunk;
-use pbx_media::sdp::SdpSession;
+use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
 use pbx_media::RtpRelay;
 use tracing::{debug, trace, warn};
@@ -28,6 +28,7 @@ use crate::message::{
     cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     StartLine, DEFAULT_EXPIRES,
 };
+use crate::negotiation::{self, StreamPlan};
 use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
 use crate::trunk::{TrunkLimitError, TrunkLimits};
 
@@ -71,6 +72,8 @@ struct CallLeg {
     peer_key: String,
     /// Forwarded INVITE for UAC legs, used to build branch CANCEL on fork loss
     invite_request: Option<SipMessage>,
+    /// Per-stream codec negotiation plan (empty when no endpoint preference applies)
+    codecs: Vec<StreamPlan>,
 }
 
 /// Dialog key: Call-ID + local tag (our tag for this leg)
@@ -311,6 +314,55 @@ impl SipHandler {
             .filter(|trunk| !trunk.targets.is_empty())
     }
 
+    /// Codec preference configured for the callee side of a call.
+    fn callee_codec_preference(&self, target: &str) -> Vec<pbx_media::codec::Codec> {
+        let Some(accounts) = &self.accounts else {
+            return Vec::new();
+        };
+        if let Some(endpoint) = accounts.endpoint_for_aor(target) {
+            return negotiation::endpoint_codecs(Some(&endpoint));
+        }
+        self.outbound_trunk(target)
+            .and_then(|trunk| accounts.endpoint(&trunk.endpoint))
+            .map(|endpoint| negotiation::endpoint_codecs(Some(&endpoint)))
+            .unwrap_or_default()
+    }
+
+    /// Configure relay transcoding and DTMF payload types from the callee
+    /// answer, returning the format overrides presented back to the caller.
+    fn apply_codec_plan(
+        &self,
+        call_id: &str,
+        plan: &[StreamPlan],
+        answer: &SdpSession,
+        relay: &RtpRelay,
+    ) -> Vec<Option<Vec<CodecFormat>>> {
+        for (index, stream) in plan.iter().enumerate() {
+            if !stream.transcodes() {
+                continue;
+            }
+            let Some(caller) = stream.caller else {
+                continue;
+            };
+            let Some(callee) = negotiation::chosen_from_answer(answer, index) else {
+                continue;
+            };
+            if let Err(error) = relay.set_codecs_at(index, Some(caller), Some(callee)) {
+                warn!(%call_id, stream = index, %error, "failed to configure RTP transcoding");
+                continue;
+            }
+            relay.set_dtmf_at(index, stream.caller_dtmf, stream.callee_dtmf);
+            debug!(
+                %call_id,
+                stream = index,
+                caller = %caller.codec,
+                callee = %callee.codec,
+                "negotiated media transcoding"
+            );
+        }
+        negotiation::answer_overrides(plan, answer)
+    }
+
     fn trunk_caller_id(&self, trunk: &Trunk) -> Option<String> {
         if let Some(caller_id) = &trunk.caller_id {
             return Some(caller_id.clone());
@@ -414,6 +466,11 @@ impl SipHandler {
             .dialogs
             .get(failed_key)
             .and_then(|leg| leg.relay.clone());
+        let codecs = self
+            .dialogs
+            .get(caller_key)
+            .map(|leg| leg.codecs.clone())
+            .unwrap_or_default();
         if let Some(relay) = &failed_relay {
             let is_sdp = fwd
                 .header("Content-Type")
@@ -427,11 +484,13 @@ impl SipHandler {
                     let crypto_overrides: Vec<Option<CryptoAttribute>> = (0..media_count)
                         .map(|index| relay.callee_crypto_at(index))
                         .collect();
+                    let format_overrides = negotiation::offer_overrides(&codecs);
                     if relay_addrs.len() == media_count {
-                        if let Some(rewritten) = session.rewrite_streams(
+                        if let Some(rewritten) = session.rewrite_streams_with_formats(
                             self.advertise_ip,
                             &relay_addrs,
                             &crypto_overrides,
+                            &format_overrides,
                         ) {
                             fwd.body = rewritten;
                             fwd.set_header("Content-Length", &fwd.body.len().to_string());
@@ -450,6 +509,7 @@ impl SipHandler {
                 relay: failed_relay,
                 peer_key: caller_key.to_string(),
                 invite_request: Some(fwd.clone()),
+                codecs,
             },
         );
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
@@ -672,6 +732,12 @@ impl SipHandler {
             if from_tag.as_deref() != caller_leg.dialog.remote_tag.as_deref() {
                 return out;
             }
+            let target = msg.request_uri().and_then(uri_user).unwrap_or_default();
+            let callee_preference = self.callee_codec_preference(&target);
+            let codecs = negotiation::plan_for_offer(&session, &callee_preference);
+            if let Some(mut leg) = self.dialogs.get_mut(&caller_key) {
+                leg.codecs = codecs.clone();
+            }
             let existing = caller_leg.relay.clone().or_else(|| {
                 callee_keys
                     .iter()
@@ -743,9 +809,13 @@ impl SipHandler {
                 };
                 crypto_overrides.push(override_attr);
             }
-            let Some(rewritten) =
-                session.rewrite_streams(self.advertise_ip, &relay_addrs, &crypto_overrides)
-            else {
+            let format_overrides = negotiation::offer_overrides(&codecs);
+            let Some(rewritten) = session.rewrite_streams_with_formats(
+                self.advertise_ip,
+                &relay_addrs,
+                &crypto_overrides,
+                &format_overrides,
+            ) else {
                 return out;
             };
             for endpoint in session.media_endpoints().unwrap_or_default() {
@@ -798,9 +868,20 @@ impl SipHandler {
             let crypto_overrides: Vec<Option<CryptoAttribute>> = (0..media_count)
                 .map(|index| relay.caller_crypto_at(index))
                 .collect();
-            let Some(rewritten) =
-                session.rewrite_streams(self.advertise_ip, &relay_addrs, &crypto_overrides)
-            else {
+            let mut plan = caller_leg.codecs.clone();
+            for (index, stream) in plan.iter_mut().enumerate() {
+                stream.callee_dtmf = negotiation::answered_dtmf_pt(&session, index);
+            }
+            if let Some(mut leg) = self.dialogs.get_mut(&caller_key) {
+                leg.codecs = plan.clone();
+            }
+            let format_overrides = self.apply_codec_plan(&call_id, &plan, &session, &relay);
+            let Some(rewritten) = session.rewrite_streams_with_formats(
+                self.advertise_ip,
+                &relay_addrs,
+                &crypto_overrides,
+                &format_overrides,
+            ) else {
                 return out;
             };
             for endpoint in session.media_endpoints().unwrap_or_default() {
@@ -1287,6 +1368,7 @@ impl SipHandler {
                 relay: None,
                 peer_key: first_callee_peer,
                 invite_request: None,
+                codecs: Vec::new(),
             },
         );
 
@@ -1315,6 +1397,7 @@ impl SipHandler {
                         relay: None,
                         peer_key: caller_key.clone(),
                         invite_request: Some(fwd.clone()),
+                        codecs: Vec::new(),
                     },
                 );
                 out.push(Outbound {
@@ -1343,6 +1426,7 @@ impl SipHandler {
                     relay: None,
                     peer_key: caller_key.clone(),
                     invite_request: Some(fwd.clone()),
+                    codecs: Vec::new(),
                 },
             );
             if trunk.targets.len() > 1 {
@@ -1585,6 +1669,7 @@ impl SipHandler {
                 relay: None,
                 peer_key: callee_key.clone(),
                 invite_request: None,
+                codecs: Vec::new(),
             },
         );
 
@@ -1607,6 +1692,7 @@ impl SipHandler {
                 relay: None,
                 peer_key: caller_key.clone(),
                 invite_request: None,
+                codecs: Vec::new(),
             },
         );
 
@@ -2113,6 +2199,7 @@ impl SipHandler {
                 relay: None,
                 peer_key: String::new(),
                 invite_request: None,
+                codecs: Vec::new(),
             },
         );
 
@@ -2253,8 +2340,10 @@ impl SipHandler {
         }]
     }
 
-    /// Handle SIP INFO for DTMF (RFC 4733).
-    /// Parses application/dtmf-relay body and emits DtmfReceived event.
+    /// Handle SIP INFO carrying DTMF (`application/dtmf-relay` / `application/dtmf`).
+    ///
+    /// When the opposite leg negotiated RFC 4733 telephone-events the digit is
+    /// injected as RTP and the INFO is consumed; otherwise INFO is forwarded.
     fn handle_info(
         &self,
         leg: &CallLeg,
@@ -2263,86 +2352,47 @@ impl SipHandler {
         call_id: &str,
         peer_leg: &CallLeg,
     ) -> Vec<Outbound> {
-        let mut out = Vec::new();
-
-        // Check Content-Type for application/dtmf-relay
         let content_type = msg.header("Content-Type").unwrap_or("");
-        if !content_type
-            .to_ascii_lowercase()
-            .contains("application/dtmf-relay")
-        {
-            debug!(call_id = %call_id, content_type = %content_type, "INFO with unsupported content type");
+        let Some(info) = crate::dtmf::parse_info_dtmf(content_type, &msg.body) else {
+            debug!(call_id = %call_id, content_type = %content_type, "INFO without parsable DTMF");
             let err = response_to(msg, 415, "Unsupported Media Type");
             return vec![Outbound {
                 bytes: err.into_bytes(),
                 addr: peer,
             }];
-        }
+        };
 
-        // Parse DTMF body (format: Signal=X\r\nDuration=Y\r\nVolume=Z\r\n)
-        let body_str = String::from_utf8_lossy(&msg.body);
-        let mut digit: Option<char> = None;
-        let mut duration_ms: Option<u16> = None;
-        let mut volume: Option<u8> = None;
+        let from_caller = leg.dialog.role == DialogRole::Uas;
+        let relay = leg.relay.clone().or_else(|| peer_leg.relay.clone());
+        let duration_ms = info.duration_ms.unwrap_or(160);
+        let bridged = relay
+            .map(|relay| relay.send_dtmf_at(0, !from_caller, info.digit, duration_ms))
+            .unwrap_or(false);
 
-        for line in body_str.lines() {
-            let line = line.trim();
-            if let Some((key, value)) = line.split_once('=') {
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "signal" => {
-                        if let Ok(d) = value.trim().parse::<u8>() {
-                            // DTMF signals: 0-9, 10=*, 11=#, 12=A, 13=B, 14=C, 15=D
-                            digit = match d {
-                                0..=9 => Some((b'0' + d) as char),
-                                10 => Some('*'),
-                                11 => Some('#'),
-                                12 => Some('A'),
-                                13 => Some('B'),
-                                14 => Some('C'),
-                                15 => Some('D'),
-                                _ => None,
-                            };
-                        }
-                    }
-                    "duration" => {
-                        if let Ok(d) = value.trim().parse::<u16>() {
-                            duration_ms = Some(d);
-                        }
-                    }
-                    "volume" => {
-                        if let Ok(v) = value.trim().parse::<u8>() {
-                            volume = Some(v);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.registry.send_event(Event::DtmfReceived {
+            call_id: call_id.to_string(),
+            digit: info.digit.as_char(),
+            duration_ms: info
+                .duration_ms
+                .map(|value| value.min(u16::MAX as u32) as u16),
+            volume: None,
+        });
+        debug!(
+            call_id = %call_id,
+            digit = %info.digit,
+            duration = ?info.duration_ms,
+            bridged,
+            "DTMF received"
+        );
 
-        if let Some(d) = digit {
-            // Emit DTMF event on the event bus
-            let event = Event::DtmfReceived {
-                call_id: call_id.to_string(),
-                digit: d,
-                duration_ms,
-                volume,
-            };
-            self.registry.send_event(event);
-            debug!(call_id = %call_id, digit = %d, duration = ?duration_ms, volume = ?volume, "DTMF received");
-        } else {
-            debug!(call_id = %call_id, "INFO with no valid Signal parameter");
-        }
-
-        // Respond with 200 OK
         let ok = dialog_response(msg, 200, "OK", &leg.dialog.local_tag);
-        out.push(Outbound {
+        let mut out = vec![Outbound {
             bytes: ok.into_bytes(),
             addr: peer,
-        });
-
-        // Forward INFO to the other leg
-        out.push(self.forward_request_to_peer(msg, peer_leg));
-
+        }];
+        if !bridged {
+            out.push(self.forward_request_to_peer(msg, peer_leg));
+        }
         out
     }
 

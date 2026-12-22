@@ -12,6 +12,62 @@ pub struct MediaEndpoint {
     pub crypto: Option<CryptoAttribute>,
 }
 
+/// A codec advertised by one `m=` line: payload type plus `a=rtpmap` parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecFormat {
+    pub payload_type: u8,
+    pub encoding: String,
+    pub clock_rate: u32,
+    pub channels: u16,
+    pub fmtp: Option<String>,
+}
+
+impl CodecFormat {
+    pub fn new(
+        payload_type: u8,
+        encoding: impl Into<String>,
+        clock_rate: u32,
+        channels: u16,
+    ) -> Self {
+        Self {
+            payload_type,
+            encoding: encoding.into(),
+            clock_rate,
+            channels,
+            fmtp: None,
+        }
+    }
+
+    pub fn with_fmtp(mut self, fmtp: impl Into<String>) -> Self {
+        self.fmtp = Some(fmtp.into());
+        self
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.payload_type >= 96
+    }
+
+    pub fn rtpmap_line(&self) -> String {
+        if self.channels > 1 {
+            format!(
+                "a=rtpmap:{} {}/{}/{}",
+                self.payload_type, self.encoding, self.clock_rate, self.channels
+            )
+        } else {
+            format!(
+                "a=rtpmap:{} {}/{}",
+                self.payload_type, self.encoding, self.clock_rate
+            )
+        }
+    }
+
+    pub fn fmtp_line(&self) -> Option<String> {
+        self.fmtp
+            .as_ref()
+            .map(|fmtp| format!("a=fmtp:{} {fmtp}", self.payload_type))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdpMedia {
     pub kind: String,
@@ -138,6 +194,22 @@ impl SdpSession {
         relay_addrs: &[SocketAddr],
         crypto_overrides: &[Option<CryptoAttribute>],
     ) -> Option<Vec<u8>> {
+        self.rewrite_streams_with_formats(advertise_ip, relay_addrs, crypto_overrides, &[])
+    }
+
+    /// Rewrite relay addresses, crypto attributes and, optionally, the payload
+    /// type list of individual media streams.
+    ///
+    /// A stream with a format override gets a fresh `m=` format list, its
+    /// original `a=rtpmap`/`a=fmtp` lines dropped, and an `a=rtpmap` line
+    /// emitted for every dynamic payload type in the override.
+    pub fn rewrite_streams_with_formats(
+        &self,
+        advertise_ip: IpAddr,
+        relay_addrs: &[SocketAddr],
+        crypto_overrides: &[Option<CryptoAttribute>],
+        format_overrides: &[Option<Vec<CodecFormat>>],
+    ) -> Option<Vec<u8>> {
         let family = if advertise_ip.is_ipv4() { "IP4" } else { "IP6" };
         let mut out: Vec<String> = Vec::new();
         let session_has_connection = self.session_connection.is_some();
@@ -155,12 +227,21 @@ impl SdpSession {
                 out.extend(media.lines.iter().cloned());
                 continue;
             };
+            let format_override = format_overrides.get(index).and_then(|value| value.as_ref());
+            let formats = match format_override {
+                Some(formats) => formats
+                    .iter()
+                    .map(|format| format.payload_type.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None => media.formats.join(" "),
+            };
             out.push(format!(
                 "m={} {} {} {}",
                 media.kind,
                 relay.port(),
                 media.protocol,
-                media.formats.join(" ")
+                formats
             ));
             if !session_has_connection && media.connection.is_none() {
                 out.push(format!("c=IN {family} {advertise_ip}"));
@@ -168,12 +249,18 @@ impl SdpSession {
             let override_attr = crypto_overrides.get(index).and_then(|value| value.as_ref());
             let mut crypto_written = false;
             for line in media.lines.iter().skip(1) {
+                let lower = line.trim().to_ascii_lowercase();
+                if format_override.is_some()
+                    && (lower.starts_with("a=rtpmap:") || lower.starts_with("a=fmtp:"))
+                {
+                    continue;
+                }
                 if line.starts_with("c=IN IP4 ") || line.starts_with("c=IN IP6 ") {
                     out.push(format!("c=IN {family} {advertise_ip}"));
-                } else if line.trim().to_ascii_lowercase().starts_with("a=rtcp:") {
+                } else if lower.starts_with("a=rtcp:") {
                     let rtcp_port = relay.port().wrapping_add(1);
                     out.push(format!("a=rtcp:{rtcp_port} IN {family} {advertise_ip}"));
-                } else if line.trim().to_ascii_lowercase().starts_with("a=crypto:") {
+                } else if lower.starts_with("a=crypto:") {
                     crypto_written = true;
                     if let Some(attr) = override_attr {
                         out.push(attr.to_line());
@@ -184,6 +271,16 @@ impl SdpSession {
                     out.push(line.clone());
                 }
             }
+            if let Some(formats) = format_override {
+                for format in formats.iter().filter(|format| format.is_dynamic()) {
+                    out.push(format.rtpmap_line());
+                }
+                for format in formats {
+                    if let Some(line) = format.fmtp_line() {
+                        out.push(line);
+                    }
+                }
+            }
             if !crypto_written {
                 if let Some(attr) = override_attr {
                     out.push(attr.to_line());
@@ -191,6 +288,51 @@ impl SdpSession {
             }
         }
         Some(out.join("\r\n").into_bytes())
+    }
+}
+
+impl SdpMedia {
+    /// Codecs advertised by this media section, in `m=` format order.
+    pub fn codec_formats(&self) -> Vec<CodecFormat> {
+        self.formats
+            .iter()
+            .filter_map(|format| {
+                let payload_type = format.parse::<u8>().ok()?;
+                if let Some(parsed) = self.rtpmap_for(payload_type) {
+                    return Some(parsed);
+                }
+                let codec = crate::codec::Codec::from_payload_type(payload_type)?;
+                Some(CodecFormat::new(
+                    payload_type,
+                    codec.encoding_name(),
+                    codec.rtp_clock_rate(),
+                    1,
+                ))
+            })
+            .collect()
+    }
+
+    fn rtpmap_for(&self, payload_type: u8) -> Option<CodecFormat> {
+        for line in &self.lines {
+            let Some(rest) = line.trim().strip_prefix("a=rtpmap:") else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let parsed_type = fields.next()?.parse::<u8>().ok()?;
+            if parsed_type != payload_type {
+                continue;
+            }
+            let encoding = fields.next()?;
+            let mut parts = encoding.split('/');
+            let name = parts.next()?.to_string();
+            let clock_rate = parts.next()?.parse().ok()?;
+            let channels = parts
+                .next()
+                .and_then(|channels| channels.parse().ok())
+                .unwrap_or(1);
+            return Some(CodecFormat::new(parsed_type, name, clock_rate, channels));
+        }
+        None
     }
 }
 
@@ -319,5 +461,44 @@ mod tests {
         assert!(text.contains("m=audio 41000 RTP/AVP 0"));
         assert!(text.contains("m=video 0 RTP/AVP 96"));
         assert_eq!(session.media_endpoints().map(|v| v.len()), Some(1));
+    }
+
+    #[test]
+    fn rewrites_formats_and_rtpmap_per_stream() {
+        let body = b"v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0 8\r\na=rtpmap:8 PCMA/8000\r\na=fmtp:8 mode=1\r\nm=video 5000 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n";
+        let session = SdpSession::parse(body).expect("SDP");
+        let relays = [
+            SocketAddr::from(([127, 0, 0, 1], 41000)),
+            SocketAddr::from(([127, 0, 0, 1], 42000)),
+        ];
+        let opus = CodecFormat::new(crate::codec::DEFAULT_OPUS_PAYLOAD_TYPE, "opus", 48_000, 2);
+        let rewritten = session
+            .rewrite_streams_with_formats(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                &relays,
+                &[None, None],
+                &[Some(vec![opus]), None],
+            )
+            .expect("rewrite");
+        let text = String::from_utf8(rewritten).expect("UTF-8");
+        assert!(text.contains("m=audio 41000 RTP/AVP 111"));
+        assert!(text.contains("a=rtpmap:111 opus/48000/2"));
+        assert!(!text.contains("a=rtpmap:8 PCMA/8000"));
+        assert!(!text.contains("a=fmtp:8"));
+        assert!(text.contains("m=video 42000 RTP/AVP 96"));
+        assert!(text.contains("a=rtpmap:96 VP8/90000"));
+    }
+
+    #[test]
+    fn reads_codec_formats_from_rtpmap_and_static_payloads() {
+        let body = b"v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0 9 111\r\na=rtpmap:111 opus/48000/2\r\n";
+        let session = SdpSession::parse(body).expect("SDP");
+        let formats = session.media[0].codec_formats();
+        assert_eq!(formats.len(), 3);
+        assert_eq!(formats[0], CodecFormat::new(0, "PCMU", 8_000, 1));
+        assert_eq!(formats[1], CodecFormat::new(9, "G722", 8_000, 1));
+        assert_eq!(formats[2], CodecFormat::new(111, "opus", 48_000, 2));
+        assert!(formats[2].is_dynamic());
+        assert_eq!(formats[2].rtpmap_line(), "a=rtpmap:111 opus/48000/2");
     }
 }

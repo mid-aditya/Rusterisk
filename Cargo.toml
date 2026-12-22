@@ -61,6 +61,7 @@ tonic = { version = "0.10", features = ["tls", "transport"] }
 
 # Audio
 opus = { version = "0.4.0" }
+oxideav-g722 = "0.0.8"
 hound = "3.5"
 symphonia = { version = "0.6", features = ["vorbis", "mp3", "flac", "wav", "aac", "isomp4"] }
 

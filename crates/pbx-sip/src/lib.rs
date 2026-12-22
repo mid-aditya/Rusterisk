@@ -2,9 +2,11 @@
 //! and a registrar/B2BUA-lite handler wired to `pbx-core`.
 
 pub mod digest;
+pub mod dtmf;
 pub mod error;
 pub mod handler;
 pub mod message;
+pub mod negotiation;
 pub mod security;
 pub mod tls;
 pub mod transaction;

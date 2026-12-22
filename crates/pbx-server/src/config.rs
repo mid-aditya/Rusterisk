@@ -250,6 +250,7 @@ mod tests {
             aors = ["trunk-aor"]
             auths = ["auth-trunk"]
             caller_id = "<sip:+15550000000@pbx.example>"
+            codecs = ["ulaw", "opus"]
 
             [[aor]]
             id = "trunk-aor"
@@ -276,6 +277,7 @@ mod tests {
         assert_eq!(config.aors.len(), 1);
         assert_eq!(config.identifies.len(), 1);
         assert_eq!(config.trunks.len(), 1);
+        assert_eq!(config.endpoints[0].codecs, vec!["ulaw", "opus"]);
         let trunk = &config.trunks[0];
         assert_eq!(trunk.id, "carrier");
         assert_eq!(trunk.targets.len(), 2);

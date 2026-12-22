@@ -70,7 +70,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Trunks (inbound/outbound, caller ID, failover, limits) | 🟡 Partial | `[[trunk]]` config with ordered `targets`, outbound dial `prefixes` (longest match), outbound `From`/`P-Asserted-Identity` caller ID, sequential failover to next target on error responses, inbound trunk identification via Identify (caller ID preserved), and per-trunk CPS (503 + Retry-After) and max-concurrent limits released on CANCEL/BYE/final error; outbound registration to carrier and DNS target resolution not yet |
 | SIP REGISTER & OPTIONS | 🟡 Partial | basic registrar, unregister, and OPTIONS work; multi-contact bindings with per-Contact `expires` (overrides `Expires`), Expires:0 per contact or all when no Contact, expired-contact eviction/sweep, and in-place refresh by Contact URI; digest auth (MD5/SHA-256/SHA-512-256, qop nonce + replay protection) and anti-hijack enforced when an `EndpointStore` is attached |
 | INVITE / ACK / BYE / CANCEL (B2BUA-lite) | 🟡 Partial | two-leg B2BUA forwards 100/180/183/200 back to caller and routes ACK/BYE/CANCEL/REFER/re-INVITE/UPDATE/PRACK/INFO; parallel forking across multi-contact registrar with branch CANCEL on 2xx/6xx; Record-Route/Route loose-routing cleanup, Max-Forwards decrement, 482/483 loop protection; UDP transaction layer absorbs duplicate requests and retransmits via Timers A/B/E/F/G/H/I/J; compact headers, display names, and multi-contact parsing are supported; digest auth on initial INVITE, anti-hijack checks (unexpected-source responses and in-dialog requests rejected), trunk outbound routing/failover caller ID and limits. Handler test baseline: 20/20 active green |
-| RTP relay + SDP rewriting between endpoints | 🟡 Partial | multi m-line SDP parser/rewriter (`SdpSession`) wired into B2BUA offer/answer/failover flow; `RtpRelay` binds one caller/callee socket pair per media stream with symmetric RTP source latching and STUN binding responder per stream; per-m-line `a=rtcp`/`a=crypto` rewriting with distinct per-stream SDES keys; RTCP SR/RR/BYE parse/encode and forwarding with protocol validation; codec negotiation/transcoding, RTCP stats generation/XR/NACK, and re-INVITE streams beyond the initial offer's stream count not yet |
+| RTP relay + SDP rewriting between endpoints | 🟡 Partial | multi m-line SDP parser/rewriter (`SdpSession`) wired into B2BUA offer/answer/failover flow; `RtpRelay` binds one caller/callee socket pair per media stream with symmetric RTP source latching and STUN binding responder per stream; per-m-line `a=rtcp`/`a=crypto` rewriting with distinct per-stream SDES keys; RTCP SR/RR/BYE parse/encode and forwarding with protocol validation; codec engine (G.711 µ-law/A-law, G.722, Opus) with per-stream RTP transcoding in the relay and `[[endpoint]] codecs` negotiation that rewrites `m=`/`a=rtpmap` per leg; RTCP stats generation/XR/NACK and re-INVITE streams beyond the initial offer's stream count not yet |
 | SRTP (SDES + DTLS-SRTP) | 🟡 Partial | AES-CM-128/HMAC-SHA1-80/32 and AEAD AES-128/256-GCM SRTP/SRTCP contexts with replay window and rollover handling; SDES `a=crypto` offer/answer rewriting uses a fresh callee-leg key and restores the caller key in the answer; DTLS-SRTP keying wrapper uses dimpl via `str0m-rust-crypto` (handshake + interoperable contexts tested); Wireshark capture verification not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
 | Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -79,7 +79,9 @@ Source of truth: the current repo contents, not the target roadmap.
 | REST / WS / gRPC / webhook API | 🟡 Partial | crate compiles, not wired into the server yet |
 | Fax T.38 UDPTL → T.30 | 🟡 Partial | transport + state machine + UDPTL→T.30 wiring exist (see tests S1–S7); image → PDF/TIFF not end-to-end yet |
 | Voicemail / AMI / ARI / BLF presence | 🔲 Roadmap | not started |
-| Full ICE, transcoding | 🔲 Roadmap | not started |
+| Codecs (PCMU / PCMA / G.722 / Opus) | 🟡 Partial | encode/decode plus `Transcoder`/`RtpTranscoder` and handler negotiation: `[[endpoint]] codecs` is advertised to that leg, the caller keeps its own codec, and the relay transcodes per stream (PCMU/PCMA/G.722/Opus, with timestamp-clock rescaling); G.722 uses the MIT `oxideav-g722` crate (bit-exact against the ITU-T G.191 conformance corpus); Opus is terminated as 48 kHz mono, video streams are not transcoded, and re-INVITE does not renegotiate |
+| DTMF (RFC 4733 / INFO / in-band) | 🟡 Partial | `telephone-event` is offered to the codec-rewritten leg and mirrored back to the caller with its own payload type; the relay rewrites telephone-event payload types between legs and can inject RFC 4733 bursts (`RtpRelay::send_dtmf_at`, SRTP-protected); INFO DTMF (`application/dtmf-relay` and `application/dtmf`) is parsed, raised as `DtmfReceived`, and converted to RTP when the peer negotiated telephone-event (otherwise INFO is forwarded); an in-band Goertzel detector (20 ms blocks, dominance/twist checks) is unit-tested but not yet wired to an IVR |
+| Full ICE | 🔲 Roadmap | not started |
 
 ✅ = used by the current binary · 🟡 = code exists & compiles, not fully integrated · 🔲 = not implemented
 
@@ -250,11 +252,16 @@ cargo test -p pbx-sip --test srtp_sdes
 cargo test -p pbx-sip --test sdp_multiline
 cargo test -p pbx-fax                          # internal unit tests (T.30, UDPTL, image)
 cargo test -p pbx-fax --test t38_reception     # T.38 → T.30 integration scenarios (S1–S7)
+cargo test -p pbx-media                        # codecs, DTMF, SDP/SRTP/STUN/TURN, RTP relay
+cargo test -p pbx-media --test codec_relay     # codec transcoding through the RTP relay
+cargo test -p pbx-media --test dtmf_relay      # RFC 4733 injection and payload-type rewrite
+cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + transcoding over SIP
+cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**190 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**232 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -262,11 +269,17 @@ UDP/TCP/TLS/WS/WSS listeners with hot-reloaded TLS certificates via
 `TransportHub`, the str0m WebRTC SFU offer/answer API plus `[webrtc]`
 server lifecycle, NAT rport/symmetric RTP/STUN plus minimal `[turn]`
 relay, SDES SRTP (`a=crypto`) per-leg key termination with DTLS-SRTP
-keying, and multi m-line SDP rewrite with per-stream RTP relays plus RTCP
-SR/RR/BYE framing/forwarding; suites live in `crates/pbx-sip/tests/` (`digest_auth.rs`,
+keying, multi m-line SDP rewrite with per-stream RTP relays plus RTCP
+SR/RR/BYE framing/forwarding, the codec engine (G.711 µ-law/A-law,
+G.722, Opus) with per-stream RTP transcoding driven by `[[endpoint]] codecs`
+negotiation, and DTMF handling (RFC 4733 telephone-events, INFO parsing and
+INFO→RTP bridging, in-band detection); suites live in
+`crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
-`ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`) and all 20 permanent SIP
-handler scenarios are active green.
+`ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
+`codec_negotiation.rs`, `dtmf_bridge.rs`),
+`crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs`, and all 20
+permanent SIP handler scenarios are active green.
 
 The scenarios in `crates/pbx-fax/tests/t38_reception.rs` cover: HDLC roundtrip,
 DIS→DCS + modulation negotiation, TCF→CFR / EOP→MCF / DCN→Idle, multi-page MPS,
