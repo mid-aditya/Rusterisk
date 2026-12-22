@@ -11,6 +11,7 @@ pub mod codec;
 pub mod dtmf;
 pub mod jitter;
 pub mod playback;
+pub mod recording;
 pub mod rtcp;
 pub mod sdp;
 pub mod srtp;
@@ -22,6 +23,7 @@ use codec::{CodecError, PayloadCodec, PcmEncoder, Resampler, RtpTranscoder};
 use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
 use jitter::{JitterBuffer, JitterConfig, JitterEvent};
 use playback::PlaybackSource;
+use recording::{Direction, RecordingSlot};
 use srtp::{CryptoAttribute, SrtpContext, SrtpError};
 
 #[derive(Default)]
@@ -54,6 +56,7 @@ struct RelayStream {
     callee_jitter: Arc<Mutex<Option<JitterBuffer>>>,
     caller_playout: Mutex<Option<JoinHandle<()>>>,
     callee_playout: Mutex<Option<JoinHandle<()>>>,
+    recording: Arc<Mutex<Option<RecordingSlot>>>,
 }
 
 pub struct RtpRelay {
@@ -78,6 +81,30 @@ impl PlaybackHandle {
     }
 }
 
+/// Handle to a running call recording; [`RecordingHandle::stop`] finalises the
+/// WAV file (the relay also finalises it if the stream is dropped).
+pub struct RecordingHandle {
+    slot: Arc<Mutex<Option<RecordingSlot>>>,
+}
+
+impl RecordingHandle {
+    pub fn stop(&self) {
+        let mut guard = self.slot.lock().expect("recording lock");
+        if let Some(slot) = guard.take() {
+            if let Err(error) = slot.finish() {
+                tracing::warn!(error = %error, "failed to finalise recording");
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.slot
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+}
+
 impl RtpRelay {
     pub async fn bind(bind_ip: IpAddr) -> std::io::Result<Self> {
         Self::bind_streams(bind_ip, 1).await
@@ -99,6 +126,7 @@ impl RtpRelay {
             let callee_transcoder = Arc::new(Mutex::new(None));
             let caller_jitter = Arc::new(Mutex::new(None));
             let callee_jitter = Arc::new(Mutex::new(None));
+            let recording = Arc::new(Mutex::new(None));
 
             let caller_task = relay(
                 caller_socket.clone(),
@@ -110,6 +138,8 @@ impl RtpRelay {
                 callee_tx_srtp.clone(),
                 caller_transcoder.clone(),
                 caller_jitter.clone(),
+                recording.clone(),
+                Direction::Caller,
             );
             let callee_task = relay(
                 callee_socket.clone(),
@@ -121,6 +151,8 @@ impl RtpRelay {
                 caller_tx_srtp.clone(),
                 callee_transcoder.clone(),
                 callee_jitter.clone(),
+                recording.clone(),
+                Direction::Callee,
             );
 
             streams.push(RelayStream {
@@ -146,6 +178,7 @@ impl RtpRelay {
                 callee_jitter,
                 caller_playout: Mutex::new(None),
                 callee_playout: Mutex::new(None),
+                recording,
             });
         }
         Ok(Self { streams })
@@ -517,6 +550,43 @@ impl RtpRelay {
         self.play_at(0, to_caller, source, payload)
     }
 
+    /// Start recording both legs of a stream into `path`.
+    ///
+    /// `caller`/`callee` are the payload types negotiated for each leg; media
+    /// payloads are decoded to 8 kHz and written as mono (mixed) or stereo
+    /// (caller left, callee right). Returns `None` when the stream is unknown
+    /// or the file cannot be created.
+    pub fn record_at(
+        &self,
+        index: usize,
+        path: impl AsRef<std::path::Path>,
+        mode: recording::RecordingMode,
+        caller: PayloadCodec,
+        callee: PayloadCodec,
+    ) -> Option<RecordingHandle> {
+        let stream = self.streams.get(index)?;
+        let slot = RecordingSlot::create(path, mode, caller, callee).ok()?;
+        let mut guard = stream.recording.lock().expect("recording lock");
+        if let Some(previous) = guard.take() {
+            let _ = previous.finish();
+        }
+        *guard = Some(slot);
+        drop(guard);
+        Some(RecordingHandle {
+            slot: stream.recording.clone(),
+        })
+    }
+
+    pub fn record(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        mode: recording::RecordingMode,
+        caller: PayloadCodec,
+        callee: PayloadCodec,
+    ) -> Option<RecordingHandle> {
+        self.record_at(0, path, mode, caller, callee)
+    }
+
     pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
         self.streams
             .get(index)?
@@ -611,6 +681,11 @@ impl Drop for RtpRelay {
             {
                 task.abort();
             }
+            if let Some(slot) = stream.recording.lock().expect("recording lock").take() {
+                if let Err(error) = slot.finish() {
+                    tracing::warn!(error = %error, "failed to finalise recording");
+                }
+            }
         }
     }
 }
@@ -629,6 +704,8 @@ fn relay(
     outgoing_srtp: Arc<Mutex<Option<SrtpContext>>>,
     transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
     jitter: Arc<Mutex<Option<JitterBuffer>>>,
+    recording: Arc<Mutex<Option<RecordingSlot>>>,
+    direction: Direction,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
@@ -680,6 +757,14 @@ fn relay(
                     None => packet.to_vec(),
                 }
             };
+            if !rtcp && looks_like_rtp(&decrypted) {
+                let mut guard = recording.lock().expect("recording lock");
+                if let Some(slot) = guard.as_mut() {
+                    if let Err(error) = slot.push(direction, &decrypted) {
+                        tracing::debug!(error = %error, "recording push failed");
+                    }
+                }
+            }
             if !rtcp && looks_like_rtp(&decrypted) {
                 let mut guard = jitter.lock().expect("RTP jitter lock");
                 if let Some(buffer) = guard.as_mut() {

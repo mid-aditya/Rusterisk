@@ -520,6 +520,75 @@ impl PcmEncoder {
     }
 }
 
+/// Decodes codec payloads to 8 kHz PCM for recording and analysis.
+pub struct PcmDecoder {
+    codec: Codec,
+    opus: Option<OpusState>,
+    g722: Option<G722Decoder>,
+    resampler: Option<Resampler>,
+}
+
+impl PcmDecoder {
+    pub fn new(codec: Codec) -> Result<Self, CodecError> {
+        Ok(Self {
+            codec,
+            opus: (codec == Codec::Opus).then(OpusState::new).transpose()?,
+            g722: (codec == Codec::G722).then(|| G722Decoder::new(oxideav_g722::Mode::Mode1)),
+            resampler: (codec.pcm_sample_rate() != 8_000)
+                .then(|| Resampler::new(codec.pcm_sample_rate(), 8_000)),
+        })
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    pub fn decode_8k(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
+        let mut pcm = Vec::new();
+        match self.codec {
+            Codec::Pcmu => pcm.extend(payload.iter().map(|&byte| mulaw_decode(byte))),
+            Codec::Pcma => pcm.extend(payload.iter().map(|&byte| alaw_decode(byte))),
+            Codec::G722 => {
+                let decoder = self
+                    .g722
+                    .as_mut()
+                    .ok_or(CodecError::UnsupportedCodec("G722"))?;
+                pcm.extend_from_slice(&decoder.decode_pcm16(payload));
+            }
+            Codec::Opus => {
+                let opus = self
+                    .opus
+                    .as_mut()
+                    .ok_or(CodecError::UnsupportedCodec("opus"))?;
+                opus.decode(payload, &mut pcm)?;
+            }
+        }
+        if let Some(resampler) = self.resampler.as_mut() {
+            let mut resampled = Vec::new();
+            resampler.process(&pcm, &mut resampled);
+            Ok(resampled)
+        } else {
+            Ok(pcm)
+        }
+    }
+}
+
+/// RTP payload of a packet, with padding and header extensions stripped.
+pub fn rtp_payload(packet: &[u8]) -> Result<&[u8], CodecError> {
+    let header_len = rtp_header_len(packet)?;
+    let mut end = packet.len();
+    if packet[0] & 0x20 != 0 {
+        let pad = *packet
+            .last()
+            .ok_or(CodecError::Rtp("missing padding length"))? as usize;
+        if pad == 0 || pad > end - header_len {
+            return Err(CodecError::Rtp("invalid RTP padding"));
+        }
+        end -= pad;
+    }
+    Ok(&packet[header_len..end])
+}
+
 /// Maps RTP timestamps between two clock rates.
 struct RtpTimestampMapper {
     from_rate: u32,
