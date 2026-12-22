@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -7,6 +8,7 @@ use tokio::task::JoinHandle;
 
 pub mod codec;
 pub mod dtmf;
+pub mod jitter;
 pub mod rtcp;
 pub mod sdp;
 pub mod srtp;
@@ -16,6 +18,7 @@ pub mod webrtc;
 
 use codec::{CodecError, PayloadCodec, RtpTranscoder};
 use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
+use jitter::{JitterBuffer, JitterConfig, JitterEvent};
 use srtp::{CryptoAttribute, SrtpContext, SrtpError};
 
 #[derive(Default)]
@@ -44,6 +47,10 @@ struct RelayStream {
     callee_dtmf: Mutex<Option<u8>>,
     caller_dtmf_state: Arc<Mutex<DtmfSenderState>>,
     callee_dtmf_state: Arc<Mutex<DtmfSenderState>>,
+    caller_jitter: Arc<Mutex<Option<JitterBuffer>>>,
+    callee_jitter: Arc<Mutex<Option<JitterBuffer>>>,
+    caller_playout: Mutex<Option<JoinHandle<()>>>,
+    callee_playout: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub struct RtpRelay {
@@ -69,6 +76,8 @@ impl RtpRelay {
             let callee_tx_srtp = Arc::new(Mutex::new(None));
             let caller_transcoder = Arc::new(Mutex::new(None));
             let callee_transcoder = Arc::new(Mutex::new(None));
+            let caller_jitter = Arc::new(Mutex::new(None));
+            let callee_jitter = Arc::new(Mutex::new(None));
 
             let caller_task = relay(
                 caller_socket.clone(),
@@ -79,6 +88,7 @@ impl RtpRelay {
                 caller_rx_srtp.clone(),
                 callee_tx_srtp.clone(),
                 caller_transcoder.clone(),
+                caller_jitter.clone(),
             );
             let callee_task = relay(
                 callee_socket.clone(),
@@ -89,6 +99,7 @@ impl RtpRelay {
                 callee_rx_srtp.clone(),
                 caller_tx_srtp.clone(),
                 callee_transcoder.clone(),
+                callee_jitter.clone(),
             );
 
             streams.push(RelayStream {
@@ -110,6 +121,10 @@ impl RtpRelay {
                 callee_dtmf: Mutex::new(None),
                 caller_dtmf_state: Arc::new(Mutex::new(DtmfSenderState::default())),
                 callee_dtmf_state: Arc::new(Mutex::new(DtmfSenderState::default())),
+                caller_jitter,
+                callee_jitter,
+                caller_playout: Mutex::new(None),
+                callee_playout: Mutex::new(None),
             });
         }
         Ok(Self { streams })
@@ -403,6 +418,52 @@ impl RtpRelay {
     pub fn callee_crypto(&self) -> Option<CryptoAttribute> {
         self.callee_crypto_at(0)
     }
+
+    /// Enable adaptive jitter buffering on both directions of a stream.
+    ///
+    /// RTP is then released by a `packet_ms` playout task in sequence order;
+    /// gaps are concealed through the active transcoder. RTCP keeps flowing
+    /// immediately and nothing is buffered while jitter is disabled.
+    pub fn set_jitter_at(&self, index: usize, config: JitterConfig) -> bool {
+        let Some(stream) = self.streams.get(index) else {
+            return false;
+        };
+        *stream.caller_jitter.lock().expect("caller jitter lock") = Some(JitterBuffer::new(config));
+        *stream.callee_jitter.lock().expect("callee jitter lock") = Some(JitterBuffer::new(config));
+        if let Some(slot) = stream
+            .caller_playout
+            .lock()
+            .expect("caller playout lock")
+            .as_mut()
+        {
+            if !slot.is_finished() {
+                return true;
+            }
+        }
+        let caller = playout(
+            stream.caller_jitter.clone(),
+            stream.caller_transcoder.clone(),
+            stream.callee_tx_srtp.clone(),
+            stream.callee.clone(),
+            stream.callee_peer.subscribe(),
+            config,
+        );
+        let callee = playout(
+            stream.callee_jitter.clone(),
+            stream.callee_transcoder.clone(),
+            stream.caller_tx_srtp.clone(),
+            stream.caller.clone(),
+            stream.caller_peer.subscribe(),
+            config,
+        );
+        *stream.caller_playout.lock().expect("caller playout lock") = Some(caller);
+        *stream.callee_playout.lock().expect("callee playout lock") = Some(callee);
+        true
+    }
+
+    pub fn set_jitter(&self, config: JitterConfig) -> bool {
+        self.set_jitter_at(0, config)
+    }
 }
 
 impl Drop for RtpRelay {
@@ -410,6 +471,22 @@ impl Drop for RtpRelay {
         for stream in &self.streams {
             stream.caller_task.abort();
             stream.callee_task.abort();
+            if let Some(task) = stream
+                .caller_playout
+                .lock()
+                .expect("caller playout lock")
+                .as_ref()
+            {
+                task.abort();
+            }
+            if let Some(task) = stream
+                .callee_playout
+                .lock()
+                .expect("callee playout lock")
+                .as_ref()
+            {
+                task.abort();
+            }
         }
     }
 }
@@ -427,6 +504,7 @@ fn relay(
     incoming_srtp: Arc<Mutex<Option<SrtpContext>>>,
     outgoing_srtp: Arc<Mutex<Option<SrtpContext>>>,
     transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
+    jitter: Arc<Mutex<Option<JitterBuffer>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
@@ -478,6 +556,20 @@ fn relay(
                     None => packet.to_vec(),
                 }
             };
+            if !rtcp && looks_like_rtp(&decrypted) {
+                let mut guard = jitter.lock().expect("RTP jitter lock");
+                if let Some(buffer) = guard.as_mut() {
+                    let sequence = u16::from_be_bytes([decrypted[2], decrypted[3]]);
+                    let timestamp = u32::from_be_bytes([
+                        decrypted[4],
+                        decrypted[5],
+                        decrypted[6],
+                        decrypted[7],
+                    ]);
+                    buffer.push(sequence, timestamp, decrypted, Instant::now());
+                    continue;
+                }
+            }
             let media = {
                 let mut guard = transcoder.lock().expect("RTP transcoder lock");
                 match guard.as_mut() {
@@ -513,6 +605,101 @@ fn relay(
             };
             if let Err(error) = outgoing.send_to(&outbound, destination).await {
                 tracing::debug!(error = %error, %destination, "RTP relay send failed");
+            }
+        }
+    })
+}
+
+fn playout(
+    jitter: Arc<Mutex<Option<JitterBuffer>>>,
+    transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
+    outgoing_srtp: Arc<Mutex<Option<SrtpContext>>>,
+    socket: Arc<UdpSocket>,
+    mut destination: watch::Receiver<Option<SocketAddr>>,
+    config: JitterConfig,
+) -> JoinHandle<()> {
+    let packet_ms = config.packet_ms.max(1) as u64;
+    let samples_per_packet = config.clock_rate * config.packet_ms.max(1) / 1_000;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(packet_ms));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_timestamp: Option<u32> = None;
+        let mut last_ssrc: Option<u32> = None;
+        loop {
+            interval.tick().await;
+            let events = {
+                let mut guard = jitter.lock().expect("RTP jitter lock");
+                match guard.as_mut() {
+                    Some(buffer) => buffer.pop_due(Instant::now(), 8),
+                    None => continue,
+                }
+            };
+            if events.is_empty() {
+                continue;
+            }
+            let Some(peer) = *destination.borrow_and_update() else {
+                continue;
+            };
+            for event in events {
+                let packet = match event {
+                    JitterEvent::Packet(packet) => {
+                        if packet.payload.len() >= 12 {
+                            last_timestamp = Some(u32::from_be_bytes([
+                                packet.payload[4],
+                                packet.payload[5],
+                                packet.payload[6],
+                                packet.payload[7],
+                            ]));
+                            last_ssrc = Some(u32::from_be_bytes([
+                                packet.payload[8],
+                                packet.payload[9],
+                                packet.payload[10],
+                                packet.payload[11],
+                            ]));
+                        }
+                        let mut guard = transcoder.lock().expect("RTP transcoder lock");
+                        match guard.as_mut() {
+                            Some(active) => match active.rewrite(&packet.payload) {
+                                Ok(packet) => packet,
+                                Err(error) => {
+                                    tracing::debug!(error = %error, "RTP transcode failed");
+                                    continue;
+                                }
+                            },
+                            None => packet.payload,
+                        }
+                    }
+                    JitterEvent::Lost { sequence } => {
+                        let (Some(timestamp), Some(ssrc)) = (last_timestamp, last_ssrc) else {
+                            continue;
+                        };
+                        let timestamp = timestamp.wrapping_add(samples_per_packet);
+                        let mut guard = transcoder.lock().expect("RTP transcoder lock");
+                        match guard
+                            .as_mut()
+                            .and_then(|active| active.conceal(sequence, timestamp, ssrc))
+                        {
+                            Some(packet) => packet,
+                            None => continue,
+                        }
+                    }
+                };
+                let outbound = {
+                    let mut guard = outgoing_srtp.lock().expect("outgoing SRTP lock");
+                    match guard.as_mut() {
+                        Some(context) => match context.protect_rtp(&packet) {
+                            Ok(protected) => protected,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "SRTP protect failed");
+                                continue;
+                            }
+                        },
+                        None => packet,
+                    }
+                };
+                if let Err(error) = socket.send_to(&outbound, peer).await {
+                    tracing::debug!(error = %error, %peer, "RTP playout send failed");
+                }
             }
         }
     })

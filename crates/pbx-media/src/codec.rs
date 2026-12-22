@@ -341,6 +341,7 @@ pub struct Transcoder {
     g722_decoder: Option<G722Decoder>,
     pcm: Vec<i16>,
     resampled: Vec<i16>,
+    last_pcm: Vec<i16>,
 }
 
 impl Transcoder {
@@ -360,6 +361,7 @@ impl Transcoder {
                 .then(|| G722Decoder::new(oxideav_g722::Mode::Mode1)),
             pcm: Vec::new(),
             resampled: Vec::new(),
+            last_pcm: Vec::new(),
         })
     }
 
@@ -368,17 +370,51 @@ impl Transcoder {
         let mut pcm = std::mem::take(&mut self.pcm);
         pcm.clear();
         self.decode(payload, &mut pcm)?;
+        self.last_pcm.clear();
+        self.last_pcm.extend_from_slice(&pcm);
+        let out = self.encode_frame(&pcm);
+        self.pcm = pcm;
+        out
+    }
+
+    /// Build a replacement payload for a lost inbound packet (packet loss
+    /// concealment).
+    ///
+    /// Opus uses the codec's native concealment; G.711/G.722 repeat the last
+    /// decoded frame with 0.6 gain, or emit silence before the first packet.
+    pub fn conceal(&mut self) -> Result<Vec<u8>, CodecError> {
+        let mut pcm = Vec::new();
+        if self.from == Codec::Opus {
+            let opus = self
+                .opus
+                .as_mut()
+                .ok_or(CodecError::UnsupportedCodec("opus"))?;
+            opus.decode(&[], &mut pcm)?;
+        } else if self.last_pcm.is_empty() {
+            pcm.resize(self.from.samples_per_frame(), 0);
+        } else {
+            pcm.extend(
+                self.last_pcm
+                    .iter()
+                    .map(|&sample| (sample as f64 * 0.6) as i16),
+            );
+        }
+        self.last_pcm.clear();
+        self.last_pcm.extend_from_slice(&pcm);
+        self.encode_frame(&pcm)
+    }
+
+    fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
         let mut out = Vec::new();
         if self.from.pcm_sample_rate() == self.to.pcm_sample_rate() {
-            self.encode(&pcm, &mut out)?;
+            self.encode(pcm, &mut out)?;
         } else {
             let mut resampled = std::mem::take(&mut self.resampled);
             resampled.clear();
-            self.resampler.process(&pcm, &mut resampled);
+            self.resampler.process(pcm, &mut resampled);
             self.encode(&resampled, &mut out)?;
             self.resampled = resampled;
         }
-        self.pcm = pcm;
         Ok(out)
     }
 
@@ -508,6 +544,27 @@ impl RtpTranscoder {
             (Some(inbound), Some(outbound)) if inbound != outbound => Some((inbound, outbound)),
             _ => None,
         };
+    }
+
+    /// Build a concealment packet for a lost inbound packet.
+    ///
+    /// Returns `None` when the legs share a codec (nothing is decoded, so there
+    /// is no codec state to conceal with).
+    pub fn conceal(&mut self, sequence: u16, timestamp: u32, ssrc: u32) -> Option<Vec<u8>> {
+        let transcoder = self.transcoder.as_mut()?;
+        let payload = transcoder.conceal().ok()?;
+        if payload.is_empty() {
+            return None;
+        }
+        let timestamp = self.timestamps.map(timestamp);
+        let mut packet = Vec::with_capacity(12 + payload.len());
+        packet.push(0x80);
+        packet.push(self.outbound.payload_type & 0x7F);
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&payload);
+        Some(packet)
     }
 
     /// Rewrite payload type, timestamp clock and payload of one RTP packet.
@@ -803,5 +860,88 @@ mod tests {
         )
         .expect("transcoder");
         assert!(transcoder.rewrite(&[0x80, 0x00, 0x01]).is_err());
+    }
+
+    fn rms(samples: &[i16]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let energy: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (energy / samples.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn conceal_repeats_last_g711_frame_with_decay() {
+        let input = tone(160, 8_000, 500.0, 9_000.0);
+        let pcmu: Vec<u8> = input.iter().map(|&sample| mulaw_encode(sample)).collect();
+        let mut transcoder = Transcoder::new(Codec::Pcmu, Codec::Pcma).expect("pcmu->pcma");
+        let encoded = transcoder.transcode(&pcmu).expect("transcode");
+        let concealed = transcoder.conceal().expect("conceal");
+        assert_eq!(concealed.len(), encoded.len());
+        let decoded: Vec<i16> = concealed.iter().map(|&byte| alaw_decode(byte)).collect();
+        let reference: Vec<i16> = encoded.iter().map(|&byte| alaw_decode(byte)).collect();
+        let ratio = rms(&decoded) / rms(&reference);
+        assert!((ratio - 0.6).abs() < 0.1, "decay ratio {ratio}");
+    }
+
+    #[test]
+    fn conceal_before_any_packet_emits_silence() {
+        let mut transcoder = Transcoder::new(Codec::Pcmu, Codec::Pcma).expect("pcmu->pcma");
+        let concealed = transcoder.conceal().expect("conceal");
+        assert_eq!(concealed.len(), 160);
+        assert!(concealed.iter().all(|&byte| alaw_decode(byte).abs() <= 8));
+    }
+
+    #[test]
+    fn conceal_uses_opus_plc_and_produces_decodable_payload() {
+        let input = tone(480, 8_000, 600.0, 9_000.0);
+        let pcmu: Vec<u8> = input.iter().map(|&sample| mulaw_encode(sample)).collect();
+        let mut transcoder = Transcoder::new(Codec::Pcmu, Codec::Opus).expect("pcmu->opus");
+        for frame in pcmu.chunks(160) {
+            transcoder.transcode(frame).expect("transcode");
+        }
+        let payload = transcoder.conceal().expect("conceal");
+        assert!(!payload.is_empty());
+        let mut state = OpusState::new().expect("opus state");
+        let mut pcm = Vec::new();
+        state.decode(&payload, &mut pcm).expect("decode PLC");
+        assert_eq!(pcm.len(), OPUS_FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn rtp_conceal_builds_header_for_lost_packet() {
+        let input = tone(160, 8_000, 600.0, 9_000.0);
+        let pcmu: Vec<u8> = input.iter().map(|&sample| mulaw_encode(sample)).collect();
+        let mut transcoder = RtpTranscoder::new(
+            PayloadCodec::new(Codec::Pcmu, 0),
+            PayloadCodec::new(Codec::Opus, DEFAULT_OPUS_PAYLOAD_TYPE),
+        )
+        .expect("transcoder");
+        transcoder
+            .rewrite(&rtp_packet(0, 1, 160, &pcmu))
+            .expect("rewrite");
+        let packet = transcoder.conceal(7, 480, 0x1122_3344).expect("conceal");
+        assert_eq!(packet[1] & 0x7F, DEFAULT_OPUS_PAYLOAD_TYPE);
+        assert_eq!(&packet[2..4], &7u16.to_be_bytes());
+        assert_eq!(
+            u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+            2_080,
+            "concealment timestamps follow the outbound clock"
+        );
+        assert_eq!(
+            u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]),
+            0x1122_3344
+        );
+        assert!(packet.len() > 12);
+    }
+
+    #[test]
+    fn rtp_conceal_requires_transcoding() {
+        let mut transcoder = RtpTranscoder::new(
+            PayloadCodec::new(Codec::Pcmu, 0),
+            PayloadCodec::new(Codec::Pcmu, 0),
+        )
+        .expect("transcoder");
+        assert!(transcoder.conceal(1, 160, 7).is_none());
     }
 }
