@@ -16,6 +16,8 @@ pub struct Config {
     pub turn: TurnConfig,
     #[serde(default)]
     pub dialplan: DialplanConfig,
+    #[serde(default)]
+    pub router: RouterConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -189,6 +191,27 @@ impl Default for DialplanConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RouterConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_router_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_router_timeout_ms() -> u64 {
+    2_000
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            timeout_ms: default_router_timeout_ms(),
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -223,6 +246,7 @@ impl Default for Config {
             webrtc: WebRtcConfig::default(),
             turn: TurnConfig::default(),
             dialplan: DialplanConfig::default(),
+            router: RouterConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -259,6 +283,8 @@ mod tests {
         assert_eq!(config.dialplan.default_context, "default");
         assert!(config.dialplan.sound_dir.is_none());
         assert!(config.dialplan.recordings_dir.is_none());
+        assert!(config.router.url.is_none());
+        assert_eq!(config.router.timeout_ms, 2_000);
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -420,5 +446,23 @@ mod tests {
             config.dialplan.recordings_dir.as_deref(),
             Some("recordings")
         );
+    }
+
+    #[test]
+    fn router_webhook_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [router]
+            url = "http://127.0.0.1:9000/route"
+            timeout_ms = 750
+        "#;
+        let config: Config = toml::from_str(text).expect("router config parses");
+        assert_eq!(
+            config.router.url.as_deref(),
+            Some("http://127.0.0.1:9000/route")
+        );
+        assert_eq!(config.router.timeout_ms, 750);
     }
 }

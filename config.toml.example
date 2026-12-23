@@ -68,6 +68,16 @@ advertise_ip = "127.0.0.1"
 # same => n,Playback(welcome)
 # same => n,Hangup()
 
+[router]
+# Optional HTTP routing webhook consulted for initial INVITEs before the dialplan.
+# POST JSON {"call_id","from","to","context"}; respond with an action object:
+#   {"action":"dial","destination":"bob"}
+#   {"action":"playback","files":["welcome"]}
+#   {"action":"hangup","code":486,"reason":"Busy Here"}
+#   {"action":"continue"} / 204 to fall back to the dialplan
+# url = "http://127.0.0.1:9000/route"
+# timeout_ms = 2000
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

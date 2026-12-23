@@ -11,7 +11,7 @@ use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{
     DialplanOptions, InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub,
-    TransportHubConfig,
+    TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
 mod config;
@@ -180,6 +180,18 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         });
     if let Some(dialplan) = dialplan {
         handler_builder = handler_builder.with_dialplan(dialplan);
+    }
+    if let Some(url) = &config.router.url {
+        let router = WebhookRouter::new(
+            WebhookRouterConfig::new(url.clone())
+                .with_timeout(Duration::from_millis(config.router.timeout_ms)),
+        )?;
+        info!(
+            url = %url,
+            timeout_ms = config.router.timeout_ms,
+            "routing webhook enabled"
+        );
+        handler_builder = handler_builder.with_webhook_router(router);
     }
     let handler = Arc::new(handler_builder);
 

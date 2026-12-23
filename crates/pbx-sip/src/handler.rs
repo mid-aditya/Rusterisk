@@ -33,6 +33,7 @@ use crate::message::{
     StartLine, DEFAULT_EXPIRES,
 };
 use crate::negotiation::{self, StreamPlan};
+use crate::router::{RouteWebhookRequest, RouteWebhookResponse, WebhookRouter};
 use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
 use crate::trunk::{TrunkLimitError, TrunkLimits};
 
@@ -94,8 +95,80 @@ enum DialplanRoute {
     },
     Reject {
         code: u16,
-        reason: &'static str,
+        reason: String,
     },
+}
+
+enum WebhookPrecheck {
+    NotApplicable,
+    Denied(Vec<Outbound>),
+    Proceed {
+        call_id: String,
+        route: Option<DialplanRoute>,
+    },
+}
+
+fn default_reason(code: u16) -> &'static str {
+    match code {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        480 => "Temporarily Unavailable",
+        486 => "Busy Here",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn webhook_hangup_route(
+    code: Option<u16>,
+    reason: Option<String>,
+    cause: Option<u16>,
+) -> DialplanRoute {
+    if let Some(code) = code.filter(|code| (300..700).contains(code)) {
+        let reason = reason
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| default_reason(code).to_string());
+        return DialplanRoute::Reject { code, reason };
+    }
+    let (code, reason) = match cause {
+        Some(17) => (486, "Busy Here"),
+        Some(18) | Some(19) => (480, "Temporarily Unavailable"),
+        Some(21) => (403, "Forbidden"),
+        _ => (404, "Not Found"),
+    };
+    DialplanRoute::Reject {
+        code,
+        reason: reason.to_string(),
+    }
+}
+
+fn webhook_response_route(response: RouteWebhookResponse) -> Option<DialplanRoute> {
+    match response {
+        RouteWebhookResponse::Dial {
+            destination,
+            record,
+        } => {
+            if destination.trim().is_empty() {
+                None
+            } else {
+                Some(DialplanRoute::Dial {
+                    destination,
+                    record,
+                })
+            }
+        }
+        RouteWebhookResponse::Playback { files, record } => Some(DialplanRoute::Local {
+            playback: files,
+            record,
+        }),
+        RouteWebhookResponse::Hangup {
+            code,
+            reason,
+            cause,
+        } => Some(webhook_hangup_route(code, reason, cause)),
+        RouteWebhookResponse::Dialplan | RouteWebhookResponse::Continue => None,
+    }
 }
 
 fn classify_flow(flow: &CallFlow) -> DialplanRoute {
@@ -114,14 +187,14 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
         if destination.is_empty() {
             return DialplanRoute::Reject {
                 code: 404,
-                reason: "Not Found",
+                reason: "Not Found".to_string(),
             };
         }
         let technology = technology.to_ascii_uppercase();
         if technology != "SIP" && technology != "PJSIP" {
             return DialplanRoute::Reject {
                 code: 503,
-                reason: "Service Unavailable",
+                reason: "Service Unavailable".to_string(),
             };
         }
         return DialplanRoute::Dial {
@@ -155,7 +228,10 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
             Some(21) => (403, "Forbidden"),
             _ => (404, "Not Found"),
         };
-        return DialplanRoute::Reject { code, reason };
+        return DialplanRoute::Reject {
+            code,
+            reason: reason.to_string(),
+        };
     }
     if flow
         .actions
@@ -175,12 +251,12 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
     }) {
         return DialplanRoute::Reject {
             code: 503,
-            reason: "Service Unavailable",
+            reason: "Service Unavailable".to_string(),
         };
     }
     DialplanRoute::Reject {
         code: 404,
-        reason: "Not Found",
+        reason: "Not Found".to_string(),
     }
 }
 
@@ -407,6 +483,8 @@ pub struct SipHandler {
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
     dialplan_options: DialplanOptions,
+    webhook_router: Option<WebhookRouter>,
+    pending_routes: DashMap<String, DialplanRoute>,
     nonces: DashMap<String, NonceEntry>,
     trunk_limits: TrunkLimits,
     trunk_routes: DashMap<String, PendingTrunkRoute>,
@@ -429,6 +507,8 @@ impl SipHandler {
             security: None,
             dialplan: None,
             dialplan_options: DialplanOptions::default(),
+            webhook_router: None,
+            pending_routes: DashMap::new(),
             nonces: DashMap::new(),
             trunk_limits: TrunkLimits::new(),
             trunk_routes: DashMap::new(),
@@ -455,6 +535,11 @@ impl SipHandler {
 
     pub fn with_dialplan_options(mut self, options: DialplanOptions) -> Self {
         self.dialplan_options = options;
+        self
+    }
+
+    pub fn with_webhook_router(mut self, router: WebhookRouter) -> Self {
+        self.webhook_router = Some(router);
         self
     }
 
@@ -977,6 +1062,60 @@ impl SipHandler {
         }])
     }
 
+    async fn precheck_webhook(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> WebhookPrecheck {
+        let Some(router) = &self.webhook_router else {
+            return WebhookPrecheck::NotApplicable;
+        };
+        if !msg.is_request() || msg.method() != Some(&Method::Invite) {
+            return WebhookPrecheck::NotApplicable;
+        }
+        if msg.header("Replaces").is_some() {
+            return WebhookPrecheck::NotApplicable;
+        }
+        if msg.header("To").and_then(extract_tag).is_some() {
+            return WebhookPrecheck::NotApplicable;
+        }
+        let Some(call_id) = msg.header("Call-ID").map(str::to_owned) else {
+            return WebhookPrecheck::NotApplicable;
+        };
+        let Some(target) = msg.request_uri().and_then(uri_user) else {
+            return WebhookPrecheck::NotApplicable;
+        };
+        let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
+        if !auths.is_empty() && msg.header("Authorization").is_none() {
+            return WebhookPrecheck::NotApplicable;
+        }
+        if let Some(denied) = self.check_security_request(msg, &Method::Invite, peer) {
+            return WebhookPrecheck::Denied(denied);
+        }
+        let context = self.dialplan_context(msg, peer, transport);
+        let request = RouteWebhookRequest {
+            call_id: call_id.clone(),
+            from: caller_aor,
+            to: target,
+            context: Some(context),
+        };
+        match router.fetch_route(&request).await {
+            Ok(response) => WebhookPrecheck::Proceed {
+                call_id,
+                route: webhook_response_route(response),
+            },
+            Err(error) => {
+                warn!(%error, call_id = %call_id, "routing webhook failed; falling back");
+                WebhookPrecheck::Proceed {
+                    call_id,
+                    route: None,
+                }
+            }
+        }
+    }
+
     pub async fn handle_with_media(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
         self.handle_with_media_on(bytes, peer, Transport::Udp).await
     }
@@ -987,8 +1126,26 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
     ) -> Vec<Outbound> {
-        let mut out = self.handle_transport(bytes, peer, transport);
-        let Ok(msg) = parse_message(bytes) else {
+        let parsed = parse_message(bytes);
+        let precheck = match &parsed {
+            Ok(msg) => self.precheck_webhook(msg, peer, transport).await,
+            Err(_) => WebhookPrecheck::NotApplicable,
+        };
+        let mut out = match precheck {
+            WebhookPrecheck::NotApplicable => self.handle_transport(bytes, peer, transport),
+            WebhookPrecheck::Denied(out) => apply_nat_to_responses(out),
+            WebhookPrecheck::Proceed { call_id, route } => {
+                if let Some(route) = route {
+                    self.pending_routes.insert(call_id.clone(), route);
+                }
+                let out = apply_nat_to_responses(
+                    self.handle_transport_inner_checked(bytes, peer, transport, false),
+                );
+                self.pending_routes.remove(&call_id);
+                out
+            }
+        };
+        let Ok(msg) = parsed else {
             return out;
         };
         let Some(call_id) = msg.header("Call-ID").map(str::to_owned) else {
@@ -1507,14 +1664,52 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
     ) -> Vec<Outbound> {
-        apply_nat_to_responses(self.handle_transport_inner(bytes, peer, transport))
+        apply_nat_to_responses(self.handle_transport_inner_checked(bytes, peer, transport, true))
     }
 
-    fn handle_transport_inner(
+    fn check_security_request(
+        &self,
+        msg: &SipMessage,
+        method: &Method,
+        peer: SocketAddr,
+    ) -> Option<Vec<Outbound>> {
+        let security = self.security.as_ref()?;
+        let endpoint = match method {
+            Method::Register => msg.header("To").and_then(uri_user),
+            Method::Invite => msg.header("From").and_then(uri_user),
+            _ => None,
+        };
+        match security.check_request(peer.ip(), endpoint.as_deref(), Instant::now()) {
+            RequestDecision::Allow => None,
+            RequestDecision::Deny {
+                status,
+                reason,
+                retry_after_secs,
+                event,
+            } => {
+                warn!(target: "rusterisk::security", "{}", event.log_line());
+                if *method == Method::Ack {
+                    return Some(Vec::new());
+                }
+                let mut resp = response_to(msg, status, reason);
+                resp.set_header("Server", "Rusterisk/0.1");
+                if let Some(secs) = retry_after_secs {
+                    resp.set_header("Retry-After", &secs.to_string());
+                }
+                Some(vec![Outbound {
+                    bytes: resp.into_bytes(),
+                    addr: peer,
+                }])
+            }
+        }
+    }
+
+    fn handle_transport_inner_checked(
         &self,
         bytes: &[u8],
         peer: SocketAddr,
         transport: Transport,
+        check_security: bool,
     ) -> Vec<Outbound> {
         let msg = match parse_message(bytes) {
             Ok(m) => m,
@@ -1531,34 +1726,9 @@ impl SipHandler {
         let Some(method) = msg.method() else {
             return Vec::new();
         };
-        if let Some(security) = &self.security {
-            let endpoint = match method {
-                Method::Register => msg.header("To").and_then(uri_user),
-                Method::Invite => msg.header("From").and_then(uri_user),
-                _ => None,
-            };
-            match security.check_request(peer.ip(), endpoint.as_deref(), Instant::now()) {
-                RequestDecision::Allow => {}
-                RequestDecision::Deny {
-                    status,
-                    reason,
-                    retry_after_secs,
-                    event,
-                } => {
-                    warn!(target: "rusterisk::security", "{}", event.log_line());
-                    if *method == Method::Ack {
-                        return Vec::new();
-                    }
-                    let mut resp = response_to(&msg, status, reason);
-                    resp.set_header("Server", "Rusterisk/0.1");
-                    if let Some(secs) = retry_after_secs {
-                        resp.set_header("Retry-After", &secs.to_string());
-                    }
-                    return vec![Outbound {
-                        bytes: resp.into_bytes(),
-                        addr: peer,
-                    }];
-                }
+        if check_security {
+            if let Some(out) = self.check_security_request(&msg, method, peer) {
+                return out;
             }
         }
         if self.is_looped_request(&msg) {
@@ -1726,6 +1896,7 @@ impl SipHandler {
         let Some(target) = uri_user(request_uri) else {
             return self.reject(msg, peer, 484, "Address Incomplete");
         };
+        let pending_webhook = self.pending_routes.remove(call_id).map(|(_, route)| route);
 
         let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
         let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
@@ -1738,22 +1909,23 @@ impl SipHandler {
             return self.handle_replaces_invite(msg, peer, call_id, replaces);
         }
 
-        let route = match self.dialplan_route(msg, &target, peer, transport) {
-            Ok(route) => route,
-            Err((code, reason)) => return self.reject(msg, peer, code, reason),
+        let route = match pending_webhook {
+            Some(route) => Ok(route),
+            None => self.dialplan_route(msg, &target, peer, transport),
         };
         let (route_target, record_file) = match route {
-            DialplanRoute::Direct => (target.clone(), None),
-            DialplanRoute::Dial {
+            Ok(DialplanRoute::Direct) => (target.clone(), None),
+            Ok(DialplanRoute::Dial {
                 destination,
                 record,
-            } => (destination, record),
-            DialplanRoute::Local { playback, record } => {
+            }) => (destination, record),
+            Ok(DialplanRoute::Local { playback, record }) => {
                 return self.handle_local_invite(msg, peer, call_id, &target, playback, record);
             }
-            DialplanRoute::Reject { code, reason } => {
-                return self.reject(msg, peer, code, reason);
+            Ok(DialplanRoute::Reject { code, reason }) => {
+                return self.reject(msg, peer, code, &reason);
             }
+            Err((code, reason)) => return self.reject(msg, peer, code, reason),
         };
 
         let callees = match self.registry.lookup_all(&route_target) {
@@ -3353,5 +3525,30 @@ mod tests {
             CallState::Terminated
         );
         assert_eq!(dialog.state, CallState::Terminated);
+    }
+
+    #[test]
+    fn maps_webhook_actions_to_routes() {
+        let cause = webhook_response_route(RouteWebhookResponse::Hangup {
+            code: None,
+            reason: None,
+            cause: Some(17),
+        });
+        assert!(matches!(
+            cause,
+            Some(DialplanRoute::Reject { code: 486, .. })
+        ));
+        let empty_dial = webhook_response_route(RouteWebhookResponse::Dial {
+            destination: "  ".to_string(),
+            record: None,
+        });
+        assert!(empty_dial.is_none());
+        let playback = webhook_response_route(RouteWebhookResponse::Playback {
+            files: vec!["welcome".to_string()],
+            record: None,
+        });
+        assert!(matches!(playback, Some(DialplanRoute::Local { .. })));
+        assert!(webhook_response_route(RouteWebhookResponse::Dialplan).is_none());
+        assert!(webhook_response_route(RouteWebhookResponse::Continue).is_none());
     }
 }

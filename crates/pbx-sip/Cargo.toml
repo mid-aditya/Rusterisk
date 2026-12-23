@@ -16,6 +16,9 @@ hex = { workspace = true }
 pbx-core = { path = "../pbx-core" }
 pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
 rustls = { workspace = true }
