@@ -1,7 +1,7 @@
 # Rusterisk Agent Progress
 
 Sumber kebenaran progress task R-001 s.d. R-1207.
-Update terakhir: 2026-12-22
+Update terakhir: 2026-12-23
 
 ## Catatan Lingkungan Tes (Windows)
 
@@ -218,7 +218,16 @@ Gerbang Epic 4: Opus-PCMU transcode bersih, IVR DTMF jalan, recording terputar, 
 
 ## Epic 5 — Routing/Kontrol
 
-- [ ] **R-501** Wire dialplan
+- [x] **R-501** Wire dialplan — 2026-12-23
+  - `crates/pbx-dialplan/src/lib.rs`: parser ditambah `same =>`, prioritas `n` berurutan (bukan marker `u32::MAX`), `GotoIf`/`ExecIf` sintaks Asterisk (`cond?true:false`) dengan perbandingan `$[...]`, dan matcher pola Asterisk (`X`/`Z`/`N`/`.`/`[set]`, urut spesifisitas, literal seperti `_+1X.` aman); `regex` dihapus dari dependency crate. Engine: substitusi `${EXTEN}`/`${CONTEXT}`/`${CALLERID(num)}`/`${CALLERID(name)}`/`${CHANNEL}`/`${UNIQUEID}`/variabel `Set`, `DialplanEngine::run(context, exten) -> CallFlow` dengan `DialplanAction` (`Dial` tech/dest/timeout/options, `Record`, `Answer`, `Playback`/`Background`, `Hangup(cause)`, `Queue`, `Voicemail`), target `Goto`/`GotoIf` ikut disubstitusi.
+  - `crates/pbx-sip/src/handler.rs`: `SipHandler::with_dialplan(Dialplan)` + `with_dialplan_options(DialplanOptions { default_context, sound_dir, recordings_dir })`; INVITE memilih konteks (`Endpoint.context` → identify → `default_context`), menjalankan flow: `Dial(SIP/PJSIP)` merutekan ke destination hasil dialplan dan menulis ulang Request-URI kalau callee, `Hangup(cause)` dipetakan (17→486, 18/19→480, 21→403, default 404), `Answer`+`Playback` dijawab lokal 200 OK dengan SDP relay + playback WAV (memakai kunci SDES caller bila ada), `PlaybackHandle` dihentikan saat BYE/CANCEL, `Record(file)` memulai rekaman WAV dua leg saat callee menjawab; tanpa dialplan perilaku lama tetap.
+  - `crates/pbx-media/src/lib.rs`: perbaikan socket pengiriman playback/DTMF (`to_caller` memakai socket caller, `to_callee` memakai socket callee) agar sumber paket cocok dengan alamat yang diiklankan di SDP.
+  - `crates/pbx-server`: `[dialplan] path/default_context/sound_dir/recordings_dir` + memuat file `extensions.conf` saat startup (log jumlah context) dan mendaftarkannya ke handler; `config.toml.example` dan README diperbarui.
+  - Tes: 6 unit baru `pbx-dialplan` (prioritas `n`/`same`, pattern, spesifisitas, substitusi variabel, `GotoIf` true/false, `Background`/`Record`); 4 integration `crates/pbx-sip/tests/dialplan_routing.rs` (Dial reroute + rewrite Request-URI, `Hangup(17)`→486 dan ext tidak ada→404, IVR 200 + 4 paket PCMU lalu BYE, `Record` menghasilkan WAV berisi audio caller); 1 unit config `dialplan_config_parses`.
+  - Catatan jujur: hanya teknologi `SIP`/`PJSIP` yang didukung di `Dial` (lain → 503); pre-dial `Playback` sebelum `Dial` tidak dijalankan (Dial diprioritaskan); `Queue`/`Voicemail` belum tersambung (503); playback non-loop dan tidak auto-hangup setelah file selesai; label `GotoIf` belum didukung; `include` belum dipakai saat pencarian context; rekaman hanya stream 0 mono WAV.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-dialplan` → 11 passed; `cargo test -p pbx-sip --test dialplan_routing` → 4 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **274 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
+
 - [ ] **R-502** HTTP Router webhook
 - [ ] **R-503** WebSocket control originate/bridge/transfer/hold/play/record
 - [ ] **R-504** Wire ACD dasar

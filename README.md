@@ -73,7 +73,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | multi m-line SDP parser/rewriter (`SdpSession`) wired into B2BUA offer/answer/failover flow; `RtpRelay` binds one caller/callee socket pair per media stream with symmetric RTP source latching and STUN binding responder per stream; per-m-line `a=rtcp`/`a=crypto` rewriting with distinct per-stream SDES keys; RTCP SR/RR/BYE parse/encode and forwarding with protocol validation; codec engine (G.711 µ-law/A-law, G.722, Opus) with per-stream RTP transcoding in the relay and `[[endpoint]] codecs` negotiation that rewrites `m=`/`a=rtpmap` per leg; RTCP stats generation/XR/NACK and re-INVITE streams beyond the initial offer's stream count not yet |
 | SRTP (SDES + DTLS-SRTP) | 🟡 Partial | AES-CM-128/HMAC-SHA1-80/32 and AEAD AES-128/256-GCM SRTP/SRTCP contexts with replay window and rollover handling; SDES `a=crypto` offer/answer rewriting uses a fresh callee-leg key and restores the caller key in the answer; DTLS-SRTP keying wrapper uses dimpl via `str0m-rust-crypto` (handshake + interoperable contexts tested); Wireshark capture verification not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
-| Dialplan (parser + engine) | 🟡 Partial | crate compiles, not wired into the server yet |
+| Dialplan (parser + engine) | 🟡 Partial | extensions.conf-style parser (contexts, `exten =>`, `same =>`, sequential `n` priorities, `include`, `_` patterns with `X`/`Z`/`N`/`.`/`[...]` sorted by specificity, `Goto`/`GotoIf`/`ExecIf`/`Gosub`/`Return`, `${EXTEN}`/`${CALLERID(num)}`/`${CHANNEL}`/`${UNIQUEID}` expansion) wired into `SipHandler::with_dialplan`: INVITEs resolve a context (endpoint `context` or `default_context`), `Dial(SIP/...)` reroutes and rewrites the callee Request-URI, `Hangup(cause)` maps to SIP error codes, `Answer` + `Playback` answers locally with SDP and streams WAV via the relay, and `Record(...)` starts two-leg WAV recording when a bridged call answers; configured via `[dialplan]` in `config.toml`; `Queue`/`Voicemail` actions are not wired yet |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | crate compiles, not wired into the server yet |
@@ -176,6 +176,24 @@ port = 3478
 starts the str0m SFU on `bind_ip` and logs SFU events. When `[turn] enabled = true`,
 a minimal unauthenticated STUN/TURN relay server binds on `bind_ip:port`.
 
+Optional dialplan routing lives under `[dialplan]`:
+
+```toml
+[dialplan]
+path = "extensions.conf"       # optional; leave unset to keep raw Request-URI routing
+default_context = "default"    # used when the caller endpoint has no context
+sound_dir = "sounds"           # Playback(name) resolves name or name.wav here
+recordings_dir = "recordings"  # Record(file) resolves relative paths here
+```
+
+```ini
+[default]
+exten => 100,1,Dial(SIP/100,30)
+exten => 600,1,Answer()
+same => n,Playback(welcome)
+same => n,Hangup()
+```
+
 TLS certificate/key files are loaded from PEM and hot-reloaded when their
 size/mtime changes (and periodically every `tls_reload_secs`), so renewals
 written by an external ACME client such as certbot or lego are picked up
@@ -266,11 +284,13 @@ cargo test -p pbx-media --test conference_bridge # three-party RTP mixing
 cargo test -p pbx-acd                          # ACD queues/CDR and WAV-backed MoH
 cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + transcoding over SIP
 cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
+cargo test -p pbx-sip --test dialplan_routing # dialplan routing, IVR playback and recording
+cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**263 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**274 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -281,12 +301,13 @@ relay, SDES SRTP (`a=crypto`) per-leg key termination with DTLS-SRTP
 keying, multi m-line SDP rewrite with per-stream RTP relays plus RTCP
 SR/RR/BYE framing/forwarding, the codec engine (G.711 µ-law/A-law,
 G.722, Opus) with per-stream RTP transcoding driven by `[[endpoint]] codecs`
-negotiation, and DTMF handling (RFC 4733 telephone-events, INFO parsing and
-INFO→RTP bridging, in-band detection); suites live in
+negotiation, DTMF handling (RFC 4733 telephone-events, INFO parsing and
+INFO→RTP bridging, in-band detection), and dialplan-driven routing/IVR/
+recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
 `ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
-`codec_negotiation.rs`, `dtmf_bridge.rs`),
+`codec_negotiation.rs`, `dtmf_bridge.rs`, `dialplan_routing.rs`),
 `crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs` /
 `playback_relay.rs` / `recording_relay.rs` / `conference_bridge.rs`, and all 20
 permanent SIP handler scenarios are active green.

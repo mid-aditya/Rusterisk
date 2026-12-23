@@ -14,7 +14,7 @@ pub mod transport;
 pub mod trunk;
 
 pub use error::SipError;
-pub use handler::{Outbound, SipHandler};
+pub use handler::{DialplanOptions, Outbound, SipHandler};
 pub use message::{
     cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
     SIP_VERSION,

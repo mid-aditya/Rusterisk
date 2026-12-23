@@ -51,6 +51,23 @@ advertise_ip = "127.0.0.1"
 # bind_ip = "0.0.0.0"
 # port = 3478
 
+[dialplan]
+# Optional extensions.conf-compatible dialplan. When set, incoming INVITEs are
+# routed by context/extension (endpoint `context` or default_context below).
+# path = "extensions.conf"
+# default_context = "default"
+# Playback(...) resolves relative names against sound_dir (with or without .wav).
+# Record(...) resolves relative paths against recordings_dir.
+# sound_dir = "sounds"
+# recordings_dir = "recordings"
+#
+# Example extensions.conf:
+# [default]
+# exten => 100,1,Dial(SIP/100,30)
+# exten => 600,1,Answer()
+# same => n,Playback(welcome)
+# same => n,Hangup()
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

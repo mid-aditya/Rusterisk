@@ -6,10 +6,12 @@ use tracing::{debug, info, warn};
 
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
+use pbx_dialplan::Parser;
 use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{
-    InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub, TransportHubConfig,
+    DialplanOptions, InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub,
+    TransportHubConfig,
 };
 
 mod config;
@@ -155,11 +157,31 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
             Duration::from_secs(config.security.fail2ban_ban_secs),
         );
     }
-    let handler = Arc::new(
-        SipHandler::new(registry, local, media_bind_ip, advertise_ip)
-            .with_accounts(accounts)
-            .with_security(security),
-    );
+    let dialplan = match &config.dialplan.path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)?;
+            let parsed = Parser::new(text).parse()?;
+            info!(
+                path = %path,
+                contexts = parsed.contexts.len(),
+                "dialplan loaded"
+            );
+            Some(parsed)
+        }
+        None => None,
+    };
+    let mut handler_builder = SipHandler::new(registry, local, media_bind_ip, advertise_ip)
+        .with_accounts(accounts)
+        .with_security(security)
+        .with_dialplan_options(DialplanOptions {
+            default_context: config.dialplan.default_context.clone(),
+            sound_dir: config.dialplan.sound_dir.as_ref().map(PathBuf::from),
+            recordings_dir: config.dialplan.recordings_dir.as_ref().map(PathBuf::from),
+        });
+    if let Some(dialplan) = dialplan {
+        handler_builder = handler_builder.with_dialplan(dialplan);
+    }
+    let handler = Arc::new(handler_builder);
 
     // Log core events (registrations, call lifecycle) on the event bus.
     tokio::spawn(async move {

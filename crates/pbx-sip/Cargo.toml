@@ -14,6 +14,7 @@ md-5 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 pbx-core = { path = "../pbx-core" }
+pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
@@ -25,3 +26,4 @@ futures-util = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+hound = { workspace = true }

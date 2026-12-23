@@ -14,6 +14,8 @@ pub struct Config {
     pub webrtc: WebRtcConfig,
     #[serde(default)]
     pub turn: TurnConfig,
+    #[serde(default)]
+    pub dialplan: DialplanConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -160,6 +162,33 @@ impl Default for TurnConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DialplanConfig {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_dialplan_context")]
+    pub default_context: String,
+    #[serde(default)]
+    pub sound_dir: Option<String>,
+    #[serde(default)]
+    pub recordings_dir: Option<String>,
+}
+
+fn default_dialplan_context() -> String {
+    "default".to_string()
+}
+
+impl Default for DialplanConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            default_context: default_dialplan_context(),
+            sound_dir: None,
+            recordings_dir: None,
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -193,6 +222,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             webrtc: WebRtcConfig::default(),
             turn: TurnConfig::default(),
+            dialplan: DialplanConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -225,6 +255,10 @@ mod tests {
         assert_eq!(config.webrtc.bind_ip, "0.0.0.0");
         assert!(!config.turn.enabled);
         assert_eq!(config.turn.port, 3478);
+        assert!(config.dialplan.path.is_none());
+        assert_eq!(config.dialplan.default_context, "default");
+        assert!(config.dialplan.sound_dir.is_none());
+        assert!(config.dialplan.recordings_dir.is_none());
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -364,5 +398,27 @@ mod tests {
         assert!(config.turn.enabled);
         assert_eq!(config.turn.bind_ip, "127.0.0.1");
         assert_eq!(config.turn.port, 3479);
+    }
+
+    #[test]
+    fn dialplan_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [dialplan]
+            path = "extensions.conf"
+            default_context = "internal"
+            sound_dir = "sounds"
+            recordings_dir = "recordings"
+        "#;
+        let config: Config = toml::from_str(text).expect("dialplan config parses");
+        assert_eq!(config.dialplan.path.as_deref(), Some("extensions.conf"));
+        assert_eq!(config.dialplan.default_context, "internal");
+        assert_eq!(config.dialplan.sound_dir.as_deref(), Some("sounds"));
+        assert_eq!(
+            config.dialplan.recordings_dir.as_deref(),
+            Some("recordings")
+        );
     }
 }

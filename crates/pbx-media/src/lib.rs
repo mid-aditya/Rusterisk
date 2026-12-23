@@ -380,9 +380,9 @@ impl RtpRelay {
             return false;
         };
         let socket = if to_caller {
-            stream.callee.clone()
-        } else {
             stream.caller.clone()
+        } else {
+            stream.callee.clone()
         };
         let srtp = if to_caller {
             stream.caller_tx_srtp.clone()
@@ -467,9 +467,9 @@ impl RtpRelay {
             *stream.callee_peer.borrow()
         }?;
         let socket = if to_caller {
-            stream.callee.clone()
-        } else {
             stream.caller.clone()
+        } else {
+            stream.callee.clone()
         };
         let srtp = if to_caller {
             stream.caller_tx_srtp.clone()

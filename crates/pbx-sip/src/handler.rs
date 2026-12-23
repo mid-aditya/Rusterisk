@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -18,9 +19,12 @@ use pbx_core::model::{
 };
 use pbx_core::registry::Registry;
 use pbx_core::Trunk;
+use pbx_dialplan::{CallFlow, Dialplan, DialplanAction, DialplanEngine};
+use pbx_media::playback::{AudioClip, Playlist};
+use pbx_media::recording::RecordingMode;
 use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
-use pbx_media::RtpRelay;
+use pbx_media::{PlaybackHandle, RtpRelay};
 use tracing::{debug, trace, warn};
 
 use crate::digest;
@@ -59,6 +63,137 @@ pub struct Outbound {
     pub addr: SocketAddr,
 }
 
+/// Options that control how the SIP handler applies the dialplan.
+#[derive(Debug, Clone)]
+pub struct DialplanOptions {
+    pub default_context: String,
+    pub sound_dir: Option<PathBuf>,
+    pub recordings_dir: Option<PathBuf>,
+}
+
+impl Default for DialplanOptions {
+    fn default() -> Self {
+        Self {
+            default_context: "default".to_string(),
+            sound_dir: None,
+            recordings_dir: None,
+        }
+    }
+}
+
+/// Routing decision produced by running the dialplan for an INVITE.
+enum DialplanRoute {
+    Direct,
+    Dial {
+        destination: String,
+        record: Option<String>,
+    },
+    Local {
+        playback: Vec<String>,
+        record: Option<String>,
+    },
+    Reject {
+        code: u16,
+        reason: &'static str,
+    },
+}
+
+fn classify_flow(flow: &CallFlow) -> DialplanRoute {
+    let record = flow.actions.iter().find_map(|action| match action {
+        DialplanAction::Record { file } => Some(file.clone()),
+        _ => None,
+    });
+    if let Some((technology, destination)) = flow.actions.iter().find_map(|action| match action {
+        DialplanAction::Dial {
+            technology,
+            destination,
+            ..
+        } => Some((technology.clone(), destination.clone())),
+        _ => None,
+    }) {
+        if destination.is_empty() {
+            return DialplanRoute::Reject {
+                code: 404,
+                reason: "Not Found",
+            };
+        }
+        let technology = technology.to_ascii_uppercase();
+        if technology != "SIP" && technology != "PJSIP" {
+            return DialplanRoute::Reject {
+                code: 503,
+                reason: "Service Unavailable",
+            };
+        }
+        return DialplanRoute::Dial {
+            destination,
+            record,
+        };
+    }
+    let playback: Vec<String> = flow
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            DialplanAction::Playback { file, .. } => Some(
+                file.split('&')
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if !playback.is_empty() {
+        return DialplanRoute::Local { playback, record };
+    }
+    if let Some(cause) = flow.actions.iter().find_map(|action| match action {
+        DialplanAction::Hangup { cause } => Some(*cause),
+        _ => None,
+    }) {
+        let (code, reason) = match cause {
+            Some(17) => (486, "Busy Here"),
+            Some(18) | Some(19) => (480, "Temporarily Unavailable"),
+            Some(21) => (403, "Forbidden"),
+            _ => (404, "Not Found"),
+        };
+        return DialplanRoute::Reject { code, reason };
+    }
+    if flow
+        .actions
+        .iter()
+        .any(|action| matches!(action, DialplanAction::Answer))
+    {
+        return DialplanRoute::Local {
+            playback: Vec::new(),
+            record,
+        };
+    }
+    if flow.actions.iter().any(|action| {
+        matches!(
+            action,
+            DialplanAction::Queue { .. } | DialplanAction::Voicemail { .. }
+        )
+    }) {
+        return DialplanRoute::Reject {
+            code: 503,
+            reason: "Service Unavailable",
+        };
+    }
+    DialplanRoute::Reject {
+        code: 404,
+        reason: "Not Found",
+    }
+}
+
+fn caller_display_name(msg: &SipMessage) -> String {
+    let Some(from) = msg.header("From") else {
+        return String::new();
+    };
+    match from.find('<') {
+        Some(idx) => from[..idx].trim().trim_matches('"').to_string(),
+        None => String::new(),
+    }
+}
+
 /// Internal call leg representation with dialog state and media relay.
 #[derive(Clone)]
 struct CallLeg {
@@ -74,6 +209,14 @@ struct CallLeg {
     invite_request: Option<SipMessage>,
     /// Per-stream codec negotiation plan (empty when no endpoint preference applies)
     codecs: Vec<StreamPlan>,
+    /// Dialplan `Dial(...)` destination used for this leg
+    route_target: Option<String>,
+    /// Playback files for a locally answered IVR call
+    local_playback: Option<Vec<String>>,
+    /// Dialplan `Record(...)` destination for this call
+    record_file: Option<String>,
+    /// Active playback tasks (stopped when the leg is torn down)
+    playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
 }
 
 /// Dialog key: Call-ID + local tag (our tag for this leg)
@@ -262,6 +405,8 @@ pub struct SipHandler {
     dialogs: DashMap<String, CallLeg>,
     accounts: Option<EndpointStore>,
     security: Option<SecurityPolicy>,
+    dialplan: Option<Dialplan>,
+    dialplan_options: DialplanOptions,
     nonces: DashMap<String, NonceEntry>,
     trunk_limits: TrunkLimits,
     trunk_routes: DashMap<String, PendingTrunkRoute>,
@@ -282,6 +427,8 @@ impl SipHandler {
             dialogs: DashMap::new(),
             accounts: None,
             security: None,
+            dialplan: None,
+            dialplan_options: DialplanOptions::default(),
             nonces: DashMap::new(),
             trunk_limits: TrunkLimits::new(),
             trunk_routes: DashMap::new(),
@@ -301,10 +448,160 @@ impl SipHandler {
         self
     }
 
+    pub fn with_dialplan(mut self, dialplan: Dialplan) -> Self {
+        self.dialplan = Some(dialplan);
+        self
+    }
+
+    pub fn with_dialplan_options(mut self, options: DialplanOptions) -> Self {
+        self.dialplan_options = options;
+        self
+    }
+
     fn inbound_trunk(&self, peer: SocketAddr, transport: Transport) -> Option<Trunk> {
         let accounts = self.accounts.as_ref()?;
         let endpoint = accounts.identify_endpoint(peer, transport)?;
         accounts.trunk_for_endpoint(&endpoint.id)
+    }
+
+    fn dialplan_context(&self, msg: &SipMessage, peer: SocketAddr, transport: Transport) -> String {
+        let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        if let Some(accounts) = &self.accounts {
+            if let Some(endpoint) = accounts.endpoint_for_aor(&caller_aor) {
+                if let Some(context) = endpoint.context {
+                    return context;
+                }
+            }
+            if let Some(endpoint) = accounts.identify_endpoint(peer, transport) {
+                if let Some(context) = endpoint.context {
+                    return context;
+                }
+            }
+        }
+        self.dialplan_options.default_context.clone()
+    }
+
+    fn dialplan_route(
+        &self,
+        msg: &SipMessage,
+        target: &str,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Result<DialplanRoute, (u16, &'static str)> {
+        let Some(dialplan) = &self.dialplan else {
+            return Ok(DialplanRoute::Direct);
+        };
+        let context = self.dialplan_context(msg, peer, transport);
+        let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let call_id = msg.header("Call-ID").unwrap_or_default().to_string();
+        let mut engine = DialplanEngine::new(dialplan.clone());
+        engine.set_variable("EXTEN", target);
+        engine.set_variable("CONTEXT", context.clone());
+        engine.set_variable("CALLERID(num)", caller_aor.clone());
+        engine.set_variable("CALLERID(name)", caller_display_name(msg));
+        engine.set_variable("CALLERID", caller_aor.clone());
+        engine.set_variable(
+            "CHANNEL",
+            format!(
+                "SIP/{}",
+                if caller_aor.is_empty() {
+                    peer.ip().to_string()
+                } else {
+                    caller_aor
+                }
+            ),
+        );
+        engine.set_variable("UNIQUEID", call_id);
+        let flow = match engine.run(&context, target) {
+            Ok(flow) => flow,
+            Err(pbx_dialplan::DialplanError::ExtensionNotFound { .. }) => {
+                debug!(context = %context, target = %target, "dialplan extension not found");
+                return Err((404, "Not Found"));
+            }
+            Err(error) => {
+                warn!(error = %error, context = %context, target = %target, "dialplan execution failed");
+                return Err((500, "Server Internal Error"));
+            }
+        };
+        Ok(classify_flow(&flow))
+    }
+
+    fn locate_audio_file(&self, spec: &str) -> Option<PathBuf> {
+        let direct = Path::new(spec);
+        if direct.is_absolute() {
+            return direct.exists().then(|| direct.to_path_buf());
+        }
+        if direct.exists() {
+            return Some(direct.to_path_buf());
+        }
+        let dir = self.dialplan_options.sound_dir.as_ref()?;
+        let candidates = [dir.join(spec), dir.join(format!("{spec}.wav"))];
+        candidates.into_iter().find(|candidate| candidate.exists())
+    }
+
+    fn recording_path(&self, spec: &str) -> PathBuf {
+        let path = Path::new(spec);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(dir) = &self.dialplan_options.recordings_dir {
+            dir.join(spec)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    fn stop_leg_playback(leg: &CallLeg) {
+        if let Ok(mut handles) = leg.playback_handles.lock() {
+            for handle in handles.drain(..) {
+                handle.stop();
+            }
+        }
+    }
+
+    fn load_playback_clips(&self, files: &[String], call_id: &str) -> Vec<AudioClip> {
+        let mut clips = Vec::new();
+        for spec in files {
+            let Some(path) = self.locate_audio_file(spec) else {
+                warn!(%call_id, file = %spec, "dialplan playback file not found");
+                continue;
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    warn!(%call_id, file = %spec, %error, "failed to read playback file");
+                    continue;
+                }
+            };
+            match AudioClip::from_wav(&bytes) {
+                Ok(clip) => clips.push(clip),
+                Err(error) => {
+                    warn!(%call_id, file = %spec, %error, "failed to decode playback WAV");
+                }
+            }
+        }
+        clips
+    }
+
+    fn start_recording(
+        &self,
+        call_id: &str,
+        record_file: Option<&str>,
+        relay: &RtpRelay,
+        caller: pbx_media::codec::PayloadCodec,
+        callee: pbx_media::codec::PayloadCodec,
+    ) {
+        let Some(spec) = record_file else {
+            return;
+        };
+        let path = self.recording_path(spec);
+        if relay
+            .record_at(0, &path, RecordingMode::Mono, caller, callee)
+            .is_some()
+        {
+            debug!(%call_id, path = %path.display(), "dialplan recording started");
+        } else {
+            warn!(%call_id, path = %path.display(), "failed to start dialplan recording");
+        }
     }
 
     fn outbound_trunk(&self, dialed: &str) -> Option<Trunk> {
@@ -510,6 +807,10 @@ impl SipHandler {
                 peer_key: caller_key.to_string(),
                 invite_request: Some(fwd.clone()),
                 codecs,
+                route_target: None,
+                local_playback: None,
+                record_file: None,
+                playback_handles: empty_playback_handles(),
             },
         );
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
@@ -719,20 +1020,41 @@ impl SipHandler {
         let Some(caller_key) = self.find_caller_key(&call_id) else {
             return out;
         };
+        let Some(caller_leg) = self.dialogs.get(&caller_key).map(|leg| leg.clone()) else {
+            return out;
+        };
+        if is_offer && caller_leg.local_playback.is_some() && caller_leg.relay.is_none() {
+            let from_tag = msg.header("From").and_then(extract_tag);
+            if from_tag.as_deref() == caller_leg.dialog.remote_tag.as_deref() {
+                out.extend(
+                    self.answer_local_ivr(
+                        &msg,
+                        peer,
+                        &call_id,
+                        &caller_key,
+                        &caller_leg,
+                        &session,
+                        &content_type,
+                    )
+                    .await,
+                );
+            }
+            return out;
+        }
         let callee_keys = self.find_callee_keys(&call_id);
         if callee_keys.is_empty() {
             return out;
         }
-        let Some(caller_leg) = self.dialogs.get(&caller_key).map(|leg| leg.clone()) else {
-            return out;
-        };
 
         if is_offer {
             let from_tag = msg.header("From").and_then(extract_tag);
             if from_tag.as_deref() != caller_leg.dialog.remote_tag.as_deref() {
                 return out;
             }
-            let target = msg.request_uri().and_then(uri_user).unwrap_or_default();
+            let target = caller_leg
+                .route_target
+                .clone()
+                .unwrap_or_else(|| msg.request_uri().and_then(uri_user).unwrap_or_default());
             let callee_preference = self.callee_codec_preference(&target);
             let codecs = negotiation::plan_for_offer(&session, &callee_preference);
             if let Some(mut leg) = self.dialogs.get_mut(&caller_key) {
@@ -876,6 +1198,28 @@ impl SipHandler {
                 leg.codecs = plan.clone();
             }
             let format_overrides = self.apply_codec_plan(&call_id, &plan, &session, &relay);
+            let caller_session = caller_leg
+                .dialog
+                .remote_sdp
+                .as_deref()
+                .and_then(|body| SdpSession::parse(body.as_bytes()));
+            let caller_payload = caller_session.as_ref().and_then(|sdp| {
+                sdp.media
+                    .first()
+                    .filter(|media| media.kind == "audio")
+                    .and_then(|media| negotiation::choose_codec(&media.codec_formats()))
+            });
+            if let (Some(caller), Some(callee)) =
+                (caller_payload, negotiation::chosen_from_answer(&session, 0))
+            {
+                self.start_recording(
+                    &call_id,
+                    caller_leg.record_file.as_deref(),
+                    &relay,
+                    caller,
+                    callee,
+                );
+            }
             let Some(rewritten) = session.rewrite_streams_with_formats(
                 self.advertise_ip,
                 &relay_addrs,
@@ -905,6 +1249,107 @@ impl SipHandler {
             }
         }
         out
+    }
+
+    async fn answer_local_ivr(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+        caller_key: &str,
+        caller_leg: &CallLeg,
+        session: &SdpSession,
+        content_type: &str,
+    ) -> Vec<Outbound> {
+        let media_count = session.media.len();
+        let relay = match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
+            Ok(relay) => Arc::new(relay),
+            Err(error) => {
+                warn!(%error, %call_id, "failed to bind RTP relay for local IVR");
+                let mut resp = response_to(msg, 500, "Server Internal Error");
+                resp.set_header("Server", "Rusterisk/0.1");
+                return vec![Outbound {
+                    bytes: resp.into_bytes(),
+                    addr: peer,
+                }];
+            }
+        };
+        let mut crypto_overrides = Vec::with_capacity(media_count);
+        for (index, media) in session.media.iter().enumerate() {
+            match &media.crypto {
+                Some(attr) => {
+                    if let Err(error) = relay.set_srtp_at(index, Some(attr), None) {
+                        warn!(%call_id, error = %error, "failed to configure IVR SRTP");
+                        return self.reject(msg, peer, 500, "Server Internal Error");
+                    }
+                    crypto_overrides.push(None::<CryptoAttribute>);
+                }
+                None => {
+                    let _ = relay.set_srtp_at(index, None, None);
+                    crypto_overrides.push(None);
+                }
+            }
+        }
+        let mut relay_addrs = Vec::with_capacity(media_count);
+        for index in 0..media_count {
+            match relay.caller_addr_at(index, self.advertise_ip) {
+                Ok(addr) => relay_addrs.push(addr),
+                Err(_) => return self.reject(msg, peer, 500, "Server Internal Error"),
+            }
+        }
+        let format_overrides: Vec<Option<Vec<CodecFormat>>> = vec![None; media_count];
+        let Some(answer_sdp) = session.rewrite_streams_with_formats(
+            self.advertise_ip,
+            &relay_addrs,
+            &crypto_overrides,
+            &format_overrides,
+        ) else {
+            return self.reject(msg, peer, 500, "Server Internal Error");
+        };
+        for endpoint in session.media_endpoints().unwrap_or_default() {
+            relay.set_peer_at(endpoint.index, true, endpoint.addr);
+        }
+        if let Some(mut leg) = self.dialogs.get_mut(caller_key) {
+            leg.relay = Some(relay.clone());
+            let _ = leg.dialog.uas_transition(UasEvent::SendSuccess);
+        }
+        let audio_payload = session
+            .media
+            .first()
+            .filter(|media| media.kind == "audio")
+            .and_then(|media| negotiation::choose_codec(&media.codec_formats()));
+        let files = caller_leg.local_playback.clone().unwrap_or_default();
+        let clips = self.load_playback_clips(&files, call_id);
+        if !clips.is_empty() {
+            if let Some(payload) = audio_payload {
+                let source = Playlist::new(clips, false).play();
+                if let Some(handle) = relay.play_at(0, true, source, payload) {
+                    if let Ok(mut handles) = caller_leg.playback_handles.lock() {
+                        handles.push(handle);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = audio_payload {
+            self.start_recording(
+                call_id,
+                caller_leg.record_file.as_deref(),
+                &relay,
+                payload,
+                payload,
+            );
+        }
+        let mut resp = dialog_response(msg, 200, "OK", &caller_leg.dialog.local_tag);
+        resp.set_header("Contact", &b2bua_contact(self.bind_addr));
+        resp.set_header("Server", "Rusterisk/0.1");
+        resp.set_header("Content-Type", content_type);
+        let answer_len = answer_sdp.len();
+        resp.body = answer_sdp;
+        resp.set_header("Content-Length", &answer_len.to_string());
+        apply_nat_to_responses(vec![Outbound {
+            bytes: resp.into_bytes(),
+            addr: peer,
+        }])
     }
 
     fn find_caller_key(&self, call_id: &str) -> Option<String> {
@@ -1293,7 +1738,25 @@ impl SipHandler {
             return self.handle_replaces_invite(msg, peer, call_id, replaces);
         }
 
-        let callees = match self.registry.lookup_all(&target) {
+        let route = match self.dialplan_route(msg, &target, peer, transport) {
+            Ok(route) => route,
+            Err((code, reason)) => return self.reject(msg, peer, code, reason),
+        };
+        let (route_target, record_file) = match route {
+            DialplanRoute::Direct => (target.clone(), None),
+            DialplanRoute::Dial {
+                destination,
+                record,
+            } => (destination, record),
+            DialplanRoute::Local { playback, record } => {
+                return self.handle_local_invite(msg, peer, call_id, &target, playback, record);
+            }
+            DialplanRoute::Reject { code, reason } => {
+                return self.reject(msg, peer, code, reason);
+            }
+        };
+
+        let callees = match self.registry.lookup_all(&route_target) {
             Ok(list) if !list.is_empty() => Some(list),
             Ok(_) | Err(pbx_core::CoreError::EndpointNotFound(_)) => None,
             Err(e) => {
@@ -1303,12 +1766,12 @@ impl SipHandler {
         };
         let inbound_trunk = self.inbound_trunk(peer, transport);
         let outbound_trunk = if callees.is_none() {
-            self.outbound_trunk(&target)
+            self.outbound_trunk(&route_target)
         } else {
             None
         };
         if callees.is_none() && outbound_trunk.is_none() {
-            debug!(target = %target, "callee not registered and no trunk route");
+            debug!(target = %route_target, "callee not registered and no trunk route");
             return self.reject(msg, peer, 404, "Not Found");
         }
         let active_trunk = outbound_trunk.as_ref().or(inbound_trunk.as_ref());
@@ -1369,6 +1832,10 @@ impl SipHandler {
                 peer_key: first_callee_peer,
                 invite_request: None,
                 codecs: Vec::new(),
+                route_target: Some(route_target.clone()),
+                local_playback: None,
+                record_file: record_file.clone(),
+                playback_handles: empty_playback_handles(),
             },
         );
 
@@ -1388,7 +1855,10 @@ impl SipHandler {
                 let callee_key = dialog_key(call_id, callee_tag);
                 let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
                 uac_dialog.target = Some(request_uri.to_string());
-                let fwd = self.build_forward_invite(msg, callee_tag, callee.transport);
+                let mut fwd = self.build_forward_invite(msg, callee_tag, callee.transport);
+                if route_target != target {
+                    rewrite_request_user(&mut fwd, &route_target);
+                }
                 self.dialogs.insert(
                     callee_key.clone(),
                     CallLeg {
@@ -1398,6 +1868,10 @@ impl SipHandler {
                         peer_key: caller_key.clone(),
                         invite_request: Some(fwd.clone()),
                         codecs: Vec::new(),
+                        route_target: None,
+                        local_playback: None,
+                        record_file: None,
+                        playback_handles: empty_playback_handles(),
                     },
                 );
                 out.push(Outbound {
@@ -1415,7 +1889,7 @@ impl SipHandler {
                 return self.reject(msg, peer, 500, "Server Internal Error");
             };
             let callee_key = dialog_key(call_id, callee_tag);
-            let fwd = self.build_trunk_invite(msg, &target, trunk, callee_tag, first_target);
+            let fwd = self.build_trunk_invite(msg, &route_target, trunk, callee_tag, first_target);
             let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
             uac_dialog.target = fwd.request_uri().map(str::to_owned);
             self.dialogs.insert(
@@ -1427,15 +1901,23 @@ impl SipHandler {
                     peer_key: caller_key.clone(),
                     invite_request: Some(fwd.clone()),
                     codecs: Vec::new(),
+                    route_target: None,
+                    local_playback: None,
+                    record_file: None,
+                    playback_handles: empty_playback_handles(),
                 },
             );
             if trunk.targets.len() > 1 {
+                let mut original_invite = msg.clone();
+                if route_target != target {
+                    rewrite_request_user(&mut original_invite, &route_target);
+                }
                 self.trunk_routes.insert(
                     call_id.to_string(),
                     PendingTrunkRoute {
                         trunk: trunk.clone(),
                         targets: trunk.targets[1..].to_vec(),
-                        original_invite: msg.clone(),
+                        original_invite,
                     },
                 );
             }
@@ -1449,6 +1931,75 @@ impl SipHandler {
             addr: peer,
         });
         out
+    }
+
+    fn handle_local_invite(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+        target: &str,
+        playback: Vec<String>,
+        record: Option<String>,
+    ) -> Vec<Outbound> {
+        let has_offer = msg
+            .header("Content-Type")
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
+            && !msg.body.is_empty();
+        if !has_offer {
+            return self.reject(msg, peer, 488, "Not Acceptable Here");
+        }
+        let from_tag = msg.header("From").and_then(extract_tag).unwrap_or_default();
+        let remote_cseq = msg
+            .header("CSeq")
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(1);
+        let caller_tag = new_local_tag();
+        let caller_key = dialog_key(call_id, &caller_tag);
+        let mut uas_dialog = Dialog::new_uas(
+            call_id.to_string(),
+            from_tag,
+            remote_cseq,
+            caller_tag.clone(),
+        );
+        if let Some(body) = msg
+            .header("Content-Type")
+            .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
+            .map(|_| String::from_utf8_lossy(&msg.body).to_string())
+        {
+            uas_dialog.remote_sdp = Some(body);
+        }
+        for rr in msg.header_all("Record-Route") {
+            uas_dialog.route_set.push(rr.to_string());
+        }
+        self.dialogs.insert(
+            caller_key.clone(),
+            CallLeg {
+                dialog: uas_dialog,
+                remote_addr: peer,
+                relay: None,
+                peer_key: String::new(),
+                invite_request: None,
+                codecs: Vec::new(),
+                route_target: None,
+                local_playback: Some(playback),
+                record_file: record,
+                playback_handles: empty_playback_handles(),
+            },
+        );
+        let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let session = CallSession::new(call_id.to_string(), from_aor, target.to_string());
+        self.registry.create_call(session);
+        self.registry
+            .set_call_state(call_id.to_string(), CallState::Trying);
+        let trying = dialog_response(msg, 100, "Trying", &caller_tag);
+        let _ = self.transition_uas(&caller_key, UasEvent::SendProvisional(100));
+        debug!(call_id = %call_id, from = %peer, "dialplan local IVR, sending 100 Trying");
+        vec![Outbound {
+            bytes: trying.into_bytes(),
+            addr: peer,
+        }]
     }
 
     /// Handle INVITE with Replaces header (RFC 3891) - call pickup.
@@ -1670,6 +2221,10 @@ impl SipHandler {
                 peer_key: callee_key.clone(),
                 invite_request: None,
                 codecs: Vec::new(),
+                route_target: None,
+                local_playback: None,
+                record_file: None,
+                playback_handles: empty_playback_handles(),
             },
         );
 
@@ -1693,6 +2248,10 @@ impl SipHandler {
                 peer_key: caller_key.clone(),
                 invite_request: None,
                 codecs: Vec::new(),
+                route_target: None,
+                local_playback: None,
+                record_file: None,
+                playback_handles: empty_playback_handles(),
             },
         );
 
@@ -1971,9 +2530,13 @@ impl SipHandler {
                 }
                 self.registry
                     .set_call_state(call_id.to_string(), CallState::Terminated);
-                self.dialogs.remove(&source_key);
+                if let Some((_, removed)) = self.dialogs.remove(&source_key) {
+                    Self::stop_leg_playback(&removed);
+                }
                 if !peer_key.is_empty() {
-                    self.dialogs.remove(&peer_key);
+                    if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
+                        Self::stop_leg_playback(&removed);
+                    }
                 }
                 self.trunk_routes.remove(call_id);
                 self.trunk_limits.release_call(call_id);
@@ -2021,9 +2584,13 @@ impl SipHandler {
                     let _ = self.transition_uas(&source_key, UasEvent::SendErrorResponse(487));
                     self.registry
                         .set_call_state(call_id.to_string(), CallState::Terminated);
-                    self.dialogs.remove(&source_key);
+                    if let Some((_, removed)) = self.dialogs.remove(&source_key) {
+                        Self::stop_leg_playback(&removed);
+                    }
                     if !peer_key.is_empty() {
-                        self.dialogs.remove(&peer_key);
+                        if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
+                            Self::stop_leg_playback(&removed);
+                        }
                     }
                     self.trunk_routes.remove(call_id);
                     self.trunk_limits.release_call(call_id);
@@ -2200,6 +2767,10 @@ impl SipHandler {
                 peer_key: String::new(),
                 invite_request: None,
                 codecs: Vec::new(),
+                route_target: None,
+                local_playback: None,
+                record_file: None,
+                playback_handles: empty_playback_handles(),
             },
         );
 
@@ -2620,6 +3191,19 @@ impl SipHandler {
 fn strip_authorization(msg: &mut SipMessage) {
     msg.headers
         .retain(|header| !header.name.eq_ignore_ascii_case("Authorization"));
+}
+
+fn rewrite_request_user(msg: &mut SipMessage, user: &str) {
+    if let StartLine::Request { request_uri, .. } = &mut msg.start {
+        if let Some(idx) = request_uri.find('@') {
+            let tail = request_uri[idx..].to_string();
+            *request_uri = format!("sip:{user}{tail}");
+        }
+    }
+}
+
+fn empty_playback_handles() -> Arc<Mutex<Vec<PlaybackHandle>>> {
+    Arc::new(Mutex::new(Vec::new()))
 }
 
 fn strip_top(msg: &mut SipMessage, name: &str) {
