@@ -21,6 +21,7 @@ jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
+futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tungstenite = { workspace = true }
 tonic = { workspace = true }
@@ -33,3 +34,6 @@ prometheus = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
+
+[dev-dependencies]
+hound = { workspace = true }

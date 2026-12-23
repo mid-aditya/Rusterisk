@@ -78,6 +78,12 @@ advertise_ip = "127.0.0.1"
 # url = "http://127.0.0.1:9000/route"
 # timeout_ms = 2000
 
+[ws]
+# Optional WebSocket control server (JSON commands: originate, bridge, transfer,
+# hold, unhold, play, record; endpoint path /ws).
+# enabled = false
+# bind_addr = "0.0.0.0:8081"
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

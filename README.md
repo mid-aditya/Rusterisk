@@ -75,9 +75,10 @@ Source of truth: the current repo contents, not the target roadmap.
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
 | Dialplan (parser + engine) | 🟡 Partial | extensions.conf-style parser (contexts, `exten =>`, `same =>`, sequential `n` priorities, `include`, `_` patterns with `X`/`Z`/`N`/`.`/`[...]` sorted by specificity, `Goto`/`GotoIf`/`ExecIf`/`Gosub`/`Return`, `${EXTEN}`/`${CALLERID(num)}`/`${CHANNEL}`/`${UNIQUEID}` expansion) wired into `SipHandler::with_dialplan`: INVITEs resolve a context (endpoint `context` or `default_context`), `Dial(SIP/...)` reroutes and rewrites the callee Request-URI, `Hangup(cause)` maps to SIP error codes, `Answer` + `Playback` answers locally with SDP and streams WAV via the relay, and `Record(...)` starts two-leg WAV recording when a bridged call answers; configured via `[dialplan]` in `config.toml`; `Queue`/`Voicemail` actions are not wired yet |
 | HTTP routing webhook | 🟡 Partial | `[router] url/timeout_ms` configures an external JSON webhook consulted for initial INVITEs on the async handler path: POST `{"call_id","from","to","context"}`, then obey `{"action":"dial","destination":...}` (overrides the dialplan and rewrites the callee Request-URI), `{"action":"playback","files":[...]}` (local SDP answer + WAV playback), `{"action":"hangup","code":486,"reason":...}` (SIP error) or fall back on `"continue"`/204; HTTP errors, timeouts, empty destinations and invalid JSON log and fall back to the dialplan; no inbound webhook auth/signing yet |
+| WebSocket call control | 🟡 Partial | `[ws] enabled/bind_addr` starts an axum `/ws` server (`CallController` + `SipHandler` control methods) accepting JSON commands `originate` (outbound single-leg UAC call to a registered endpoint, PCMU offer), `bridge` (cross-wire caller-side media of two calls, e.g. two originated calls), `transfer` (outbound REFER `Refer-Sub: false` to a leg), `hold`/`unhold` (re-INVITE `inactive`/`sendrecv` + ACK handling), `play` (WAV through the relay) and `record` (mono/stereo WAV capture); responses echo `id` with `ok`/`call_id`/`result`/`error`; no WebSocket auth yet and REST/gRPC endpoints remain placeholders |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
-| REST / WS / gRPC / webhook API | 🟡 Partial | crate compiles, not wired into the server yet |
+| REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
 | Fax T.38 UDPTL → T.30 | 🟡 Partial | transport + state machine + UDPTL→T.30 wiring exist (see tests S1–S7); image → PDF/TIFF not end-to-end yet |
 | Voicemail / AMI / ARI / BLF presence | 🔲 Roadmap | not started |
 | Codecs (PCMU / PCMA / G.722 / Opus) | 🟡 Partial | encode/decode plus `Transcoder`/`RtpTranscoder` and handler negotiation: `[[endpoint]] codecs` is advertised to that leg, the caller keeps its own codec, and the relay transcodes per stream (PCMU/PCMA/G.722/Opus, with timestamp-clock rescaling); G.722 uses the MIT `oxideav-g722` crate (bit-exact against the ITU-T G.191 conformance corpus); Opus is terminated as 48 kHz mono, video streams are not transcoded, and re-INVITE does not renegotiate |
@@ -208,6 +209,22 @@ The PBX POSTs `{"call_id","from","to","context"}` and obeys the JSON response:
 `{"action":"hangup","code":486,"reason":"Busy Here"}`, or `{"action":"continue"}`
 (204 works too) to fall back to `[dialplan]`. Errors and timeouts also fall back.
 
+Optional WebSocket call control is configured under `[ws]`:
+
+```toml
+[ws]
+enabled = true
+bind_addr = "0.0.0.0:8081"
+```
+
+Clients connect to `/ws` and send JSON commands:
+`{"id":"1","command":"originate","from":"alice","to":"bob"}` (response carries
+`call_id`), then `bridge` (`call_id` + `target_call_id`), `transfer` (`call_id` +
+`target`, optional `leg`), `hold`/`unhold` (`call_id`, optional `leg`), `play`
+(`call_id`, `file`, optional `leg`) or `record` (`call_id`, `file`, optional
+`mode` = `mono`/`stereo`). Responses echo `id` with `ok`, `call_id`, `result`
+or `error`.
+
 TLS certificate/key files are loaded from PEM and hot-reloaded when their
 size/mtime changes (and periodically every `tls_reload_secs`), so renewals
 written by an external ACME client such as certbot or lego are picked up
@@ -300,12 +317,13 @@ cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + tr
 cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
 cargo test -p pbx-sip --test dialplan_routing # dialplan routing, IVR playback and recording
 cargo test -p pbx-sip --test routing_webhook  # HTTP routing webhook decisions and fallback
+cargo test -p pbx-api --test ws_control       # WebSocket control originate/bridge/hold/play/record
 cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**284 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**293 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -318,13 +336,15 @@ SR/RR/BYE framing/forwarding, the codec engine (G.711 µ-law/A-law,
 G.722, Opus) with per-stream RTP transcoding driven by `[[endpoint]] codecs`
 negotiation, DTMF handling (RFC 4733 telephone-events, INFO parsing and
 INFO→RTP bridging, in-band detection), dialplan-driven routing/IVR/
-recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`), and the
-`[router]` HTTP routing webhook (`SipHandler::with_webhook_router`); suites live in
+recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`), the
+`[router]` HTTP routing webhook (`SipHandler::with_webhook_router`), and the
+`[ws]` WebSocket call-control server (`CallController`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
 `ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
 `codec_negotiation.rs`, `dtmf_bridge.rs`, `dialplan_routing.rs`,
 `routing_webhook.rs`),
+`crates/pbx-api/tests/ws_control.rs`,
 `crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs` /
 `playback_relay.rs` / `recording_relay.rs` / `conference_bridge.rs`, and all 20
 permanent SIP handler scenarios are active green.

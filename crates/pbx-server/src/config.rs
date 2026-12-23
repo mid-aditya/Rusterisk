@@ -18,6 +18,8 @@ pub struct Config {
     pub dialplan: DialplanConfig,
     #[serde(default)]
     pub router: RouterConfig,
+    #[serde(default)]
+    pub ws: WsConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -212,6 +214,27 @@ impl Default for RouterConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ws_bind_addr")]
+    pub bind_addr: String,
+}
+
+fn default_ws_bind_addr() -> String {
+    "0.0.0.0:8081".to_string()
+}
+
+impl Default for WsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: default_ws_bind_addr(),
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -247,6 +270,7 @@ impl Default for Config {
             turn: TurnConfig::default(),
             dialplan: DialplanConfig::default(),
             router: RouterConfig::default(),
+            ws: WsConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -285,6 +309,8 @@ mod tests {
         assert!(config.dialplan.recordings_dir.is_none());
         assert!(config.router.url.is_none());
         assert_eq!(config.router.timeout_ms, 2_000);
+        assert!(!config.ws.enabled);
+        assert_eq!(config.ws.bind_addr, "0.0.0.0:8081");
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -464,5 +490,20 @@ mod tests {
             Some("http://127.0.0.1:9000/route")
         );
         assert_eq!(config.router.timeout_ms, 750);
+    }
+
+    #[test]
+    fn ws_control_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [ws]
+            enabled = true
+            bind_addr = "127.0.0.1:8081"
+        "#;
+        let config: Config = toml::from_str(text).expect("ws config parses");
+        assert!(config.ws.enabled);
+        assert_eq!(config.ws.bind_addr, "127.0.0.1:8081");
     }
 }

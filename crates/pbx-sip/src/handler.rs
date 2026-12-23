@@ -37,6 +37,9 @@ use crate::router::{RouteWebhookRequest, RouteWebhookResponse, WebhookRouter};
 use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
 use crate::trunk::{TrunkLimitError, TrunkLimits};
 
+mod control;
+pub use control::{CallControlError, OriginateOutcome};
+
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
 
 struct NonceEntry {
@@ -485,6 +488,7 @@ pub struct SipHandler {
     dialplan_options: DialplanOptions,
     webhook_router: Option<WebhookRouter>,
     pending_routes: DashMap<String, DialplanRoute>,
+    pending_control: DashMap<String, control::PendingControl>,
     nonces: DashMap<String, NonceEntry>,
     trunk_limits: TrunkLimits,
     trunk_routes: DashMap<String, PendingTrunkRoute>,
@@ -509,6 +513,7 @@ impl SipHandler {
             dialplan_options: DialplanOptions::default(),
             webhook_router: None,
             pending_routes: DashMap::new(),
+            pending_control: DashMap::new(),
             nonces: DashMap::new(),
             trunk_limits: TrunkLimits::new(),
             trunk_routes: DashMap::new(),
@@ -2474,6 +2479,17 @@ impl SipHandler {
 
         let from_tag = msg.header("From").and_then(extract_tag);
         let to_tag = msg.header("To").and_then(extract_tag);
+        if let Some(out) = self.handle_pending_control_response(
+            msg,
+            peer,
+            call_id,
+            status_code,
+            cseq_method,
+            from_tag.as_deref(),
+            to_tag.as_deref(),
+        ) {
+            return out;
+        }
 
         // Responses echo the From tag of the request we sent, which is the
         // local tag of the leg that originated the transaction (UAC leg).
@@ -2505,6 +2521,16 @@ impl SipHandler {
                 "response from unexpected source; ignoring"
             );
             return Vec::new();
+        }
+        if let Some(out) = self.handle_control_call_response(
+            msg,
+            peer,
+            call_id,
+            status_code,
+            cseq_method,
+            &source_key,
+        ) {
+            return out;
         }
 
         if let Some(num) = cseq_num {

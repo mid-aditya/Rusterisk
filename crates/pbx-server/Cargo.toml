@@ -21,3 +21,4 @@ pbx-core = { path = "../pbx-core" }
 pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }
 pbx-sip = { path = "../pbx-sip" }
+pbx-api = { path = "../pbx-api" }

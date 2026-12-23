@@ -4,14 +4,15 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
+use pbx_api::{CallController, WsConfig as ApiWsConfig, WsServer};
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
 use pbx_dialplan::Parser;
 use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{
-    DialplanOptions, InboundMessage, SecurityPolicy, SipHandler, TransactionLayer, TransportHub,
-    TransportHubConfig, WebhookRouter, WebhookRouterConfig,
+    DialplanOptions, InboundMessage, Outbound, SecurityPolicy, SipHandler, TransactionLayer,
+    TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
 mod config;
@@ -195,6 +196,23 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
     let handler = Arc::new(handler_builder);
 
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<Outbound>();
+    let _ws_handle = if config.ws.enabled {
+        let controller = Arc::new(CallController::new(handler.clone(), control_tx.clone()));
+        let ws = WsServer::with_controller(
+            ApiWsConfig {
+                bind_addr: config.ws.bind_addr.clone(),
+                ..ApiWsConfig::default()
+            },
+            controller,
+        );
+        info!(bind = %config.ws.bind_addr, "WebSocket control server enabled");
+        Some(ws.start())
+    } else {
+        None
+    };
+    let _control_tx = control_tx;
+
     // Log core events (registrations, call lifecycle) on the event bus.
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
@@ -226,6 +244,13 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 for outbound in tick.outbound {
                     if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
                         warn!(error = %e, addr = %outbound.addr, "send failed");
+                    }
+                }
+            }
+            control_outbound = control_rx.recv() => {
+                if let Some(outbound) = control_outbound {
+                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
+                        warn!(error = %e, addr = %outbound.addr, "control send failed");
                     }
                 }
             }

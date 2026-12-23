@@ -7,6 +7,7 @@
 //! - Webhook system for external integrations (CRM, etc.)
 
 pub mod auth;
+pub mod control;
 pub mod grpc;
 pub mod metrics;
 pub mod rest;
@@ -14,6 +15,7 @@ pub mod webhook;
 pub mod ws;
 
 pub use auth::{AuthConfig, AuthManager, Claims};
+pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};
 pub use metrics::{MetricsConfig, MetricsExporter};
 pub use rest::{RestApi, RestConfig};
@@ -48,7 +50,7 @@ impl ApiServer {
 
         let rest =
             RestApi::new(rest_config, auth.clone(), metrics.clone(), webhook.clone()).await?;
-        let ws = WsServer::new(ws_config, auth.clone(), metrics.clone());
+        let ws = WsServer::new(ws_config);
         let grpc = GrpcServer::new(grpc_config, auth.clone(), metrics.clone())
             .await
             .map_err(ApiError::Grpc)?;

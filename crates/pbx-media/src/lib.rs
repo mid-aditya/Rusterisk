@@ -733,10 +733,6 @@ fn relay(
                 }
                 let _ = own_peer.send(Some(source));
             }
-            let Some(destination) = *destination.borrow_and_update() else {
-                continue;
-            };
-
             let rtcp = rtcp::looks_like_rtcp(packet);
             let decrypted = {
                 let mut guard = incoming_srtp.lock().expect("incoming SRTP lock");
@@ -780,6 +776,9 @@ fn relay(
                     continue;
                 }
             }
+            let Some(destination) = *destination.borrow_and_update() else {
+                continue;
+            };
             let media = {
                 let mut guard = transcoder.lock().expect("RTP transcoder lock");
                 match guard.as_mut() {
