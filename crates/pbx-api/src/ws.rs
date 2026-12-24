@@ -1,21 +1,23 @@
 //! WebSocket server for real-time events and call control commands.
+//!
+//! The same listener also serves the embedded web console, JWT login/RBAC
+//! endpoints and WebRTC offer/answer signaling.
 
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
-use axum::routing::get;
-use axum::Router;
-use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info};
 
+use pbx_media::webrtc::WebRtcSfu;
+
+use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WsConfig {
     pub bind_addr: String,
     pub max_connections: usize,
@@ -32,7 +34,7 @@ impl Default for WsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum WsEvent {
     CallStateChanged {
@@ -57,15 +59,16 @@ pub enum WsEvent {
 }
 
 #[derive(Clone)]
-struct WsState {
-    controller: Option<Arc<CallController>>,
-    event_tx: broadcast::Sender<WsEvent>,
+pub(crate) struct WsState {
+    pub(crate) controller: Option<Arc<CallController>>,
+    pub(crate) auth: Option<Arc<AuthManager>>,
+    pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
+    pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
 pub struct WsServer {
     config: WsConfig,
-    controller: Option<Arc<CallController>>,
-    event_tx: broadcast::Sender<WsEvent>,
+    state: WsState,
 }
 
 impl WsServer {
@@ -73,29 +76,39 @@ impl WsServer {
         let (event_tx, _) = broadcast::channel(1000);
         Self {
             config,
-            controller: None,
-            event_tx,
+            state: WsState {
+                controller: None,
+                auth: None,
+                webrtc: None,
+                event_tx,
+            },
         }
     }
 
     pub fn with_controller(config: WsConfig, controller: Arc<CallController>) -> Self {
-        let (event_tx, _) = broadcast::channel(1000);
-        Self {
-            config,
-            controller: Some(controller),
-            event_tx,
-        }
+        let mut server = Self::new(config);
+        server.state.controller = Some(controller);
+        server
+    }
+
+    pub fn with_auth(mut self, auth: Arc<AuthManager>) -> Self {
+        self.state.auth = Some(auth);
+        self
+    }
+
+    pub fn with_webrtc(mut self, webrtc: Arc<WebRtcSfu>) -> Self {
+        self.state.webrtc = Some(webrtc);
+        self
     }
 
     /// Start listening on the configured address in a background task.
     pub fn start(&self) -> tokio::task::JoinHandle<()> {
         let config = self.config.clone();
-        let controller = self.controller.clone();
-        let event_tx = self.event_tx.clone();
-        info!("Starting WebSocket server on {}", config.bind_addr);
+        let state = self.state.clone();
+        info!("Starting WebSocket/console server on {}", config.bind_addr);
         tokio::spawn(async move {
             match TcpListener::bind(&config.bind_addr).await {
-                Ok(listener) => listen(listener, controller, event_tx).await,
+                Ok(listener) => listen(listener, state).await,
                 Err(error) => error!(%error, addr = %config.bind_addr, "WebSocket bind failed"),
             }
         })
@@ -103,14 +116,13 @@ impl WsServer {
 
     /// Serve on a pre-bound listener (useful for ephemeral ports and tests).
     pub fn serve_listener(&self, listener: TcpListener) -> tokio::task::JoinHandle<()> {
-        let controller = self.controller.clone();
-        let event_tx = self.event_tx.clone();
+        let state = self.state.clone();
         let addr = listener
             .local_addr()
             .map(|addr| addr.to_string())
             .unwrap_or_default();
-        info!("Starting WebSocket server on {}", addr);
-        tokio::spawn(async move { listen(listener, controller, event_tx).await })
+        info!("Starting WebSocket/console server on {}", addr);
+        tokio::spawn(async move { listen(listener, state).await })
     }
 
     pub async fn stop(&self) -> Result<(), String> {
@@ -119,40 +131,33 @@ impl WsServer {
     }
 
     pub fn broadcast_event(&self, event: WsEvent) {
-        let _ = self.event_tx.send(event);
+        let _ = self.state.event_tx.send(event);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
-        self.event_tx.subscribe()
+        self.state.event_tx.subscribe()
     }
 
     pub fn controller(&self) -> Option<&Arc<CallController>> {
-        self.controller.as_ref()
+        self.state.controller.as_ref()
     }
 }
 
-async fn listen(
-    listener: TcpListener,
-    controller: Option<Arc<CallController>>,
-    event_tx: broadcast::Sender<WsEvent>,
-) {
-    let state = WsState {
-        controller,
-        event_tx,
-    };
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .with_state(state);
+async fn listen(listener: TcpListener, state: WsState) {
+    let app = crate::console::app(state);
     if let Err(error) = axum::serve(listener, app).await {
-        error!(%error, "WebSocket server stopped");
+        error!(%error, "WebSocket/console server stopped");
     }
 }
 
-async fn ws_handler(State(state): State<WsState>, ws: WebSocketUpgrade) -> Response {
+pub(crate) async fn ws_handler(State(state): State<WsState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: WsState) {
+    use axum::extract::ws::Message;
+    use futures_util::{SinkExt, StreamExt};
+
     let (mut sender, mut receiver) = socket.split();
     let mut events = state.event_tx.subscribe();
     loop {

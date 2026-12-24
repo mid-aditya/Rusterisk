@@ -80,10 +80,22 @@ advertise_ip = "127.0.0.1"
 # timeout_ms = 2000
 
 [ws]
-# Optional WebSocket control server (JSON commands: originate, bridge, transfer,
-# hold, unhold, play, record; endpoint path /ws).
+# Optional WebSocket control + embedded web console server. When enabled, GET /
+# serves the console (JWT sign-in, WebRTC phone, call control) and /ws handles
+# JSON control commands (originate, bridge, transfer, hold, unhold, play, record).
 # enabled = false
 # bind_addr = "0.0.0.0:8081"
+# RBAC: configure users and a JWT secret to require login + permissions
+# (roles: admin, supervisor, agent, viewer). With no [[ws.user]] entries the
+# server runs without authentication.
+# jwt_secret = "change-me"
+# jwt_expiry_secs = 3600
+#
+# [[ws.user]]
+# username = "admin"
+# password = "change-me"
+# name = "Administrator"
+# role = "admin" # admin | supervisor | agent | viewer
 
 [webhook]
 # Optional outbound webhooks for core call events and CDR push. Deliveries are

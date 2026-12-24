@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusterisk Console</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1216;
+    --panel: #171c22;
+    --line: #2a323c;
+    --text: #e6edf3;
+    --muted: #8b98a5;
+    --accent: #4c8bf5;
+    --danger: #e5534b;
+    --ok: #3fb950;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  main { max-width: 1120px; margin: 0 auto; padding: 20px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; }
+  .brand { font-weight: 700; letter-spacing: .02em; font-size: 18px; }
+  .brand span { color: var(--muted); font-weight: 400; }
+  .session { display: flex; align-items: center; gap: 12px; color: var(--muted); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .login { max-width: 360px; margin: 48px auto; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .hint { color: var(--muted); margin: 0 0 14px; font-size: 13px; }
+  label { display: block; margin-bottom: 12px; color: var(--muted); font-size: 13px; }
+  input, textarea {
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px 10px;
+    background: #0d1117;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font: inherit;
+  }
+  textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  button {
+    padding: 8px 12px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: transparent; border-color: var(--line); color: var(--text); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .stack { margin-top: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .wide { grid-column: 1 / -1; }
+  .status { font-size: 13px; margin: 8px 0 0; color: var(--muted); }
+  .error { color: var(--danger); min-height: 20px; margin: 8px 0 0; font-size: 13px; }
+  .log {
+    background: #0d1117;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 10px;
+    min-height: 96px;
+    max-height: 280px;
+    overflow: auto;
+    margin: 10px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    color: #b7c4d1;
+  }
+  code { color: #9ecbff; }
+</style>
+</head>
+<body>
+<main>
+  <header class="topbar">
+    <div class="brand">Rusterisk <span>Console</span></div>
+    <div id="session" class="session" hidden>
+      <span id="who"></span>
+      <button id="logout" class="ghost" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <section id="login" class="card login">
+    <h1>Sign in</h1>
+    <form id="login-form">
+      <label>Username
+        <input id="username" autocomplete="username" required>
+      </label>
+      <label>Password
+        <input id="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <div id="workspace" hidden>
+    <section class="grid">
+      <article class="card">
+        <h2>WebRTC phone</h2>
+        <p class="hint">Captures the microphone, negotiates a DTLS-SRTP audio session with the server SFU and reports ICE/DTLS state.</p>
+        <div class="row">
+          <button id="phone-start" type="button">Start phone</button>
+          <button id="phone-stop" type="button" class="ghost" disabled>Hang up</button>
+        </div>
+        <p id="phone-status" class="status">Idle</p>
+      </article>
+
+      <article class="card">
+        <h2>Call control (WebSocket)</h2>
+        <p class="hint">Send JSON commands over <code>/ws</code> (originate, bridge, transfer, hold, unhold, play, record).</p>
+        <div class="row">
+          <button id="ws-connect" type="button">Connect</button>
+          <button id="ws-disconnect" type="button" class="ghost" disabled>Disconnect</button>
+        </div>
+        <form id="ws-form" class="stack">
+          <label>Command JSON
+            <textarea id="ws-command" rows="3">{"command":"originate","from":"alice","to":"bob"}</textarea>
+          </label>
+          <button type="submit">Send</button>
+        </form>
+        <pre id="ws-log" class="log"></pre>
+      </article>
+
+      <article class="card wide">
+        <h2>Console API</h2>
+        <p class="hint">Protected REST endpoints use the JWT from sign-in (RBAC permissions are enforced server-side).</p>
+        <div class="row">
+          <button id="refresh-me" type="button" class="ghost">GET /auth/me</button>
+          <button id="refresh-calls" type="button" class="ghost">GET /calls</button>
+          <button id="refresh-queues" type="button" class="ghost">GET /queues</button>
+          <button id="refresh-cdrs" type="button" class="ghost">GET /cdrs</button>
+        </div>
+        <pre id="api-log" class="log"></pre>
+      </article>
+    </section>
+  </div>
+</main>
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const state = { token: null, user: null, pc: null, stream: null, peerId: null, ws: null };
+
+  function show(id, visible) { $(id).hidden = !visible; }
+
+  function appendLog(id, label, payload) {
+    const stamp = new Date().toISOString();
+    const detail = payload === undefined ? "" : "\n" + (typeof payload === "string" ? payload : JSON.stringify(payload, null, 2));
+    const el = $(id);
+    el.textContent = stamp + " " + label + detail + "\n\n" + el.textContent;
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({}, opts.headers || {});
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+    const response = await fetch(path, Object.assign({}, opts, { headers }));
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
+    return { ok: response.ok, status: response.status, data };
+  }
+
+  function setPhoneStatus(text) { $("phone-status").textContent = text; }
+
+  function logWs(label, payload) {
+    appendLog("ws-log", label, payload);
+  }
+
+  $("login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    $("login-error").textContent = "";
+    const res = await api("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username: $("username").value, password: $("password").value })
+    });
+    if (!res.ok) {
+      $("login-error").textContent = (res.data && res.data.error) || ("Sign-in failed (" + res.status + ")");
+      return;
+    }
+    state.token = res.data.token;
+    state.user = res.data.user;
+    $("who").textContent = res.data.user.name + " (" + res.data.user.role + ")";
+    show("session", true);
+    show("login", false);
+    show("workspace", true);
+    appendLog("api-log", "Signed in", res.data.user);
+  });
+
+  $("logout").addEventListener("click", () => {
+    stopPhone();
+    closeWs();
+    state.token = null;
+    state.user = null;
+    $("who").textContent = "";
+    show("login", true);
+    show("session", false);
+    show("workspace", false);
+    $("api-log").textContent = "";
+    $("ws-log").textContent = "";
+  });
+
+  function waitForIceGathering(pc, timeoutMs) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (pc.iceGatheringState === "complete") {
+          pc.removeEventListener("icegatheringstatechange", done);
+          resolve();
+        }
+      };
+      pc.addEventListener("icegatheringstatechange", done);
+      setTimeout(() => {
+        pc.removeEventListener("icegatheringstatechange", done);
+        resolve();
+      }, timeoutMs || 1500);
+    });
+  }
+
+  async function startPhone() {
+    if (state.pc) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setPhoneStatus("getUserMedia unavailable (use HTTPS or localhost)");
+      return;
+    }
+    try {
+      setPhoneStatus("Requesting microphone...");
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      state.stream = stream;
+      state.pc = pc;
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          const audio = new Audio();
+          audio.srcObject = event.streams[0];
+          audio.autoplay = true;
+          audio.play().catch(() => {});
+        }
+        setPhoneStatus("Remote audio received");
+      };
+      pc.onconnectionstatechange = () => setPhoneStatus("WebRTC: " + pc.connectionState);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      setPhoneStatus("Gathering ICE candidates...");
+      await waitForIceGathering(pc);
+      setPhoneStatus("Sending offer...");
+      const res = await api("/api/v1/webrtc/offer", {
+        method: "POST",
+        body: JSON.stringify({ sdp: pc.localDescription.sdp })
+      });
+      if (!res.ok) {
+        setPhoneStatus("Offer failed (" + res.status + "): " + JSON.stringify(res.data));
+        await stopPhone();
+        return;
+      }
+      state.peerId = res.data.peer_id;
+      await pc.setRemoteDescription({ type: "answer", sdp: res.data.sdp });
+      $("phone-start").disabled = true;
+      $("phone-stop").disabled = false;
+      setPhoneStatus("Negotiating with SFU...");
+    } catch (error) {
+      setPhoneStatus("Phone error: " + (error && error.message ? error.message : String(error)));
+      await stopPhone();
+    }
+  }
+
+  async function stopPhone() {
+    const peerId = state.peerId;
+    state.peerId = null;
+    if (state.pc) {
+      try { state.pc.close(); } catch (_) {}
+      state.pc = null;
+    }
+    if (state.stream) {
+      state.stream.getTracks().forEach((track) => track.stop());
+      state.stream = null;
+    }
+    if (peerId && state.token) {
+      try {
+        await api("/api/v1/webrtc/" + encodeURIComponent(peerId), { method: "DELETE" });
+      } catch (_) {}
+    }
+    $("phone-start").disabled = false;
+    $("phone-stop").disabled = true;
+    setPhoneStatus("Idle");
+  }
+
+  $("phone-start").addEventListener("click", startPhone);
+  $("phone-stop").addEventListener("click", stopPhone);
+
+  function wsUrl() {
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    return scheme + "://" + location.host + "/ws?token=" + encodeURIComponent(state.token || "");
+  }
+
+  function connectWs() {
+    if (state.ws) return;
+    const ws = new WebSocket(wsUrl());
+    state.ws = ws;
+    ws.onopen = () => {
+      $("ws-connect").disabled = true;
+      $("ws-disconnect").disabled = false;
+      logWs("Connected");
+    };
+    ws.onmessage = (event) => {
+      try { logWs("Message", JSON.parse(event.data)); } catch (_) { logWs("Message", event.data); }
+    };
+    ws.onclose = () => {
+      state.ws = null;
+      $("ws-connect").disabled = false;
+      $("ws-disconnect").disabled = true;
+      logWs("Disconnected");
+    };
+    ws.onerror = () => logWs("WebSocket error (check permissions/token)");
+  }
+
+  function closeWs() {
+    if (state.ws) {
+      state.ws.close();
+      state.ws = null;
+    }
+  }
+
+  $("ws-connect").addEventListener("click", connectWs);
+  $("ws-disconnect").addEventListener("click", closeWs);
+  $("ws-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.ws || state.ws.readyState !== 1) {
+      logWs("Not connected");
+      return;
+    }
+    try {
+      const payload = JSON.parse($("ws-command").value);
+      state.ws.send(JSON.stringify(payload));
+      logWs("Sent", payload);
+    } catch (error) {
+      logWs("Invalid JSON: " + error.message);
+    }
+  });
+
+  async function refresh(path, label) {
+    const res = await api(path);
+    appendLog("api-log", label + " -> " + res.status, res.data);
+  }
+
+  $("refresh-me").addEventListener("click", () => refresh("/api/v1/auth/me", "GET /auth/me"));
+  $("refresh-calls").addEventListener("click", () => refresh("/api/v1/calls", "GET /calls"));
+  $("refresh-queues").addEventListener("click", () => refresh("/api/v1/queues", "GET /queues"));
+  $("refresh-cdrs").addEventListener("click", () => refresh("/api/v1/cdrs", "GET /cdrs"));
+})();
+</script>
+</body>
+</html>

@@ -10,14 +10,14 @@ use pbx_acd::{
     MusicOnHold, QueueConfig, QueueId, Store,
 };
 use pbx_api::{
-    CallController, WebhookConfig, WebhookEndpoint, WebhookManager, WsConfig as ApiWsConfig,
-    WsServer,
+    AuthConfig, AuthManager, CallController, Role, UserConfig, WebhookConfig, WebhookEndpoint,
+    WebhookManager, WsConfig as ApiWsConfig, WsServer,
 };
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
 use pbx_dialplan::Parser;
 use pbx_media::turn::TurnServer;
-use pbx_media::webrtc::WebRtcSfu;
+use pbx_media::webrtc::{SfuEvent, WebRtcSfu};
 use pbx_sip::{
     DialplanOptions, InboundMessage, Outbound, SecurityPolicy, SipHandler, TransactionLayer,
     TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
@@ -150,17 +150,30 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         None => None,
     };
 
-    if config.webrtc.enabled {
+    let webrtc_sfu: Option<Arc<WebRtcSfu>> = if config.webrtc.enabled {
         let bind_ip: std::net::IpAddr = config.webrtc.bind_ip.parse()?;
         let (mut sfu, mut sfu_events) = WebRtcSfu::bind(bind_ip).await?;
         info!(webrtc = %sfu.local_addr()?, "WebRTC SFU bound (str0m)");
         sfu.start();
+        let sfu = Arc::new(sfu);
+        let forwarder = sfu.clone();
         tokio::spawn(async move {
             while let Some(event) = sfu_events.recv().await {
-                info!(?event, "webrtc sfu event");
+                match &event {
+                    SfuEvent::MediaDataReceived {
+                        from_peer_id,
+                        media_data,
+                    } => {
+                        forwarder.forward_media_data(from_peer_id, media_data);
+                    }
+                    _ => info!(?event, "webrtc sfu event"),
+                }
             }
         });
-    }
+        Some(sfu)
+    } else {
+        None
+    };
 
     let _turn_server = if config.turn.enabled {
         let bind_ip: std::net::IpAddr = config.turn.bind_ip.parse()?;
@@ -269,15 +282,55 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
 
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<Outbound>();
     let _ws_handle = if config.ws.enabled {
+        let auth = if config.ws.users.is_empty() {
+            None
+        } else {
+            let secret = config.ws.jwt_secret.clone().ok_or_else(|| {
+                anyhow::anyhow!("ws.jwt_secret is required when [[ws.user]] is configured")
+            })?;
+            let mut auth_config = AuthConfig::default();
+            auth_config.jwt_secret = secret;
+            auth_config.jwt_expiry_secs = config.ws.jwt_expiry_secs;
+            for user in &config.ws.users {
+                let role = Role::from_token(&user.role)
+                    .ok_or_else(|| anyhow::anyhow!("invalid ws user role: {}", user.role))?;
+                let name = if user.name.trim().is_empty() {
+                    user.username.clone()
+                } else {
+                    user.name.clone()
+                };
+                auth_config.users.insert(
+                    user.username.clone(),
+                    UserConfig {
+                        username: user.username.clone(),
+                        password: user.password.clone(),
+                        name,
+                        role,
+                    },
+                );
+            }
+            info!(users = config.ws.users.len(), "console RBAC enabled");
+            Some(Arc::new(AuthManager::new(auth_config)))
+        };
         let controller = Arc::new(CallController::new(handler.clone(), control_tx.clone()));
-        let ws = WsServer::with_controller(
+        let mut ws = WsServer::with_controller(
             ApiWsConfig {
                 bind_addr: config.ws.bind_addr.clone(),
                 ..ApiWsConfig::default()
             },
             controller,
         );
-        info!(bind = %config.ws.bind_addr, "WebSocket control server enabled");
+        if let Some(auth) = auth {
+            ws = ws.with_auth(auth);
+        }
+        if let Some(webrtc) = webrtc_sfu.clone() {
+            ws = ws.with_webrtc(webrtc);
+        }
+        info!(
+            bind = %config.ws.bind_addr,
+            console = true,
+            "WebSocket/console server enabled"
+        );
         Some(ws.start())
     } else {
         None

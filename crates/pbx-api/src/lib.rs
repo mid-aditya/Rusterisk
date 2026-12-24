@@ -7,6 +7,7 @@
 //! - Webhook system for external integrations (CRM, etc.)
 
 pub mod auth;
+mod console;
 pub mod control;
 pub mod grpc;
 pub mod metrics;
@@ -14,7 +15,7 @@ pub mod rest;
 pub mod webhook;
 pub mod ws;
 
-pub use auth::{AuthConfig, AuthManager, Claims};
+pub use auth::{ApiKeyConfig, AuthConfig, AuthError, AuthManager, Claims, Role, UserConfig};
 pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};
 pub use metrics::{MetricsConfig, MetricsExporter};

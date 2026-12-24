@@ -39,3 +39,4 @@ opentelemetry-otlp = { workspace = true }
 
 [dev-dependencies]
 hound = { workspace = true }
+str0m = { workspace = true }

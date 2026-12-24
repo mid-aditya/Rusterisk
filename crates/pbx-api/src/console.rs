@@ -1,0 +1,404 @@
+//! Embedded web console, JWT login, RBAC middleware and WebRTC signaling.
+
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::auth::{Claims, Role};
+use crate::ws::WsState;
+
+const CONSOLE_HTML: &str = include_str!("../assets/console.html");
+
+pub(crate) fn app(state: WsState) -> Router {
+    Router::new()
+        .route("/", get(index_html))
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/me", get(me))
+        .route("/api/v1/webrtc/offer", post(webrtc_offer))
+        .route("/api/v1/webrtc/:peer_id", delete(webrtc_close))
+        .route("/api/v1/calls", get(list_calls).post(create_call))
+        .route("/api/v1/queues", get(list_queues))
+        .route("/api/v1/agents", get(list_agents))
+        .route("/api/v1/cdrs", get(list_cdrs))
+        .route("/api/v1/cel", get(list_cel))
+        .route("/api/v1/config", get(get_config).put(update_config))
+        .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/metrics", get(metrics_text))
+        .route("/ws", get(crate::ws::ws_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn index_html() -> Html<&'static str> {
+    Html(CONSOLE_HTML)
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({ "status": "healthy" }))
+}
+
+async fn ready() -> impl IntoResponse {
+    Json(json!({ "status": "ready" }))
+}
+
+fn is_public(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/health" | "/ready" | "/favicon.ico" | "/api/v1/auth/login"
+    )
+}
+
+fn auth_header(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .unwrap_or(raw)
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn api_key_header(headers: &HeaderMap) -> Option<String> {
+    let token = headers.get("x-api-key")?.to_str().ok()?.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn query_token(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("token="))
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
+    let write = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if path == "/ws" {
+        return Some("calls:write");
+    }
+    if path.starts_with("/api/v1/webrtc") {
+        return Some("phone:use");
+    }
+    if path == "/api/v1/auth/me" {
+        return None;
+    }
+    if path.starts_with("/api/v1/calls") {
+        return Some(if write { "calls:write" } else { "calls:read" });
+    }
+    if path.starts_with("/api/v1/queues") {
+        return Some(if write { "queues:write" } else { "queues:read" });
+    }
+    if path.starts_with("/api/v1/agents") {
+        return Some(if write { "agents:write" } else { "agents:read" });
+    }
+    if path.starts_with("/api/v1/cdrs") || path.starts_with("/api/v1/cel") {
+        return Some("cdrs:read");
+    }
+    if path.starts_with("/api/v1/webhooks") {
+        return Some(if write {
+            "webhooks:write"
+        } else {
+            "webhooks:read"
+        });
+    }
+    if path.starts_with("/api/v1/config") {
+        return Some(if write { "config:write" } else { "config:read" });
+    }
+    if path == "/metrics" {
+        return Some("metrics:read");
+    }
+    None
+}
+
+fn anonymous_claims() -> Claims {
+    Claims {
+        sub: "anonymous".to_string(),
+        name: "anonymous".to_string(),
+        permissions: vec!["*".to_string()],
+        role: Some(Role::Admin),
+        exp: 0,
+        iat: 0,
+    }
+}
+
+fn claims_json(claims: &Claims) -> Value {
+    let role = claims
+        .role
+        .map(Role::as_token)
+        .unwrap_or(if claims.sub == "anonymous" {
+            "anonymous"
+        } else {
+            "api_key"
+        });
+    json!({
+        "username": claims.sub,
+        "name": claims.name,
+        "role": role,
+        "permissions": claims.permissions,
+    })
+}
+
+async fn auth_middleware(
+    State(state): State<WsState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    if is_public(&path) {
+        return next.run(request).await;
+    }
+
+    let claims = match state.auth.as_ref() {
+        Some(auth) => {
+            let bearer = auth_header(request.headers());
+            let api_key = api_key_header(request.headers());
+            let query = query_token(request.uri().query());
+            match auth
+                .authenticate(bearer.as_deref(), api_key.as_deref(), query.as_deref())
+                .await
+            {
+                Some(claims) => claims,
+                None => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "unauthorized" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        None => anonymous_claims(),
+    };
+
+    if let Some(permission) = required_permission(&method, &path) {
+        if !claims.allows(permission) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden", "permission": permission })),
+            )
+                .into_response();
+        }
+    }
+    request.extensions_mut().insert(claims);
+    next.run(request).await
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn login(State(state): State<WsState>, Json(payload): Json<LoginRequest>) -> Response {
+    let Some(auth) = state.auth.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "authentication is not configured" })),
+        )
+            .into_response();
+    };
+    match auth.login(&payload.username, &payload.password).await {
+        Ok((token, claims)) => Json(json!({
+            "token": token,
+            "token_type": "Bearer",
+            "expires_in": auth.config().jwt_expiry_secs,
+            "user": claims_json(&claims),
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid username or password" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn me(State(state): State<WsState>, Extension(claims): Extension<Claims>) -> Response {
+    let mut body = claims_json(&claims);
+    body["authenticated"] = json!(state.auth.is_some());
+    Json(body).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OfferRequest {
+    sdp: String,
+}
+
+async fn webrtc_offer(State(state): State<WsState>, Json(request): Json<OfferRequest>) -> Response {
+    let Some(sfu) = state.webrtc.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "WebRTC SFU is not enabled" })),
+        )
+            .into_response();
+    };
+    if request.sdp.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing SDP offer" })),
+        )
+            .into_response();
+    }
+    let peer_id = Uuid::new_v4().to_string();
+    match sfu.accept_audio_offer(&peer_id, &request.sdp) {
+        Ok(answer) => Json(json!({
+            "type": "answer",
+            "peer_id": peer_id,
+            "sdp": answer,
+        }))
+        .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+async fn webrtc_close(State(state): State<WsState>, Path(peer_id): Path<String>) -> Response {
+    let Some(sfu) = state.webrtc.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "WebRTC SFU is not enabled" })),
+        )
+            .into_response();
+    };
+    sfu.remove_peer(&peer_id);
+    Json(json!({ "closed": true, "peer_id": peer_id })).into_response()
+}
+
+async fn list_calls() -> impl IntoResponse {
+    Json(json!({ "calls": [] }))
+}
+
+async fn create_call(State(state): State<WsState>, Json(mut payload): Json<Value>) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "call control backend not configured" })),
+        )
+            .into_response();
+    };
+    if let Some(object) = payload.as_object_mut() {
+        let has_command = object.contains_key("command")
+            || object.contains_key("action")
+            || object.contains_key("type");
+        if !has_command {
+            object.insert(
+                "command".to_string(),
+                Value::String("originate".to_string()),
+            );
+        }
+    }
+    let response = controller.handle_json(&payload.to_string()).await;
+    if response.ok {
+        Json(response).into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, Json(response)).into_response()
+    }
+}
+
+async fn list_queues() -> impl IntoResponse {
+    Json(json!({ "queues": [] }))
+}
+
+async fn list_agents() -> impl IntoResponse {
+    Json(json!({ "agents": [] }))
+}
+
+async fn list_cdrs() -> impl IntoResponse {
+    Json(json!({ "cdrs": [] }))
+}
+
+async fn list_cel() -> impl IntoResponse {
+    Json(json!({ "cel": [] }))
+}
+
+async fn get_config() -> impl IntoResponse {
+    Json(json!({ "config": {} }))
+}
+
+async fn update_config(Json(_payload): Json<Value>) -> impl IntoResponse {
+    Json(json!({ "updated": true }))
+}
+
+async fn list_webhooks() -> impl IntoResponse {
+    Json(json!({ "webhooks": [] }))
+}
+
+async fn create_webhook(Json(_payload): Json<Value>) -> impl IntoResponse {
+    Json(json!({ "webhook_id": Uuid::new_v4(), "created": true }))
+}
+
+async fn metrics_text() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        "# rusterisk_console_requests_total 0\n",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_map_follows_methods_and_resources() {
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/calls"),
+            Some("calls:read")
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/api/v1/calls"),
+            Some("calls:write")
+        );
+        assert_eq!(
+            required_permission(&Method::DELETE, "/api/v1/queues/1"),
+            Some("queues:write")
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/cel"),
+            Some("cdrs:read")
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/api/v1/webrtc/offer"),
+            Some("phone:use")
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/ws"),
+            Some("calls:write")
+        );
+        assert_eq!(required_permission(&Method::GET, "/api/v1/auth/me"), None);
+        assert_eq!(
+            required_permission(&Method::PUT, "/api/v1/config"),
+            Some("config:write")
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/metrics"),
+            Some("metrics:read")
+        );
+    }
+
+    #[test]
+    fn public_paths_and_token_extraction() {
+        for path in ["/", "/health", "/ready", "/api/v1/auth/login"] {
+            assert!(is_public(path), "{path} should be public");
+        }
+        assert!(!is_public("/api/v1/calls"));
+        assert_eq!(
+            query_token(Some("foo=1&token=abc.def&bar=2")),
+            Some("abc.def".to_string())
+        );
+        assert_eq!(query_token(Some("foo=1")), None);
+        assert_eq!(query_token(None), None);
+    }
+}

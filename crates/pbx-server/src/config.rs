@@ -276,10 +276,34 @@ pub struct WsConfig {
     pub enabled: bool,
     #[serde(default = "default_ws_bind_addr")]
     pub bind_addr: String,
+    #[serde(default)]
+    pub jwt_secret: Option<String>,
+    #[serde(default = "default_ws_jwt_expiry_secs")]
+    pub jwt_expiry_secs: u64,
+    #[serde(default, rename = "user")]
+    pub users: Vec<WsUserConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WsUserConfig {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_ws_user_role")]
+    pub role: String,
 }
 
 fn default_ws_bind_addr() -> String {
     "0.0.0.0:8081".to_string()
+}
+
+fn default_ws_jwt_expiry_secs() -> u64 {
+    3600
+}
+
+fn default_ws_user_role() -> String {
+    "viewer".to_string()
 }
 
 impl Default for WsConfig {
@@ -287,6 +311,9 @@ impl Default for WsConfig {
         Self {
             enabled: false,
             bind_addr: default_ws_bind_addr(),
+            jwt_secret: None,
+            jwt_expiry_secs: default_ws_jwt_expiry_secs(),
+            users: Vec::new(),
         }
     }
 }
@@ -442,6 +469,9 @@ mod tests {
         assert_eq!(config.router.timeout_ms, 2_000);
         assert!(!config.ws.enabled);
         assert_eq!(config.ws.bind_addr, "0.0.0.0:8081");
+        assert!(config.ws.jwt_secret.is_none());
+        assert_eq!(config.ws.jwt_expiry_secs, 3600);
+        assert!(config.ws.users.is_empty());
         assert_eq!(config.webhook.retry_attempts, 3);
         assert_eq!(config.webhook.timeout_secs, 5);
         assert_eq!(config.webhook.retry_backoff_ms, 250);
@@ -721,6 +751,40 @@ mod tests {
         assert!(!disabled.enabled);
         assert!(disabled.events.is_empty());
         assert!(disabled.secret.is_none());
+    }
+
+    #[test]
+    fn ws_console_rbac_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [ws]
+            enabled = true
+            bind_addr = "127.0.0.1:8081"
+            jwt_secret = "console-secret"
+            jwt_expiry_secs = 1800
+
+            [[ws.user]]
+            username = "admin"
+            password = "admin-pass"
+            name = "Administrator"
+            role = "admin"
+
+            [[ws.user]]
+            username = "viewer"
+            password = "view-pass"
+        "#;
+        let config: Config = toml::from_str(text).expect("ws console config parses");
+        assert!(config.ws.enabled);
+        assert_eq!(config.ws.jwt_secret.as_deref(), Some("console-secret"));
+        assert_eq!(config.ws.jwt_expiry_secs, 1800);
+        assert_eq!(config.ws.users.len(), 2);
+        assert_eq!(config.ws.users[0].username, "admin");
+        assert_eq!(config.ws.users[0].role, "admin");
+        assert_eq!(config.ws.users[0].name, "Administrator");
+        assert_eq!(config.ws.users[1].username, "viewer");
+        assert_eq!(config.ws.users[1].role, "viewer");
     }
 
     #[test]

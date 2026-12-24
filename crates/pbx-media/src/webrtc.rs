@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -82,12 +82,20 @@ pub enum SfuEvent {
 pub struct WebRtcSfu {
     /// The UDP socket for receiving ICE/DTLS/SRTP packets
     socket: Arc<UdpSocket>,
-    /// Active peers in the conference
-    peers: HashMap<String, WebRtcPeer>,
+    /// Active peers in the conference (shared with the event loop)
+    peers: Arc<Mutex<HashMap<String, WebRtcPeer>>>,
     /// Event sender for SFU events
     event_tx: mpsc::UnboundedSender<SfuEvent>,
     /// Task handle for the main event loop
     task_handle: Option<JoinHandle<()>>,
+}
+
+fn lock_peers(
+    peers: &Mutex<HashMap<String, WebRtcPeer>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, WebRtcPeer>> {
+    peers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl WebRtcSfu {
@@ -101,7 +109,7 @@ impl WebRtcSfu {
         Ok((
             Self {
                 socket,
-                peers: HashMap::new(),
+                peers: Arc::new(Mutex::new(HashMap::new())),
                 event_tx,
                 task_handle: None,
             },
@@ -116,12 +124,9 @@ impl WebRtcSfu {
 
     /// Add a new WebRTC peer to the conference
     /// Returns the local SDP offer that should be sent to the remote peer
-    pub async fn add_peer(
-        &mut self,
-        peer_id: String,
-        media_kind: MediaKind,
-    ) -> Result<String, String> {
-        if self.peers.contains_key(&peer_id) {
+    pub async fn add_peer(&self, peer_id: String, media_kind: MediaKind) -> Result<String, String> {
+        let exists = lock_peers(&self.peers).contains_key(&peer_id);
+        if exists {
             return Err(format!("Peer {} already exists", peer_id));
         }
 
@@ -163,7 +168,7 @@ impl WebRtcSfu {
             pending_offer: Some(pending),
         };
 
-        self.peers.insert(peer_id.clone(), peer);
+        lock_peers(&self.peers).insert(peer_id.clone(), peer);
 
         // Emit event
         let _ = self.event_tx.send(SfuEvent::PeerJoined {
@@ -180,12 +185,13 @@ impl WebRtcSfu {
 
     /// Accept a remote SDP offer for a new peer and return the local SDP answer.
     pub fn accept_offer(
-        &mut self,
+        &self,
         peer_id: &str,
         media_kind: MediaKind,
         offer_sdp: &str,
     ) -> Result<String, String> {
-        if self.peers.contains_key(peer_id) {
+        let exists = lock_peers(&self.peers).contains_key(peer_id);
+        if exists {
             return Err(format!("Peer {peer_id} already exists"));
         }
         let offer =
@@ -201,7 +207,7 @@ impl WebRtcSfu {
             .accept_offer(offer)
             .map_err(|e| format!("Failed to accept offer: {e}"))?;
         let sdp = answer.to_sdp_string();
-        self.peers.insert(
+        lock_peers(&self.peers).insert(
             peer_id.to_string(),
             WebRtcPeer {
                 peer_id: peer_id.to_string(),
@@ -220,9 +226,15 @@ impl WebRtcSfu {
         Ok(sdp)
     }
 
+    /// Accept a remote audio SDP offer and return the local SDP answer.
+    pub fn accept_audio_offer(&self, peer_id: &str, offer_sdp: &str) -> Result<String, String> {
+        self.accept_offer(peer_id, MediaKind::Audio, offer_sdp)
+    }
+
     /// Set the remote SDP answer for a peer
-    pub fn set_remote_answer(&mut self, peer_id: &str, answer: SdpAnswer) -> Result<(), String> {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
+    pub fn set_remote_answer(&self, peer_id: &str, answer: SdpAnswer) -> Result<(), String> {
+        let mut peers = lock_peers(&self.peers);
+        if let Some(peer) = peers.get_mut(peer_id) {
             let pending = peer
                 .pending_offer
                 .take()
@@ -241,8 +253,9 @@ impl WebRtcSfu {
     }
 
     /// Add a remote ICE candidate for a peer
-    pub fn add_ice_candidate(&mut self, peer_id: &str, candidate: Candidate) -> Result<(), String> {
-        if let Some(peer) = self.peers.get_mut(peer_id) {
+    pub fn add_ice_candidate(&self, peer_id: &str, candidate: Candidate) -> Result<(), String> {
+        let mut peers = lock_peers(&self.peers);
+        if let Some(peer) = peers.get_mut(peer_id) {
             peer.rtc.add_remote_candidate(candidate);
             Ok(())
         } else {
@@ -251,8 +264,8 @@ impl WebRtcSfu {
     }
 
     /// Remove a peer from the conference
-    pub fn remove_peer(&mut self, peer_id: &str) {
-        if self.peers.remove(peer_id).is_some() {
+    pub fn remove_peer(&self, peer_id: &str) {
+        if lock_peers(&self.peers).remove(peer_id).is_some() {
             let _ = self.event_tx.send(SfuEvent::PeerLeft {
                 peer_id: peer_id.to_string(),
             });
@@ -261,7 +274,7 @@ impl WebRtcSfu {
 
     /// Check if a peer is connected (ICE + DTLS + SRTP established)
     pub fn is_peer_connected(&self, peer_id: &str) -> bool {
-        self.peers
+        lock_peers(&self.peers)
             .get(peer_id)
             .map(|p| p.rtc.is_connected())
             .unwrap_or(false)
@@ -269,12 +282,12 @@ impl WebRtcSfu {
 
     /// Get the peer's SSRC
     pub fn get_ssrc(&self, peer_id: &str) -> Option<u32> {
-        self.peers.get(peer_id).map(|p| p.ssrc)
+        lock_peers(&self.peers).get(peer_id).map(|p| p.ssrc)
     }
 
     /// Forward media data to all other connected peers using the Writer API
     pub fn forward_media_data(
-        &mut self,
+        &self,
         from_peer_id: &str,
         media_data: &Arc<str0m::media::MediaData>,
     ) {
@@ -287,7 +300,8 @@ impl WebRtcSfu {
         let rid = media_data.rid.clone();
         let params = media_data.params.clone();
 
-        for (peer_id, peer) in self.peers.iter_mut() {
+        let mut peers = lock_peers(&self.peers);
+        for (peer_id, peer) in peers.iter_mut() {
             if peer_id != from_peer_id && peer.rtc.is_connected() {
                 if let Some(mid) = peer.media_mid {
                     if let Some(writer) = peer.rtc.writer(mid) {
@@ -318,44 +332,46 @@ impl WebRtcSfu {
     /// Start the SFU event loop
     pub fn start(&mut self) {
         let socket = self.socket.clone();
-        let mut peers = std::mem::take(&mut self.peers);
+        let peers = self.peers.clone();
         let event_tx = self.event_tx.clone();
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
 
             loop {
-                // Poll for output from all peers
-                for (peer_id, peer) in peers.iter_mut() {
-                    // Poll RTC output
-                    while let Ok(output) = peer.rtc.poll_output() {
-                        match output {
-                            Output::Transmit(transmit) => {
-                                if let Err(e) = socket
-                                    .send_to(&transmit.contents, transmit.destination)
-                                    .await
-                                {
-                                    warn!(peer_id = %peer_id, error = %e, "Failed to send datagram");
+                let mut transmits = Vec::new();
+                let mut next_timeout = Instant::now() + Duration::from_millis(50);
+                {
+                    let mut guard = lock_peers(&peers);
+                    for (peer_id, peer) in guard.iter_mut() {
+                        loop {
+                            match peer.rtc.poll_output() {
+                                Ok(Output::Transmit(transmit)) => transmits.push(transmit),
+                                Ok(Output::Event(event)) => {
+                                    Self::handle_event(&event_tx, peer_id, event);
                                 }
-                            }
-                            Output::Event(event) => {
-                                Self::handle_event(&event_tx, peer_id, event);
-                            }
-                            Output::Timeout(_timeout) => {
-                                // Timeout - we'll handle in the next iteration
+                                Ok(Output::Timeout(timeout)) => {
+                                    next_timeout = next_timeout.min(timeout);
+                                    break;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
                 }
-
-                // Calculate next timeout - use a fixed small timeout
-                let next_timeout = Instant::now() + Duration::from_millis(50);
+                for transmit in transmits {
+                    if let Err(e) = socket
+                        .send_to(&transmit.contents, transmit.destination)
+                        .await
+                    {
+                        warn!(error = %e, "Failed to send datagram");
+                    }
+                }
 
                 // Wait for incoming packets or timeout
-                let wait_duration = next_timeout.saturating_duration_since(Instant::now());
-                if wait_duration.is_zero() {
-                    continue;
-                }
+                let wait_duration = next_timeout
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
 
                 // Use select to wait for either socket data or timeout
                 tokio::select! {
@@ -364,9 +380,9 @@ impl WebRtcSfu {
                         match res {
                             Ok((len, src)) => {
                                 let data = Bytes::copy_from_slice(&buf[..len]);
-                                for (peer_id, peer) in peers.iter_mut() {
-                                    // Create a Receive struct for the incoming data
-                                    let local_addr = socket.local_addr().unwrap_or(src);
+                                let local_addr = socket.local_addr().unwrap_or(src);
+                                let mut guard = lock_peers(&peers);
+                                for (peer_id, peer) in guard.iter_mut() {
                                     let receive = Receive::new(
                                         Protocol::Udp,
                                         src,
@@ -498,7 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_peer_generates_offer() {
-        let (mut sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        let (sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
             .await
             .expect("Failed to bind SFU");
 
@@ -513,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_offer_returns_answer_accepted_by_offerer() {
-        let (mut sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        let (sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
             .await
             .expect("Failed to bind SFU");
 
@@ -534,5 +550,34 @@ mod tests {
             .sdp_api()
             .accept_answer(pending, answer)
             .expect("offerer accepts answer");
+    }
+
+    #[tokio::test]
+    async fn accepts_audio_offer_while_event_loop_runs() {
+        let (mut sfu, _rx) = WebRtcSfu::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("Failed to bind SFU");
+        sfu.start();
+        let sfu = Arc::new(sfu);
+
+        let mut offerer = RtcConfig::new().build(Instant::now());
+        let mut sdp_api = offerer.sdp_api();
+        sdp_api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let Some((offer, pending)) = sdp_api.apply() else {
+            panic!("offer should be generated");
+        };
+        let offer_sdp = offer.to_sdp_string();
+        let answer_sdp = sfu
+            .accept_audio_offer("peer-live", &offer_sdp)
+            .expect("accept offer while running");
+        let answer = SdpAnswer::from_sdp_string(&answer_sdp).expect("parse answer");
+        offerer
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("offerer accepts answer");
+        assert!(sfu.get_ssrc("peer-live").is_some());
+        sfu.remove_peer("peer-live");
+        assert!(sfu.get_ssrc("peer-live").is_none());
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
