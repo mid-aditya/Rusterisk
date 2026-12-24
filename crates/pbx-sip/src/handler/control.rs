@@ -320,6 +320,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: None,
                 record_file: None,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );

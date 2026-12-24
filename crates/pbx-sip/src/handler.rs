@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use fastrand;
+use pbx_acd::{AcEngine, AgentId, AgentState, QueueId, QueuedCall};
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
 use pbx_core::model::{
@@ -26,6 +27,7 @@ use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
 use pbx_media::{PlaybackHandle, RtpRelay};
 use tracing::{debug, trace, warn};
+use uuid::Uuid;
 
 use crate::digest;
 use crate::message::{
@@ -92,6 +94,10 @@ enum DialplanRoute {
         destination: String,
         record: Option<String>,
     },
+    Queue {
+        queue: String,
+        record: Option<String>,
+    },
     Local {
         playback: Vec<String>,
         record: Option<String>,
@@ -100,6 +106,13 @@ enum DialplanRoute {
         code: u16,
         reason: String,
     },
+}
+
+#[derive(Clone)]
+struct QueueLegInfo {
+    queue_id: QueueId,
+    queued_call_id: Uuid,
+    agent_id: AgentId,
 }
 
 enum WebhookPrecheck {
@@ -246,12 +259,17 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
             record,
         };
     }
-    if flow.actions.iter().any(|action| {
-        matches!(
-            action,
-            DialplanAction::Queue { .. } | DialplanAction::Voicemail { .. }
-        )
+    if let Some(queue) = flow.actions.iter().find_map(|action| match action {
+        DialplanAction::Queue { queue } => Some(queue.clone()),
+        _ => None,
     }) {
+        return DialplanRoute::Queue { queue, record };
+    }
+    if flow
+        .actions
+        .iter()
+        .any(|action| matches!(action, DialplanAction::Voicemail { .. }))
+    {
         return DialplanRoute::Reject {
             code: 503,
             reason: "Service Unavailable".to_string(),
@@ -294,6 +312,8 @@ struct CallLeg {
     local_playback: Option<Vec<String>>,
     /// Dialplan `Record(...)` destination for this call
     record_file: Option<String>,
+    /// Queue/agent assignment for calls routed through the ACD
+    queue: Option<QueueLegInfo>,
     /// Active playback tasks (stopped when the leg is torn down)
     playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
 }
@@ -486,6 +506,7 @@ pub struct SipHandler {
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
     dialplan_options: DialplanOptions,
+    acd: Option<Arc<AcEngine>>,
     webhook_router: Option<WebhookRouter>,
     pending_routes: DashMap<String, DialplanRoute>,
     pending_control: DashMap<String, control::PendingControl>,
@@ -511,6 +532,7 @@ impl SipHandler {
             security: None,
             dialplan: None,
             dialplan_options: DialplanOptions::default(),
+            acd: None,
             webhook_router: None,
             pending_routes: DashMap::new(),
             pending_control: DashMap::new(),
@@ -540,6 +562,11 @@ impl SipHandler {
 
     pub fn with_dialplan_options(mut self, options: DialplanOptions) -> Self {
         self.dialplan_options = options;
+        self
+    }
+
+    pub fn with_acd(mut self, acd: Arc<AcEngine>) -> Self {
+        self.acd = Some(acd);
         self
     }
 
@@ -614,6 +641,71 @@ impl SipHandler {
             }
         };
         Ok(classify_flow(&flow))
+    }
+
+    fn prepare_queue_call(
+        &self,
+        target: &str,
+        queue_name: &str,
+        msg: &SipMessage,
+    ) -> Option<(String, QueueLegInfo)> {
+        let acd = self.acd.as_ref()?;
+        let queue = acd.queue_by_name(queue_name)?;
+        let queued_call_id = Uuid::new_v4();
+        let from = msg.header("From").and_then(uri_user).unwrap_or_default();
+        let now = chrono::Utc::now();
+        let call = QueuedCall {
+            call_id: queued_call_id,
+            from,
+            to: target.to_string(),
+            skills: Vec::new(),
+            priority: 0,
+            enqueued_at: now,
+            queue_start: Some(now),
+        };
+        if queue.enqueue(call).is_err() {
+            warn!(queue = %queue_name, "queue full; rejecting call");
+            return None;
+        }
+        let Some(agent) = acd.select_agent(queue.id()) else {
+            queue.remove_call(&queued_call_id, false);
+            warn!(queue = %queue_name, "no available agent");
+            return None;
+        };
+        agent.set_state(AgentState::Ringing);
+        let extension = agent.extension().to_string();
+        let info = QueueLegInfo {
+            queue_id: queue.id(),
+            queued_call_id,
+            agent_id: agent.id(),
+        };
+        debug!(queue = %queue_name, agent = %extension, "queue call assigned to agent");
+        Some((extension, info))
+    }
+
+    fn queue_agent_answered(&self, info: &QueueLegInfo) {
+        let Some(acd) = self.acd.as_ref() else {
+            return;
+        };
+        if let Some(agent) = acd.get_agent(&info.agent_id) {
+            agent.add_call(info.queued_call_id);
+        }
+        if let Some(queue) = acd.get_queue(&info.queue_id) {
+            queue.dequeue_call(&info.queued_call_id);
+        }
+    }
+
+    fn release_queue_call(&self, info: &QueueLegInfo, abandoned: bool) {
+        let Some(acd) = self.acd.as_ref() else {
+            return;
+        };
+        if let Some(agent) = acd.get_agent(&info.agent_id) {
+            agent.remove_call(info.queued_call_id);
+            agent.set_state(AgentState::Available);
+        }
+        if let Some(queue) = acd.get_queue(&info.queue_id) {
+            queue.remove_call(&info.queued_call_id, abandoned);
+        }
     }
 
     fn locate_audio_file(&self, spec: &str) -> Option<PathBuf> {
@@ -900,6 +992,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: None,
                 record_file: None,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -1918,12 +2011,18 @@ impl SipHandler {
             Some(route) => Ok(route),
             None => self.dialplan_route(msg, &target, peer, transport),
         };
-        let (route_target, record_file) = match route {
-            Ok(DialplanRoute::Direct) => (target.clone(), None),
+        let (route_target, record_file, queue_info) = match route {
+            Ok(DialplanRoute::Direct) => (target.clone(), None, None),
             Ok(DialplanRoute::Dial {
                 destination,
                 record,
-            }) => (destination, record),
+            }) => (destination, record, None),
+            Ok(DialplanRoute::Queue { queue, record }) => {
+                let Some((extension, info)) = self.prepare_queue_call(&target, &queue, msg) else {
+                    return self.reject(msg, peer, 503, "Service Unavailable");
+                };
+                (extension, record, Some(info))
+            }
             Ok(DialplanRoute::Local { playback, record }) => {
                 return self.handle_local_invite(msg, peer, call_id, &target, playback, record);
             }
@@ -1937,17 +2036,25 @@ impl SipHandler {
             Ok(list) if !list.is_empty() => Some(list),
             Ok(_) | Err(pbx_core::CoreError::EndpointNotFound(_)) => None,
             Err(e) => {
+                if let Some(info) = &queue_info {
+                    self.release_queue_call(info, true);
+                }
                 warn!(error = %e, "callee lookup failed");
                 return self.reject(msg, peer, 500, "Server Internal Error");
             }
         };
         let inbound_trunk = self.inbound_trunk(peer, transport);
-        let outbound_trunk = if callees.is_none() {
+        let outbound_trunk = if callees.is_none() && queue_info.is_none() {
             self.outbound_trunk(&route_target)
         } else {
             None
         };
         if callees.is_none() && outbound_trunk.is_none() {
+            if let Some(info) = &queue_info {
+                self.release_queue_call(info, true);
+                debug!(target = %route_target, "queue agent not registered");
+                return self.reject(msg, peer, 503, "Service Unavailable");
+            }
             debug!(target = %route_target, "callee not registered and no trunk route");
             return self.reject(msg, peer, 404, "Not Found");
         }
@@ -2012,6 +2119,7 @@ impl SipHandler {
                 route_target: Some(route_target.clone()),
                 local_playback: None,
                 record_file: record_file.clone(),
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2048,6 +2156,7 @@ impl SipHandler {
                         route_target: None,
                         local_playback: None,
                         record_file: None,
+                        queue: queue_info.clone(),
                         playback_handles: empty_playback_handles(),
                     },
                 );
@@ -2081,6 +2190,7 @@ impl SipHandler {
                     route_target: None,
                     local_playback: None,
                     record_file: None,
+                    queue: None,
                     playback_handles: empty_playback_handles(),
                 },
             );
@@ -2162,6 +2272,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: Some(playback),
                 record_file: record,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2401,6 +2512,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: None,
                 record_file: None,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2428,6 +2540,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: None,
                 record_file: None,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2540,6 +2653,18 @@ impl SipHandler {
             {
                 trace!(call_id = %call_id, error = %e, "CSeq validation failed");
                 return Vec::new();
+            }
+        }
+
+        if let Some(info) = source_leg.queue.clone() {
+            let initial_invite =
+                cseq_method == Some("INVITE") && source_leg.dialog.state != CallState::Established;
+            if initial_invite {
+                if (200..300).contains(&status_code) {
+                    self.queue_agent_answered(&info);
+                } else if status_code >= 300 {
+                    self.release_queue_call(&info, false);
+                }
             }
         }
 
@@ -2721,6 +2846,18 @@ impl SipHandler {
                     bytes: ok.into_bytes(),
                     addr: peer,
                 });
+                let abandoned = source_leg.dialog.state != CallState::Established
+                    && peer_leg
+                        .as_ref()
+                        .map_or(true, |leg| leg.dialog.state != CallState::Established);
+                if let Some(info) = &source_leg.queue {
+                    self.release_queue_call(info, abandoned);
+                }
+                if let Some(peer_leg) = &peer_leg {
+                    if let Some(info) = &peer_leg.queue {
+                        self.release_queue_call(info, abandoned);
+                    }
+                }
                 let _ = self.transition_uas(&source_key, UasEvent::ByeReceived);
                 let _ = self.transition_uac(&peer_key, UacEvent::ByeReceived);
                 if let Some(peer_leg) = &peer_leg {
@@ -2768,6 +2905,9 @@ impl SipHandler {
                         if let Some(callee_leg) =
                             self.dialogs.get(&callee_key).map(|leg| leg.clone())
                         {
+                            if let Some(info) = &callee_leg.queue {
+                                self.release_queue_call(info, true);
+                            }
                             if let Some(invite) = callee_leg.invite_request.as_ref() {
                                 if let Some(cancel_bytes) = build_cancel_from_invite(invite) {
                                     out.push(Outbound {
@@ -2778,6 +2918,9 @@ impl SipHandler {
                             }
                         }
                         self.dialogs.remove(&callee_key);
+                    }
+                    if let Some(info) = &source_leg.queue {
+                        self.release_queue_call(info, true);
                     }
                     let _ = self.transition_uas(&source_key, UasEvent::SendErrorResponse(487));
                     self.registry
@@ -2968,6 +3111,7 @@ impl SipHandler {
                 route_target: None,
                 local_playback: None,
                 record_file: None,
+                queue: None,
                 playback_handles: empty_playback_handles(),
             },
         );

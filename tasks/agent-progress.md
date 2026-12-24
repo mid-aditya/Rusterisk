@@ -1,7 +1,7 @@
 # Rusterisk Agent Progress
 
 Sumber kebenaran progress task R-001 s.d. R-1207.
-Update terakhir: 2026-12-23
+Update terakhir: 2026-12-24
 
 ## Catatan Lingkungan Tes (Windows)
 
@@ -248,7 +248,15 @@ Gerbang Epic 4: Opus-PCMU transcode bersih, IVR DTMF jalan, recording terputar, 
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-api --test ws_control` → 4 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **293 passed, 0 failed, 0 ignored**.
   - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 
-- [ ] **R-504** Wire ACD dasar
+- [x] **R-504** Wire ACD dasar — 2026-12-24
+  - `crates/pbx-acd`: `AcEngine::queue_by_name`/`select_agent`, `CallQueue::dequeue_call` (dequeue call spesifik saat agent menjawab), `Router::next_round_robin_agent` mengurutkan agent available by extension/name agar rotasi deterministik, `RouteStrategy` serde snake_case + `Default`; export `QueuedCall`/`AgentConfig`.
+  - `crates/pbx-sip/src/handler.rs`: `DialplanRoute::Queue` dari `DialplanAction::Queue`; `SipHandler::with_acd(Arc<AcEngine>)`; INVITE `Queue(name)` → enqueue `QueuedCall`, pilih agent round-robin, set agent `Ringing`, teruskan INVITE ke AOR agent (leg callee membawa `QueueLegInfo`); respons 2xx → agent `OnCall` + `dequeue_call`; respons ≥300, BYE, CANCEL → agent dilepas ke `Available` + call dihapus dari antrean (abandoned saat pra-jawab); tanpa agent/antrean penuh → 503; field `queue` ditambahkan di semua konstruksi `CallLeg`.
+  - `crates/pbx-server`: `[[queue]]`/`[[agent]]` di config, `build_acd` membangun `AcEngine` (queue + agent state `Available`), di-wire ke handler; `config.toml.example` dan README diperbarui (status ACD/dialplan, perintah tes, baseline 297).
+  - Tes: 3 integration `crates/pbx-sip/tests/acd_queue.rs` (tiga panggilan berurutan ke queue `support` dirutekan 1001→1002→1001 dengan 200 OK + RTP relayed ke agent, state agent Ringing→OnCall→Available; tidak ada agent → 503 tanpa call tertinggal; agent 486 → caller 486, agent Available, antrean kosong); 1 unit config `acd_config_parses`.
+  - Catatan jujur: hanya satu percobaan agent per panggilan (tanpa failover ke agent berikutnya), pemanggil tidak ditahan dengan MoH/announcement saat antre, tanpa timer wrap-up/timeout antrean, strategi selain round-robin belum di-wire, `recording_enabled` queue belum dipicu, dan agent hanya dipilih lewat registry by extension.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test acd_queue` → 3 passed; `cargo test -p pbx-server` → 10 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **297 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
+
 - [ ] **R-505** Webhook event/CDR retry+HMAC
 
 Gerbang Epic 5: routing webhook dipatuhi, queue dua agen bergantian benar.

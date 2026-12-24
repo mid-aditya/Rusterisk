@@ -14,17 +14,28 @@ use crate::queue::{CallQueue, QueueId, QueuedCall};
 
 /// Routing strategy for queue
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RouteStrategy {
     /// Round-robin distribution among available agents
+    #[serde(alias = "roundrobin")]
     RoundRobin,
     /// Route to least recently used agent
+    #[serde(alias = "leastrecent")]
     LeastRecent,
     /// Skill-based routing
+    #[serde(alias = "skillbased")]
     SkillBased,
     /// Priority-based (highest priority first)
     Priority,
     /// Ring all available agents simultaneously
+    #[serde(alias = "ringall")]
     RingAll,
+}
+
+impl Default for RouteStrategy {
+    fn default() -> Self {
+        Self::RoundRobin
+    }
 }
 
 /// Routing rule for matching calls to queues
@@ -230,11 +241,16 @@ impl Router {
         queue_id: QueueId,
         agents: &[Arc<Agent>],
     ) -> Option<Arc<Agent>> {
-        let available: Vec<_> = agents
+        let mut available: Vec<_> = agents
             .iter()
             .filter(|a| a.is_available() && a.queues().contains(&queue_id))
             .cloned()
             .collect();
+        available.sort_by(|a, b| {
+            a.extension()
+                .cmp(b.extension())
+                .then_with(|| a.name().cmp(b.name()))
+        });
 
         if available.is_empty() {
             return None;

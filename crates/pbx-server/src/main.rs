@@ -1,9 +1,14 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
+use pbx_acd::{
+    AcEngine, Agent, AgentConfig, AgentId, AgentSkills, AgentState, CallQueue, CdrBatch, MohConfig,
+    MusicOnHold, QueueConfig, QueueId,
+};
 use pbx_api::{CallController, WsConfig as ApiWsConfig, WsServer};
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
@@ -182,6 +187,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     if let Some(dialplan) = dialplan {
         handler_builder = handler_builder.with_dialplan(dialplan);
     }
+    if let Some(acd) = build_acd(&config)? {
+        handler_builder = handler_builder.with_acd(acd);
+    }
     if let Some(url) = &config.router.url {
         let router = WebhookRouter::new(
             WebhookRouterConfig::new(url.clone())
@@ -288,4 +296,60 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
 
     Ok(())
+}
+
+fn build_acd(config: &config::Config) -> Result<Option<Arc<AcEngine>>, BoxError> {
+    if config.queues.is_empty() && config.agents.is_empty() {
+        return Ok(None);
+    }
+    let moh = MusicOnHold::new(MohConfig::default());
+    let (cdr_batch, _cdr_rx) = CdrBatch::new(100, Duration::from_secs(30));
+    let engine = AcEngine::new(moh, cdr_batch);
+    let mut queue_ids: HashMap<String, QueueId> = HashMap::new();
+    for queue in &config.queues {
+        let id = QueueId::new();
+        let (call_queue, _rx) = CallQueue::new(QueueConfig {
+            id,
+            name: queue.name.clone(),
+            strategy: queue.strategy,
+            max_size: queue.max_size,
+            timeout_secs: queue.timeout_secs,
+            wrap_up_time_secs: 30,
+            announce_position: false,
+            announce_hold_time: false,
+            music_on_hold: queue.music_on_hold.clone(),
+            recording_enabled: queue.recording_enabled,
+            priority: queue.priority,
+        });
+        engine.add_queue(Arc::new(call_queue));
+        queue_ids.insert(queue.name.clone(), id);
+    }
+    for agent_config in &config.agents {
+        let mut skills = AgentSkills::new();
+        for skill in &agent_config.skills {
+            skills.add_skill(skill.clone(), 5);
+        }
+        let queues: Vec<QueueId> = agent_config
+            .queues
+            .iter()
+            .filter_map(|name| queue_ids.get(name).copied())
+            .collect();
+        let agent = Agent::new(AgentConfig {
+            id: AgentId::new(),
+            name: agent_config.name.clone(),
+            extension: agent_config.extension.clone(),
+            skills,
+            max_concurrent_calls: agent_config.max_concurrent_calls,
+            wrap_up_time_secs: agent_config.wrap_up_time_secs,
+            queues,
+        });
+        agent.set_state(AgentState::Available);
+        engine.add_agent(Arc::new(agent));
+    }
+    info!(
+        queues = config.queues.len(),
+        agents = config.agents.len(),
+        "ACD queues loaded"
+    );
+    Ok(Some(Arc::new(engine)))
 }

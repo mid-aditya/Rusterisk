@@ -332,6 +332,32 @@ impl CallQueue {
         self.call_order.lock().unwrap().front().copied()
     }
 
+    /// Remove a specific waiting call as answered (used when an agent answers).
+    pub fn dequeue_call(&self, call_id: &Uuid) -> Option<QueuedCall> {
+        let (_, call) = self.waiting_calls.remove(call_id)?;
+        self.call_order.lock().unwrap().retain(|id| id != call_id);
+
+        let mut stats = self.stats.write().unwrap();
+        stats.calls_answered += 1;
+        stats.current_waiting = self.waiting_calls.len();
+        if let Some(qt) = call.queue_time() {
+            let wait_secs = qt.as_secs();
+            stats.avg_wait_time_secs =
+                (stats.avg_wait_time_secs * (stats.calls_answered - 1) as f64 + wait_secs as f64)
+                    / stats.calls_answered as f64;
+            stats.max_wait_time_secs = stats.max_wait_time_secs.max(wait_secs);
+        }
+
+        let _ = self.event_tx.send(QueueEvent::CallDequeued {
+            queue_id: self.config.id,
+            call_id: *call_id,
+            agent_id: None,
+        });
+
+        debug!(queue = %self.config.name, call_id = %call_id, "Call dequeued");
+        Some(call)
+    }
+
     /// Remove a call from queue (abandoned/timeout)
     pub fn remove_call(&self, call_id: &Uuid, abandoned: bool) -> Option<QueuedCall> {
         if let Some((_, call)) = self.waiting_calls.remove(call_id) {

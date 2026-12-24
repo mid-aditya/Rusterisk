@@ -12,10 +12,10 @@ pub mod moh;
 pub mod queue;
 pub mod router;
 
-pub use agent::{Agent, AgentId, AgentSkills, AgentState};
+pub use agent::{Agent, AgentConfig, AgentId, AgentSkills, AgentState};
 pub use cdr::{Cdr, CdrBatch, CelEvent};
 pub use moh::{MohConfig, MusicOnHold};
-pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId};
+pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
 pub use router::{RouteStrategy, Router, RoutingRule};
 
 use dashmap::DashMap;
@@ -51,6 +51,20 @@ impl AcEngine {
     /// Get a queue by ID
     pub fn get_queue(&self, id: &QueueId) -> Option<Arc<CallQueue>> {
         self.queues.get(id).map(|q| q.clone())
+    }
+
+    /// Find a queue by its configured name.
+    pub fn queue_by_name(&self, name: &str) -> Option<Arc<CallQueue>> {
+        self.queues
+            .iter()
+            .find(|entry| entry.value().name() == name)
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Select the next available agent for a queue using round-robin order.
+    pub fn select_agent(&self, queue_id: QueueId) -> Option<Arc<Agent>> {
+        let agents = self.agents();
+        self.router.next_round_robin_agent(queue_id, &agents)
     }
 
     /// Remove a queue

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use pbx_acd::RouteStrategy;
 use pbx_core::{Aor, Auth, Endpoint, Identify, Trunk};
 use serde::Deserialize;
 
@@ -30,6 +31,57 @@ pub struct Config {
     pub identifies: Vec<Identify>,
     #[serde(default, rename = "trunk")]
     pub trunks: Vec<Trunk>,
+    #[serde(default, rename = "queue")]
+    pub queues: Vec<QueueConfigEntry>,
+    #[serde(default, rename = "agent")]
+    pub agents: Vec<AgentConfigEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QueueConfigEntry {
+    pub name: String,
+    #[serde(default)]
+    pub strategy: RouteStrategy,
+    #[serde(default = "default_queue_max_size")]
+    pub max_size: usize,
+    #[serde(default = "default_queue_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub music_on_hold: Option<String>,
+    #[serde(default)]
+    pub recording_enabled: bool,
+    #[serde(default)]
+    pub priority: i32,
+}
+
+fn default_queue_max_size() -> usize {
+    50
+}
+
+fn default_queue_timeout_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentConfigEntry {
+    pub name: String,
+    pub extension: String,
+    #[serde(default)]
+    pub queues: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default = "default_agent_max_concurrent_calls")]
+    pub max_concurrent_calls: usize,
+    #[serde(default = "default_agent_wrap_up_time_secs")]
+    pub wrap_up_time_secs: u64,
+}
+
+fn default_agent_max_concurrent_calls() -> usize {
+    1
+}
+
+fn default_agent_wrap_up_time_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +328,8 @@ impl Default for Config {
             aors: Vec::new(),
             identifies: Vec::new(),
             trunks: Vec::new(),
+            queues: Vec::new(),
+            agents: Vec::new(),
         }
     }
 }
@@ -316,6 +370,8 @@ mod tests {
         assert!(config.aors.is_empty());
         assert!(config.identifies.is_empty());
         assert!(config.trunks.is_empty());
+        assert!(config.queues.is_empty());
+        assert!(config.agents.is_empty());
     }
 
     #[test]
@@ -490,6 +546,49 @@ mod tests {
             Some("http://127.0.0.1:9000/route")
         );
         assert_eq!(config.router.timeout_ms, 750);
+    }
+
+    #[test]
+    fn acd_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [[queue]]
+            name = "support"
+            strategy = "round_robin"
+            max_size = 20
+            timeout_secs = 120
+            music_on_hold = "default"
+            recording_enabled = true
+            priority = 5
+
+            [[agent]]
+            name = "Alice"
+            extension = "1001"
+            queues = ["support"]
+            skills = ["support", "billing"]
+            max_concurrent_calls = 2
+            wrap_up_time_secs = 15
+        "#;
+        let config: Config = toml::from_str(text).expect("acd config parses");
+        assert_eq!(config.queues.len(), 1);
+        let queue = &config.queues[0];
+        assert_eq!(queue.name, "support");
+        assert_eq!(queue.strategy, pbx_acd::RouteStrategy::RoundRobin);
+        assert_eq!(queue.max_size, 20);
+        assert_eq!(queue.timeout_secs, 120);
+        assert_eq!(queue.music_on_hold.as_deref(), Some("default"));
+        assert!(queue.recording_enabled);
+        assert_eq!(queue.priority, 5);
+        assert_eq!(config.agents.len(), 1);
+        let agent = &config.agents[0];
+        assert_eq!(agent.name, "Alice");
+        assert_eq!(agent.extension, "1001");
+        assert_eq!(agent.queues, vec!["support"]);
+        assert_eq!(agent.skills, vec!["support", "billing"]);
+        assert_eq!(agent.max_concurrent_calls, 2);
+        assert_eq!(agent.wrap_up_time_secs, 15);
     }
 
     #[test]

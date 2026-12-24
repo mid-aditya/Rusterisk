@@ -73,10 +73,10 @@ Source of truth: the current repo contents, not the target roadmap.
 | RTP relay + SDP rewriting between endpoints | 🟡 Partial | multi m-line SDP parser/rewriter (`SdpSession`) wired into B2BUA offer/answer/failover flow; `RtpRelay` binds one caller/callee socket pair per media stream with symmetric RTP source latching and STUN binding responder per stream; per-m-line `a=rtcp`/`a=crypto` rewriting with distinct per-stream SDES keys; RTCP SR/RR/BYE parse/encode and forwarding with protocol validation; codec engine (G.711 µ-law/A-law, G.722, Opus) with per-stream RTP transcoding in the relay and `[[endpoint]] codecs` negotiation that rewrites `m=`/`a=rtpmap` per leg; RTCP stats generation/XR/NACK and re-INVITE streams beyond the initial offer's stream count not yet |
 | SRTP (SDES + DTLS-SRTP) | 🟡 Partial | AES-CM-128/HMAC-SHA1-80/32 and AEAD AES-128/256-GCM SRTP/SRTCP contexts with replay window and rollover handling; SDES `a=crypto` offer/answer rewriting uses a fresh callee-leg key and restores the caller key in the answer; DTLS-SRTP keying wrapper uses dimpl via `str0m-rust-crypto` (handshake + interoperable contexts tested); Wireshark capture verification not yet |
 | WebRTC media (`str0m`) | 🟡 Partial | `WebRtcSfu` supports local offer (`add_peer`) and remote offer answer (`accept_offer`) with ICE-lite str0m; optional `[webrtc] enabled/bind_ip` server lifecycle starts the SFU and logs events; WS/WSS SIP signaling is available, but full SIP↔WebRTC SDP/media bridge, ICE trickle, and video SFU forwarding not yet |
-| Dialplan (parser + engine) | 🟡 Partial | extensions.conf-style parser (contexts, `exten =>`, `same =>`, sequential `n` priorities, `include`, `_` patterns with `X`/`Z`/`N`/`.`/`[...]` sorted by specificity, `Goto`/`GotoIf`/`ExecIf`/`Gosub`/`Return`, `${EXTEN}`/`${CALLERID(num)}`/`${CHANNEL}`/`${UNIQUEID}` expansion) wired into `SipHandler::with_dialplan`: INVITEs resolve a context (endpoint `context` or `default_context`), `Dial(SIP/...)` reroutes and rewrites the callee Request-URI, `Hangup(cause)` maps to SIP error codes, `Answer` + `Playback` answers locally with SDP and streams WAV via the relay, and `Record(...)` starts two-leg WAV recording when a bridged call answers; configured via `[dialplan]` in `config.toml`; `Queue`/`Voicemail` actions are not wired yet |
+| Dialplan (parser + engine) | 🟡 Partial | extensions.conf-style parser (contexts, `exten =>`, `same =>`, sequential `n` priorities, `include`, `_` patterns with `X`/`Z`/`N`/`.`/`[...]` sorted by specificity, `Goto`/`GotoIf`/`ExecIf`/`Gosub`/`Return`, `${EXTEN}`/`${CALLERID(num)}`/`${CHANNEL}`/`${UNIQUEID}` expansion) wired into `SipHandler::with_dialplan`: INVITEs resolve a context (endpoint `context` or `default_context`), `Dial(SIP/...)` reroutes and rewrites the callee Request-URI, `Hangup(cause)` maps to SIP error codes, `Answer` + `Playback` answers locally with SDP and streams WAV via the relay, `Record(...)` starts two-leg WAV recording when a bridged call answers, and `Queue(name)` routes the call to the next available ACD agent round-robin; configured via `[dialplan]` in `config.toml`; `Voicemail` action is not wired yet |
 | HTTP routing webhook | 🟡 Partial | `[router] url/timeout_ms` configures an external JSON webhook consulted for initial INVITEs on the async handler path: POST `{"call_id","from","to","context"}`, then obey `{"action":"dial","destination":...}` (overrides the dialplan and rewrites the callee Request-URI), `{"action":"playback","files":[...]}` (local SDP answer + WAV playback), `{"action":"hangup","code":486,"reason":...}` (SIP error) or fall back on `"continue"`/204; HTTP errors, timeouts, empty destinations and invalid JSON log and fall back to the dialplan; no inbound webhook auth/signing yet |
 | WebSocket call control | 🟡 Partial | `[ws] enabled/bind_addr` starts an axum `/ws` server (`CallController` + `SipHandler` control methods) accepting JSON commands `originate` (outbound single-leg UAC call to a registered endpoint, PCMU offer), `bridge` (cross-wire caller-side media of two calls, e.g. two originated calls), `transfer` (outbound REFER `Refer-Sub: false` to a leg), `hold`/`unhold` (re-INVITE `inactive`/`sendrecv` + ACK handling), `play` (WAV through the relay) and `record` (mono/stereo WAV capture); responses echo `id` with `ok`/`call_id`/`result`/`error`; no WebSocket auth yet and REST/gRPC endpoints remain placeholders |
-| ACD queues / agents / MoH / CDR | 🟡 Partial | crate compiles, not wired into the server yet |
+| ACD queues / agents / MoH / CDR | 🟡 Partial | `[[queue]]` and `[[agent]]` config load into `AcEngine` and wire into `SipHandler::with_acd`: dialplan `Queue(name)` enqueues the caller, selects the next available agent round-robin (ordered by extension), rings the agent's registered AOR, bridges media on answer (marking the agent OnCall and dequeuing), releases the agent back to Available on BYE/CANCEL/rejection, and rejects with 503 when no agent is available; only one agent attempt per call, no queue hold/MoH/position announcements, no wrap-up timer, and no skill/priority selection wired yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
 | Fax T.38 UDPTL → T.30 | 🟡 Partial | transport + state machine + UDPTL→T.30 wiring exist (see tests S1–S7); image → PDF/TIFF not end-to-end yet |
@@ -313,6 +313,7 @@ cargo test -p pbx-media --test playback_relay  # playlist playback toward a leg,
 cargo test -p pbx-media --test recording_relay # both-leg capture into a WAV file
 cargo test -p pbx-media --test conference_bridge # three-party RTP mixing
 cargo test -p pbx-acd                          # ACD queues/CDR and WAV-backed MoH
+cargo test -p pbx-sip --test acd_queue         # dialplan Queue → ACD agent round-robin routing
 cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + transcoding over SIP
 cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
 cargo test -p pbx-sip --test dialplan_routing # dialplan routing, IVR playback and recording
@@ -323,7 +324,7 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**293 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**297 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -336,14 +337,16 @@ SR/RR/BYE framing/forwarding, the codec engine (G.711 µ-law/A-law,
 G.722, Opus) with per-stream RTP transcoding driven by `[[endpoint]] codecs`
 negotiation, DTMF handling (RFC 4733 telephone-events, INFO parsing and
 INFO→RTP bridging, in-band detection), dialplan-driven routing/IVR/
-recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`), the
+recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`), ACD queue
+routing (`[[queue]]`/`[[agent]]` loaded into `AcEngine`, dialplan `Queue(name)`
+round-robin to registered agents via `SipHandler::with_acd`), the
 `[router]` HTTP routing webhook (`SipHandler::with_webhook_router`), and the
 `[ws]` WebSocket call-control server (`CallController`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
 `ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
 `codec_negotiation.rs`, `dtmf_bridge.rs`, `dialplan_routing.rs`,
-`routing_webhook.rs`),
+`routing_webhook.rs`, `acd_queue.rs`),
 `crates/pbx-api/tests/ws_control.rs`,
 `crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs` /
 `playback_relay.rs` / `recording_relay.rs` / `conference_bridge.rs`, and all 20

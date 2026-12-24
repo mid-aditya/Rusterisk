@@ -67,6 +67,7 @@ advertise_ip = "127.0.0.1"
 # exten => 600,1,Answer()
 # same => n,Playback(welcome)
 # same => n,Hangup()
+# exten => 500,1,Queue(support)
 
 [router]
 # Optional HTTP routing webhook consulted for initial INVITEs before the dialplan.
@@ -120,3 +121,22 @@ advertise_ip = "127.0.0.1"
 # caller_id = "<sip:+15550000000@pbx.example>" # outbound From/PAI; falls back to endpoint.caller_id
 # max_cps = 5
 # max_concurrent = 20
+
+# Optional ACD queues and agents wired to the dialplan Queue(name) application.
+# Calls pick the next available agent round-robin (ordered by extension).
+# [[queue]]
+# name = "support"
+# strategy = "round_robin" # round_robin | least_recent | skill_based | priority | ring_all
+# max_size = 50
+# timeout_secs = 300
+# music_on_hold = "default"
+# recording_enabled = false
+# priority = 0
+#
+# [[agent]]
+# name = "Alice"
+# extension = "1001" # must be a registered AOR
+# queues = ["support"]
+# skills = ["support"]
+# max_concurrent_calls = 1
+# wrap_up_time_secs = 30
