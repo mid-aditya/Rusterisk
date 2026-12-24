@@ -76,6 +76,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Dialplan (parser + engine) | 🟡 Partial | extensions.conf-style parser (contexts, `exten =>`, `same =>`, sequential `n` priorities, `include`, `_` patterns with `X`/`Z`/`N`/`.`/`[...]` sorted by specificity, `Goto`/`GotoIf`/`ExecIf`/`Gosub`/`Return`, `${EXTEN}`/`${CALLERID(num)}`/`${CHANNEL}`/`${UNIQUEID}` expansion) wired into `SipHandler::with_dialplan`: INVITEs resolve a context (endpoint `context` or `default_context`), `Dial(SIP/...)` reroutes and rewrites the callee Request-URI, `Hangup(cause)` maps to SIP error codes, `Answer` + `Playback` answers locally with SDP and streams WAV via the relay, `Record(...)` starts two-leg WAV recording when a bridged call answers, and `Queue(name)` routes the call to the next available ACD agent round-robin; configured via `[dialplan]` in `config.toml`; `Voicemail` action is not wired yet |
 | HTTP routing webhook | 🟡 Partial | `[router] url/timeout_ms` configures an external JSON webhook consulted for initial INVITEs on the async handler path: POST `{"call_id","from","to","context"}`, then obey `{"action":"dial","destination":...}` (overrides the dialplan and rewrites the callee Request-URI), `{"action":"playback","files":[...]}` (local SDP answer + WAV playback), `{"action":"hangup","code":486,"reason":...}` (SIP error) or fall back on `"continue"`/204; HTTP errors, timeouts, empty destinations and invalid JSON log and fall back to the dialplan; no inbound webhook auth/signing yet |
 | WebSocket call control | 🟡 Partial | `[ws] enabled/bind_addr` starts an axum `/ws` server (`CallController` + `SipHandler` control methods) accepting JSON commands `originate` (outbound single-leg UAC call to a registered endpoint, PCMU offer), `bridge` (cross-wire caller-side media of two calls, e.g. two originated calls), `transfer` (outbound REFER `Refer-Sub: false` to a leg), `hold`/`unhold` (re-INVITE `inactive`/`sendrecv` + ACK handling), `play` (WAV through the relay) and `record` (mono/stereo WAV capture); responses echo `id` with `ok`/`call_id`/`result`/`error`; no WebSocket auth yet and REST/gRPC endpoints remain placeholders |
+| Outbound webhooks (events / CDR) | 🟡 Partial | `[webhook]` config + `[[webhook.endpoint]]` deliver JSON events from the core event bus (`call_started`, `channel_state_changed` for staging/dialing/ringing/up/hangup, `call_ended`, `cdr_generated`, buffered `cdr_batch`, and `custom` `dtmf_received`) with per-endpoint event filters, exponential-backoff retries, and optional HMAC-SHA256 `X-Rusterisk-Signature` (`sha256=<hex>` over `<timestamp>.<body>`) plus event/delivery/timestamp headers; CDRs are built in-memory from call lifecycle events (no persistent CDR store/CEL push or durable outbox yet) |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | `[[queue]]` and `[[agent]]` config load into `AcEngine` and wire into `SipHandler::with_acd`: dialplan `Queue(name)` enqueues the caller, selects the next available agent round-robin (ordered by extension), rings the agent's registered AOR, bridges media on answer (marking the agent OnCall and dequeuing), releases the agent back to Available on BYE/CANCEL/rejection, and rejects with 503 when no agent is available; only one agent attempt per call, no queue hold/MoH/position announcements, no wrap-up timer, and no skill/priority selection wired yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
@@ -319,12 +320,14 @@ cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over
 cargo test -p pbx-sip --test dialplan_routing # dialplan routing, IVR playback and recording
 cargo test -p pbx-sip --test routing_webhook  # HTTP routing webhook decisions and fallback
 cargo test -p pbx-api --test ws_control       # WebSocket control originate/bridge/hold/play/record
+cargo test -p pbx-api                          # webhook HMAC/retry/filter delivery and API units
+cargo test -p pbx-server                       # server config + event→webhook/CDR mapping
 cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**297 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**310 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -340,7 +343,10 @@ INFO→RTP bridging, in-band detection), dialplan-driven routing/IVR/
 recording via `[dialplan]` (pushed to `SipHandler::with_dialplan`), ACD queue
 routing (`[[queue]]`/`[[agent]]` loaded into `AcEngine`, dialplan `Queue(name)`
 round-robin to registered agents via `SipHandler::with_acd`), the
-`[router]` HTTP routing webhook (`SipHandler::with_webhook_router`), and the
+`[router]` HTTP routing webhook (`SipHandler::with_webhook_router`), outbound
+webhook event/CDR delivery (`[webhook]` config: `call_started`,
+`channel_state_changed`, `call_ended`, `cdr_generated`, `cdr_batch`, HMAC-SHA256
+signing, retries), and the
 `[ws]` WebSocket call-control server (`CallController`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,

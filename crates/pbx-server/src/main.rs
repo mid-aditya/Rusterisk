@@ -9,7 +9,10 @@ use pbx_acd::{
     AcEngine, Agent, AgentConfig, AgentId, AgentSkills, AgentState, CallQueue, CdrBatch, MohConfig,
     MusicOnHold, QueueConfig, QueueId,
 };
-use pbx_api::{CallController, WsConfig as ApiWsConfig, WsServer};
+use pbx_api::{
+    CallController, WebhookConfig, WebhookEndpoint, WebhookManager, WsConfig as ApiWsConfig,
+    WsServer,
+};
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
 use pbx_dialplan::Parser;
@@ -21,6 +24,9 @@ use pbx_sip::{
 };
 
 mod config;
+mod webhook_bus;
+
+use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -90,6 +96,40 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
+
+    if !config.webhook.endpoints.is_empty() {
+        let endpoints: Vec<WebhookEndpoint> = config
+            .webhook
+            .endpoints
+            .iter()
+            .map(|endpoint| WebhookEndpoint {
+                id: endpoint.id.clone(),
+                url: endpoint.url.clone(),
+                events: endpoint.events.clone(),
+                secret: endpoint.secret.clone(),
+                enabled: endpoint.enabled,
+            })
+            .collect();
+        let manager = Arc::new(WebhookManager::new(WebhookConfig {
+            endpoints,
+            retry_attempts: config.webhook.retry_attempts,
+            timeout_secs: config.webhook.timeout_secs,
+            retry_backoff_ms: config.webhook.retry_backoff_ms,
+        }));
+        let dispatcher = WebhookDispatcher::new(config.webhook.cdr_batch_size);
+        let webhook_events = registry.subscribe();
+        info!(
+            endpoints = config.webhook.endpoints.len(),
+            retry_attempts = config.webhook.retry_attempts,
+            "webhook event delivery enabled"
+        );
+        spawn_event_pump(
+            manager,
+            dispatcher,
+            webhook_events,
+            Duration::from_secs(config.webhook.cdr_batch_interval_secs.max(1)),
+        );
+    }
 
     if config.webrtc.enabled {
         let bind_ip: std::net::IpAddr = config.webrtc.bind_ip.parse()?;

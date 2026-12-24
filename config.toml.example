@@ -85,6 +85,24 @@ advertise_ip = "127.0.0.1"
 # enabled = false
 # bind_addr = "0.0.0.0:8081"
 
+[webhook]
+# Optional outbound webhooks for core call events and CDR push. Deliveries are
+# JSON POSTs; failed requests retry with exponential backoff. Endpoints with a
+# `secret` receive an HMAC-SHA256 `X-Rusterisk-Signature: sha256=<hex>` header
+# computed over "<timestamp>.<body>" (timestamp also sent in X-Rusterisk-Timestamp).
+# retry_attempts = 3
+# timeout_secs = 5
+# retry_backoff_ms = 250
+# cdr_batch_size = 10
+# cdr_batch_interval_secs = 5
+#
+# [[webhook.endpoint]]
+# id = "crm"
+# url = "http://127.0.0.1:9000/events"
+# events = ["call_started", "channel_state_changed", "call_ended", "cdr_generated", "cdr_batch"]
+# secret = "change-me"
+# enabled = true
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

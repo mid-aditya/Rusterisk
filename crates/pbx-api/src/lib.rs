@@ -19,7 +19,10 @@ pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};
 pub use metrics::{MetricsConfig, MetricsExporter};
 pub use rest::{RestApi, RestConfig};
-pub use webhook::{WebhookConfig, WebhookEvent, WebhookManager};
+pub use webhook::{
+    sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,
+    WebhookManager,
+};
 pub use ws::{WsConfig, WsEvent, WsServer};
 
 use std::sync::Arc;

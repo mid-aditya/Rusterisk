@@ -21,6 +21,8 @@ pub struct Config {
     pub router: RouterConfig,
     #[serde(default)]
     pub ws: WsConfig,
+    #[serde(default)]
+    pub webhook: WebhookServerConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -287,6 +289,71 @@ impl Default for WsConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WebhookServerConfig {
+    #[serde(default = "default_webhook_retry_attempts")]
+    pub retry_attempts: u32,
+    #[serde(default = "default_webhook_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_webhook_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    #[serde(default = "default_webhook_cdr_batch_size")]
+    pub cdr_batch_size: usize,
+    #[serde(default = "default_webhook_cdr_batch_interval_secs")]
+    pub cdr_batch_interval_secs: u64,
+    #[serde(default, rename = "endpoint")]
+    pub endpoints: Vec<WebhookEndpointConfig>,
+}
+
+fn default_webhook_retry_attempts() -> u32 {
+    3
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    5
+}
+
+fn default_webhook_retry_backoff_ms() -> u64 {
+    250
+}
+
+fn default_webhook_cdr_batch_size() -> usize {
+    10
+}
+
+fn default_webhook_cdr_batch_interval_secs() -> u64 {
+    5
+}
+
+impl Default for WebhookServerConfig {
+    fn default() -> Self {
+        Self {
+            retry_attempts: default_webhook_retry_attempts(),
+            timeout_secs: default_webhook_timeout_secs(),
+            retry_backoff_ms: default_webhook_retry_backoff_ms(),
+            cdr_batch_size: default_webhook_cdr_batch_size(),
+            cdr_batch_interval_secs: default_webhook_cdr_batch_interval_secs(),
+            endpoints: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebhookEndpointConfig {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -323,6 +390,7 @@ impl Default for Config {
             dialplan: DialplanConfig::default(),
             router: RouterConfig::default(),
             ws: WsConfig::default(),
+            webhook: WebhookServerConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -365,6 +433,12 @@ mod tests {
         assert_eq!(config.router.timeout_ms, 2_000);
         assert!(!config.ws.enabled);
         assert_eq!(config.ws.bind_addr, "0.0.0.0:8081");
+        assert_eq!(config.webhook.retry_attempts, 3);
+        assert_eq!(config.webhook.timeout_secs, 5);
+        assert_eq!(config.webhook.retry_backoff_ms, 250);
+        assert_eq!(config.webhook.cdr_batch_size, 10);
+        assert_eq!(config.webhook.cdr_batch_interval_secs, 5);
+        assert!(config.webhook.endpoints.is_empty());
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -589,6 +663,54 @@ mod tests {
         assert_eq!(agent.skills, vec!["support", "billing"]);
         assert_eq!(agent.max_concurrent_calls, 2);
         assert_eq!(agent.wrap_up_time_secs, 15);
+    }
+
+    #[test]
+    fn webhook_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [webhook]
+            retry_attempts = 4
+            timeout_secs = 3
+            retry_backoff_ms = 100
+            cdr_batch_size = 25
+            cdr_batch_interval_secs = 2
+
+            [[webhook.endpoint]]
+            id = "crm"
+            url = "http://127.0.0.1:9000/events"
+            events = ["call_started", "call_ended", "cdr_generated"]
+            secret = "whsec-example"
+            enabled = true
+
+            [[webhook.endpoint]]
+            id = "disabled"
+            url = "http://127.0.0.1:9001/events"
+            enabled = false
+        "#;
+        let config: Config = toml::from_str(text).expect("webhook config parses");
+        assert_eq!(config.webhook.retry_attempts, 4);
+        assert_eq!(config.webhook.timeout_secs, 3);
+        assert_eq!(config.webhook.retry_backoff_ms, 100);
+        assert_eq!(config.webhook.cdr_batch_size, 25);
+        assert_eq!(config.webhook.cdr_batch_interval_secs, 2);
+        assert_eq!(config.webhook.endpoints.len(), 2);
+        let crm = &config.webhook.endpoints[0];
+        assert_eq!(crm.id, "crm");
+        assert_eq!(crm.url, "http://127.0.0.1:9000/events");
+        assert_eq!(
+            crm.events,
+            vec!["call_started", "call_ended", "cdr_generated"]
+        );
+        assert_eq!(crm.secret.as_deref(), Some("whsec-example"));
+        assert!(crm.enabled);
+        let disabled = &config.webhook.endpoints[1];
+        assert_eq!(disabled.id, "disabled");
+        assert!(!disabled.enabled);
+        assert!(disabled.events.is_empty());
+        assert!(disabled.secret.is_none());
     }
 
     #[test]
