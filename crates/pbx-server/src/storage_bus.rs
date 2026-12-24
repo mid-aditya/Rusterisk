@@ -1,0 +1,539 @@
+//! Writes endpoint call lifecycle events into the configured SQLite/PostgreSQL store.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use pbx_acd::store::call_uuid;
+use pbx_acd::{
+    CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, DisconnectCause,
+    RecordingRecord, Store,
+};
+use pbx_core::accounts::EndpointStore;
+use pbx_core::events::Event;
+use pbx_core::model::CallState;
+use pbx_core::Aor;
+use tokio::sync::broadcast;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct CallTrace {
+    from: String,
+    to: String,
+    started: SystemTime,
+    answered: Option<SystemTime>,
+}
+
+pub struct StorageWriter {
+    store: Arc<Store>,
+    calls: HashMap<String, CallTrace>,
+}
+
+impl StorageWriter {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            calls: HashMap::new(),
+        }
+    }
+
+    pub async fn handle_event(&mut self, event: Event) {
+        if let Err(error) = self.persist(event).await {
+            warn!(%error, "failed to persist call event");
+        }
+    }
+
+    async fn persist(&mut self, event: Event) -> Result<(), pbx_acd::StoreError> {
+        match event {
+            Event::CallCreated(session) => {
+                let now = SystemTime::now();
+                let call_id = call_uuid(&session.call_id);
+                self.calls.insert(
+                    session.call_id.clone(),
+                    CallTrace {
+                        from: session.from.clone(),
+                        to: session.to.clone(),
+                        started: now,
+                        answered: None,
+                    },
+                );
+                let cdr = build_cdr(
+                    call_id,
+                    CdrEventType::Start,
+                    now,
+                    &session.call_id,
+                    &session.from,
+                    &session.to,
+                    0,
+                    0,
+                    DisconnectCause::Unknown,
+                );
+                self.store.save_cdr(&cdr).await?;
+                let cel = build_cel(
+                    call_id,
+                    now,
+                    CelEventType::ChannelCreate,
+                    &session.from,
+                    ChannelState::Down,
+                    &session.call_id,
+                );
+                self.store.save_cel(&cel).await?;
+                debug!(call_ref = %session.call_id, "persisted call start");
+            }
+            Event::CallStateChanged { call_id, state } => {
+                let now = SystemTime::now();
+                let call = call_uuid(&call_id);
+                let trace = self.calls.get(&call_id).cloned();
+                let from = trace
+                    .as_ref()
+                    .map(|item| item.from.clone())
+                    .unwrap_or_default();
+                let to = trace
+                    .as_ref()
+                    .map(|item| item.to.clone())
+                    .unwrap_or_default();
+
+                let (cel_type, channel_state) = match state {
+                    CallState::Trying => (CelEventType::ChannelUpdate, ChannelState::Down),
+                    CallState::Proceeding => (CelEventType::ChannelProgress, ChannelState::Dialing),
+                    CallState::Ringing => (CelEventType::ChannelRing, ChannelState::Ringing),
+                    CallState::Established => (CelEventType::ChannelAnswer, ChannelState::Up),
+                    CallState::Terminated => (CelEventType::ChannelHangup, ChannelState::Down),
+                };
+                let cel = build_cel(call, now, cel_type, &from, channel_state, &call_id);
+                self.store.save_cel(&cel).await?;
+
+                match state {
+                    CallState::Established => {
+                        if let Some(entry) = self.calls.get_mut(&call_id) {
+                            entry.answered = Some(now);
+                        } else {
+                            self.calls.insert(
+                                call_id.clone(),
+                                CallTrace {
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                    started: now,
+                                    answered: Some(now),
+                                },
+                            );
+                        }
+                        let cdr = build_cdr(
+                            call,
+                            CdrEventType::Answer,
+                            now,
+                            &call_id,
+                            &from,
+                            &to,
+                            0,
+                            0,
+                            DisconnectCause::NormalClearing,
+                        );
+                        self.store.save_cdr(&cdr).await?;
+                    }
+                    CallState::Terminated => {
+                        let trace = self.calls.remove(&call_id);
+                        let (started, answered) = match &trace {
+                            Some(trace) => (Some(trace.started), trace.answered),
+                            None => (None, None),
+                        };
+                        let duration_secs = started
+                            .map(|started| {
+                                now.duration_since(started)
+                                    .map(|duration| duration.as_secs())
+                                    .unwrap_or(0)
+                            })
+                            .unwrap_or(0);
+                        let talk_secs = answered
+                            .map(|answered| {
+                                now.duration_since(answered)
+                                    .map(|duration| duration.as_secs())
+                                    .unwrap_or(0)
+                            })
+                            .unwrap_or(0);
+                        let cdr = build_cdr(
+                            call,
+                            CdrEventType::End,
+                            now,
+                            &call_id,
+                            &from,
+                            &to,
+                            duration_secs,
+                            talk_secs,
+                            DisconnectCause::NormalClearing,
+                        );
+                        self.store.save_cdr(&cdr).await?;
+                    }
+                    _ => {}
+                }
+            }
+            Event::DtmfReceived {
+                call_id,
+                digit,
+                duration_ms,
+                volume,
+            } => {
+                let now = SystemTime::now();
+                let call = call_uuid(&call_id);
+                let mut extra = HashMap::new();
+                extra.insert("call_ref".to_string(), call_id.clone());
+                extra.insert("digit".to_string(), digit.to_string());
+                if let Some(duration_ms) = duration_ms {
+                    extra.insert("duration_ms".to_string(), duration_ms.to_string());
+                }
+                if let Some(volume) = volume {
+                    extra.insert("volume".to_string(), volume.to_string());
+                }
+                let cel = CelEvent {
+                    id: Uuid::new_v4(),
+                    call_id: call,
+                    event_time: now,
+                    event_type: CelEventType::DTMF,
+                    channel: format!("SIP/{}", call_id),
+                    channel_state: ChannelState::Up,
+                    application: Some("DTMF".to_string()),
+                    application_data: Some(digit.to_string()),
+                    extra,
+                };
+                self.store.save_cel(&cel).await?;
+            }
+            Event::RecordingStarted {
+                call_id,
+                path,
+                mode,
+            } => {
+                let recording = RecordingRecord {
+                    id: Uuid::new_v4(),
+                    call_id: call_uuid(&call_id),
+                    path,
+                    mode,
+                    format: "wav".to_string(),
+                    started_at: SystemTime::now(),
+                    duration_secs: None,
+                };
+                self.store.save_recording(&recording).await?;
+                debug!(call_ref = %call_id, "persisted recording metadata");
+            }
+            other => {
+                debug!(?other, "core event not persisted");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_cdr(
+    call_id: Uuid,
+    event_type: CdrEventType,
+    timestamp: SystemTime,
+    call_ref: &str,
+    from: &str,
+    to: &str,
+    duration_secs: u64,
+    talk_secs: u64,
+    cause: DisconnectCause,
+) -> Cdr {
+    let mut metadata = HashMap::new();
+    metadata.insert("call_ref".to_string(), call_ref.to_string());
+    Cdr {
+        id: Uuid::new_v4(),
+        call_id,
+        linked_id: None,
+        event_type,
+        timestamp,
+        from: from.to_string(),
+        to: to.to_string(),
+        from_name: None,
+        to_name: None,
+        direction: CallDirection::Inbound,
+        queue_id: None,
+        agent_id: None,
+        duration_secs,
+        billable_secs: talk_secs,
+        hold_time_secs: 0,
+        talk_time_secs: talk_secs,
+        wrap_up_time_secs: 0,
+        ring_time_secs: 0,
+        wait_time_secs: 0,
+        disconnection_cause: cause,
+        recording_path: None,
+        metadata,
+    }
+}
+
+fn build_cel(
+    call_id: Uuid,
+    event_time: SystemTime,
+    event_type: CelEventType,
+    from: &str,
+    channel_state: ChannelState,
+    call_ref: &str,
+) -> CelEvent {
+    let mut extra = HashMap::new();
+    extra.insert("call_ref".to_string(), call_ref.to_string());
+    CelEvent {
+        id: Uuid::new_v4(),
+        call_id,
+        event_time,
+        event_type,
+        channel: format!("SIP/{}", from),
+        channel_state,
+        application: None,
+        application_data: None,
+        extra,
+    }
+}
+
+/// Load endpoint rows from storage into the runtime endpoint store. Existing
+/// endpoint IDs are replaced and their AORs are registered if not already present.
+pub async fn load_endpoints(
+    store: &Store,
+    accounts: &EndpointStore,
+) -> Result<usize, pbx_acd::StoreError> {
+    let endpoints = store.endpoints().await?;
+    let loaded = endpoints.len();
+    for endpoint in endpoints {
+        let endpoint_id = endpoint.id.clone();
+        let aors = endpoint.aors.clone();
+        accounts.upsert_endpoint(endpoint)?;
+        for aor_id in aors {
+            if accounts.aor(&aor_id).is_none() {
+                accounts.add_aor(Aor::new(aor_id, endpoint_id.clone()))?;
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+pub fn spawn_storage_pump(
+    mut writer: StorageWriter,
+    mut events: broadcast::Receiver<Event>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) => writer.handle_event(event).await,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "storage event subscriber lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use pbx_core::model::CallSession;
+    use pbx_core::registry::Registry;
+    use pbx_core::{Endpoint, EndpointStore};
+
+    async fn memory_store() -> Arc<Store> {
+        let store = Store::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory connects");
+        store.migrate().await.expect("schema migrates");
+        Arc::new(store)
+    }
+
+    #[tokio::test]
+    async fn persists_call_lifecycle_into_cdr_and_cel() {
+        let store = memory_store().await;
+        let mut writer = StorageWriter::new(store.clone());
+
+        writer
+            .handle_event(Event::CallCreated(CallSession::new(
+                "call-persist-1".to_string(),
+                "alice".to_string(),
+                "bob".to_string(),
+            )))
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-persist-1".to_string(),
+                state: CallState::Trying,
+            })
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-persist-1".to_string(),
+                state: CallState::Established,
+            })
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-persist-1".to_string(),
+                state: CallState::Terminated,
+            })
+            .await;
+
+        let cdrs = store
+            .cdrs_for_call_ref("call-persist-1")
+            .await
+            .expect("cdrs");
+        assert_eq!(cdrs.len(), 3, "start, answer and end CDR rows");
+        assert_eq!(cdrs[0].event_type, CdrEventType::Start);
+        assert_eq!(cdrs[1].event_type, CdrEventType::Answer);
+        assert_eq!(cdrs[2].event_type, CdrEventType::End);
+        for cdr in &cdrs {
+            assert_eq!(cdr.from, "alice");
+            assert_eq!(cdr.to, "bob");
+            assert_eq!(
+                cdr.metadata.get("call_ref").map(String::as_str),
+                Some("call-persist-1")
+            );
+            assert_eq!(cdr.call_id, call_uuid("call-persist-1"));
+        }
+        assert_eq!(cdrs[2].disconnection_cause, DisconnectCause::NormalClearing);
+        assert!(cdrs[2].duration_secs >= cdrs[2].talk_time_secs);
+
+        let events = store
+            .cel_for_call_ref("call-persist-1")
+            .await
+            .expect("cel events");
+        let kinds: Vec<CelEventType> = events.iter().map(|event| event.event_type).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                CelEventType::ChannelCreate,
+                CelEventType::ChannelUpdate,
+                CelEventType::ChannelAnswer,
+                CelEventType::ChannelHangup,
+            ]
+        );
+        assert_eq!(events[0].channel, "SIP/alice");
+        assert_eq!(events[2].channel_state, ChannelState::Up);
+        assert_eq!(events[3].channel_state, ChannelState::Down);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.extra.get("call_ref").map(String::as_str)
+                    == Some("call-persist-1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_dtmf_and_recording_metadata() {
+        let store = memory_store().await;
+        let mut writer = StorageWriter::new(store.clone());
+        writer
+            .handle_event(Event::CallCreated(CallSession::new(
+                "call-persist-2".to_string(),
+                "alice".to_string(),
+                "bob".to_string(),
+            )))
+            .await;
+        writer
+            .handle_event(Event::DtmfReceived {
+                call_id: "call-persist-2".to_string(),
+                digit: '7',
+                duration_ms: Some(160),
+                volume: Some(8),
+            })
+            .await;
+        writer
+            .handle_event(Event::RecordingStarted {
+                call_id: "call-persist-2".to_string(),
+                path: "recordings/call-persist-2.wav".to_string(),
+                mode: "stereo".to_string(),
+            })
+            .await;
+
+        let events = store
+            .cel_for_call_ref("call-persist-2")
+            .await
+            .expect("cel events");
+        let dtmf = events
+            .iter()
+            .find(|event| event.event_type == CelEventType::DTMF)
+            .expect("DTMF CEL row");
+        assert_eq!(dtmf.channel_state, ChannelState::Up);
+        assert_eq!(dtmf.application.as_deref(), Some("DTMF"));
+        assert_eq!(dtmf.application_data.as_deref(), Some("7"));
+        assert_eq!(
+            dtmf.extra.get("duration_ms").map(String::as_str),
+            Some("160")
+        );
+        assert_eq!(dtmf.extra.get("volume").map(String::as_str), Some("8"));
+
+        let recordings = store
+            .recordings_for_call_ref("call-persist-2")
+            .await
+            .expect("recordings");
+        assert_eq!(recordings.len(), 1);
+        assert_eq!(recordings[0].path, "recordings/call-persist-2.wav");
+        assert_eq!(recordings[0].mode, "stereo");
+        assert_eq!(recordings[0].format, "wav");
+        assert_eq!(recordings[0].duration_secs, None);
+        assert_eq!(recordings[0].call_id, call_uuid("call-persist-2"));
+    }
+
+    #[tokio::test]
+    async fn storage_pump_writes_events_from_registry_bus() {
+        let store = memory_store().await;
+        let writer = StorageWriter::new(store.clone());
+        let (registry, events) = Registry::new();
+        let pump = spawn_storage_pump(writer, events);
+
+        registry.create_call(CallSession::new(
+            "call-pump-1".to_string(),
+            "alice".to_string(),
+            "bob".to_string(),
+        ));
+        registry.set_call_state("call-pump-1".to_string(), CallState::Established);
+        registry.set_call_state("call-pump-1".to_string(), CallState::Terminated);
+
+        let mut cdrs = Vec::new();
+        for _ in 0..100 {
+            cdrs = store.cdrs_for_call_ref("call-pump-1").await.expect("cdrs");
+            if cdrs.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cdrs.len(), 3, "event bus pump persisted lifecycle CDRs");
+        let cel = store.cel_for_call_ref("call-pump-1").await.expect("cel");
+        assert!(cel.len() >= 3);
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn load_endpoints_registers_db_endpoints_and_aors() {
+        let store = memory_store().await;
+        let mut stored = Endpoint::new("ep-db");
+        stored.aors = vec!["1001".to_string()];
+        stored.context = Some("internal".to_string());
+        stored.codecs = vec!["opus".to_string()];
+        store
+            .upsert_endpoint(&stored)
+            .await
+            .expect("insert endpoint");
+
+        let accounts = EndpointStore::new();
+        let mut configured = Endpoint::new("ep-db");
+        configured.context = Some("stale".to_string());
+        accounts
+            .add_endpoint(configured)
+            .expect("configured endpoint");
+
+        let loaded = load_endpoints(&store, &accounts)
+            .await
+            .expect("load endpoints");
+        assert_eq!(loaded, 1);
+        let runtime = accounts.endpoint("ep-db").expect("endpoint present");
+        assert_eq!(
+            runtime.context.as_deref(),
+            Some("internal"),
+            "storage endpoint overrides config"
+        );
+        assert_eq!(runtime.codecs, vec!["opus"]);
+        let by_aor = accounts
+            .endpoint_for_aor("1001")
+            .expect("AOR maps to endpoint");
+        assert_eq!(by_aor.id, "ep-db");
+    }
+}

@@ -23,6 +23,8 @@ pub struct Config {
     pub ws: WsConfig,
     #[serde(default)]
     pub webhook: WebhookServerConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -354,6 +356,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct StorageConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -391,6 +399,7 @@ impl Default for Config {
             router: RouterConfig::default(),
             ws: WsConfig::default(),
             webhook: WebhookServerConfig::default(),
+            storage: StorageConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -439,6 +448,7 @@ mod tests {
         assert_eq!(config.webhook.cdr_batch_size, 10);
         assert_eq!(config.webhook.cdr_batch_interval_secs, 5);
         assert!(config.webhook.endpoints.is_empty());
+        assert!(config.storage.url.is_none());
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -711,6 +721,32 @@ mod tests {
         assert!(!disabled.enabled);
         assert!(disabled.events.is_empty());
         assert!(disabled.secret.is_none());
+    }
+
+    #[test]
+    fn storage_config_parses() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [storage]
+            url = "sqlite://rusterisk.db"
+        "#;
+        let config: Config = toml::from_str(text).expect("storage config parses");
+        assert_eq!(config.storage.url.as_deref(), Some("sqlite://rusterisk.db"));
+
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [storage]
+            url = "postgres://rusterisk:secret@localhost/rusterisk"
+        "#;
+        let config: Config = toml::from_str(text).expect("postgres storage config parses");
+        assert_eq!(
+            config.storage.url.as_deref(),
+            Some("postgres://rusterisk:secret@localhost/rusterisk")
+        );
     }
 
     #[test]

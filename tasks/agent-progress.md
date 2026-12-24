@@ -270,7 +270,16 @@ Gerbang Epic 5: routing webhook dipatuhi, queue dua agen bergantian benar.
 
 ## Epic 6 — Persistence/Operasional (penutup L1)
 
-- [ ] **R-601** SQLite+PostgreSQL endpoint/CDR/CEL/recording
+- [x] **R-601** SQLite+PostgreSQL endpoint/CDR/CEL/recording — 2026-12-24
+  - `crates/pbx-acd/src/store.rs` (baru): `Backend::from_url` (`sqlite:`/`:memory:`/`*.db` vs `postgres://`/`postgresql://`), `Store::connect` (pool SQLite/Pg; SQLite in-memory satu koneksi) + `migrate` (DDL idempoten untuk tabel `endpoints`, `cdr`, `cel`, `recordings` + index), `upsert_endpoint`/`endpoints`, `save_cdr`/`cdrs_for_call`/`cdrs_for_call_ref`, `save_cel`/`cel_for_call`/`cel_for_call_ref`, `save_recording`/`recordings_for_call`/`recordings_for_call_ref`; kolom urut `timestamp`/`event_time`/`started_at` disimpan nanodetik; `call_uuid` UUIDv5 deterministik dari SIP Call-ID; payload CDR/CEL sebagai JSON di kolom `data` dengan kolom kunci terindeks; `StoreError`.
+  - `crates/pbx-core`: `EndpointStore::upsert_endpoint`; event baru `Event::RecordingStarted { call_id, path, mode }`; `Cdr`/`CelEvent` derive `PartialEq`.
+  - `crates/pbx-sip`: `start_recording` (dialplan `Record`) dan `control_record` (WS) mengirim `Event::RecordingStarted` saat rekaman WAV mulai.
+  - `crates/pbx-server/src/storage_bus.rs` (baru): `StorageWriter` memetakan event core → CDR (`Start`/`Answer`/`End` dengan `duration_secs`/`talk_time_secs`/`NormalClearing`, metadata `call_ref`), CEL (`ChannelCreate`/`Update`/`Progress`/`Ring`/`Answer`/`Hangup` + state, `DTMF` dengan extra digit/duration/volume), `RecordingStarted` → `RecordingRecord`; `load_endpoints` memuat endpoint DB ke `EndpointStore` (override config id sama, auto-register AOR); `spawn_storage_pump` berlangganan event bus.
+  - `crates/pbx-server`: `[storage] url` di config + pembuatan store/migrasi + load endpoint + pump di `main.rs`; `config.toml.example`, README, dan progress diperbarui.
+  - Tes: 6 unit `pbx-acd::store` (deteksi backend URL, `call_uuid` deterministik, migrasi idempoten + endpoint roundtrip/upsert, CDR roundtrip semua field + urutan timestamp + query by call_ref, CEL roundtrip, recording roundtrip + update); 4 unit `pbx-server::storage_bus` (lifecycle → CDR/CEL, DTMF + recording metadata, pump end-to-end dari Registry, `load_endpoints` override endpoint config + map AOR); 1 unit config `storage_config_parses`.
+  - Catatan jujur: jalur PostgreSQL (DDL/query `$1..$n`, pool) sudah diimplementasi dan dipilih dari URL tetapi belum dites live karena tidak ada server PostgreSQL di mesin ini; CDR/CEL disimpan sebagai JSON payload + kolom kunci (belum kolom relasional penuh), belum ada API query CEL terpisah/REST, CSV/ODBC/ARA penuh (queue/voicemail) belum, durasi rekaman belum di-update setelah capture selesai, dan `CdrBatch` masih belum memakai store.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-acd` → 20 passed; `cargo test -p pbx-server` → 21 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **321 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 - [ ] **R-602** Web console RBAC + WebRTC phone
 - [ ] **R-603** Prometheus/OpenTelemetry/log JSON
 - [ ] **R-604** Docker + binary release Linux/Windows

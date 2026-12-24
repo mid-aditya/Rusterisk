@@ -11,12 +11,17 @@ pub mod cdr;
 pub mod moh;
 pub mod queue;
 pub mod router;
+pub mod store;
 
 pub use agent::{Agent, AgentConfig, AgentId, AgentSkills, AgentState};
-pub use cdr::{Cdr, CdrBatch, CelEvent};
+pub use cdr::{
+    CallDirection, Cdr, CdrBatch, CdrEventType, CelEvent, CelEventType, ChannelState,
+    DisconnectCause,
+};
 pub use moh::{MohConfig, MusicOnHold};
 pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
 pub use router::{RouteStrategy, Router, RoutingRule};
+pub use store::{call_uuid, Backend, RecordingRecord, Store, StoreError};
 
 use dashmap::DashMap;
 use std::sync::Arc;

@@ -36,7 +36,7 @@ pub enum CdrEventType {
 }
 
 /// CDR record
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cdr {
     pub id: Uuid,
     pub call_id: Uuid,
@@ -237,7 +237,7 @@ impl Drop for CdrBatch {
 }
 
 /// CEL (Channel Event Logging) event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CelEvent {
     pub id: Uuid,
     pub call_id: Uuid,

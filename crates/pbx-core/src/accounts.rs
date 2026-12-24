@@ -385,6 +385,17 @@ impl EndpointStore {
         Ok(())
     }
 
+    pub fn upsert_endpoint(&self, endpoint: Endpoint) -> Result<(), CoreError> {
+        if endpoint.id.trim().is_empty() {
+            return Err(CoreError::InvalidConfig("endpoint id is empty".into()));
+        }
+        if endpoint.codecs.iter().any(|codec| codec.trim().is_empty()) {
+            return Err(CoreError::InvalidConfig("endpoint codec is empty".into()));
+        }
+        self.endpoints.insert(endpoint.id.clone(), endpoint);
+        Ok(())
+    }
+
     pub fn add_aor(&self, aor: Aor) -> Result<(), CoreError> {
         if aor.id.trim().is_empty() {
             return Err(CoreError::InvalidConfig("aor id is empty".into()));

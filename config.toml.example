@@ -103,6 +103,14 @@ advertise_ip = "127.0.0.1"
 # secret = "change-me"
 # enabled = true
 
+[storage]
+# Optional SQLite or PostgreSQL persistence for endpoints, CDR, CEL and recording metadata.
+# Endpoints stored in the database are loaded into EndpointStore at startup (existing IDs
+# override config entries, and their AORs are registered). CDR/CEL/recording rows are written
+# from the core event bus while the server runs.
+# url = "sqlite://rusterisk.db"
+# url = "postgres://rusterisk:secret@localhost/rusterisk"
+
 # Optional static PJSIP-style accounts and trunks.
 # [[auth]]
 # id = "auth-trunk"

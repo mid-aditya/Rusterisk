@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use pbx_core::events::Event;
 use pbx_core::model::{CallSession, CallState, Dialog, DialogRole, UacEvent};
 use pbx_media::codec::PayloadCodec;
 use pbx_media::playback::{AudioClip, Playlist};
@@ -535,6 +536,15 @@ impl SipHandler {
         relay
             .record_at(0, &path, recording_mode, caller, callee)
             .ok_or(CallControlError::NoRelay)?;
+        let mode_label = match recording_mode {
+            RecordingMode::Mono => "mono",
+            RecordingMode::Stereo => "stereo",
+        };
+        self.registry.send_event(Event::RecordingStarted {
+            call_id: call_id.to_string(),
+            path: path.display().to_string(),
+            mode: mode_label.to_string(),
+        });
         debug!(call_id, path = %path.display(), "control recording started");
         Ok(())
     }

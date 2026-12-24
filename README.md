@@ -77,6 +77,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | HTTP routing webhook | 🟡 Partial | `[router] url/timeout_ms` configures an external JSON webhook consulted for initial INVITEs on the async handler path: POST `{"call_id","from","to","context"}`, then obey `{"action":"dial","destination":...}` (overrides the dialplan and rewrites the callee Request-URI), `{"action":"playback","files":[...]}` (local SDP answer + WAV playback), `{"action":"hangup","code":486,"reason":...}` (SIP error) or fall back on `"continue"`/204; HTTP errors, timeouts, empty destinations and invalid JSON log and fall back to the dialplan; no inbound webhook auth/signing yet |
 | WebSocket call control | 🟡 Partial | `[ws] enabled/bind_addr` starts an axum `/ws` server (`CallController` + `SipHandler` control methods) accepting JSON commands `originate` (outbound single-leg UAC call to a registered endpoint, PCMU offer), `bridge` (cross-wire caller-side media of two calls, e.g. two originated calls), `transfer` (outbound REFER `Refer-Sub: false` to a leg), `hold`/`unhold` (re-INVITE `inactive`/`sendrecv` + ACK handling), `play` (WAV through the relay) and `record` (mono/stereo WAV capture); responses echo `id` with `ok`/`call_id`/`result`/`error`; no WebSocket auth yet and REST/gRPC endpoints remain placeholders |
 | Outbound webhooks (events / CDR) | 🟡 Partial | `[webhook]` config + `[[webhook.endpoint]]` deliver JSON events from the core event bus (`call_started`, `channel_state_changed` for staging/dialing/ringing/up/hangup, `call_ended`, `cdr_generated`, buffered `cdr_batch`, and `custom` `dtmf_received`) with per-endpoint event filters, exponential-backoff retries, and optional HMAC-SHA256 `X-Rusterisk-Signature` (`sha256=<hex>` over `<timestamp>.<body>`) plus event/delivery/timestamp headers; CDRs are built in-memory from call lifecycle events (no persistent CDR store/CEL push or durable outbox yet) |
+| Persistence (SQLite / PostgreSQL) | 🟡 Partial | `[storage] url` selects SQLite (`sqlite://...`, `:memory:`, `*.db`) or PostgreSQL (`postgres://...`); startup migrations create `endpoints`, `cdr`, `cel`, `recordings` tables; stored endpoints are loaded into `EndpointStore` (existing IDs override config entries and their AORs are registered), and a core-event subscriber writes CDR rows (start/answer/end), CEL rows (channel create/update/progress/ring/answer/hangup, DTMF) and recording metadata when a recording starts; repository supports endpoint upsert/list plus CDR/CEL/recording queries by call ID or SIP Call-ID; PostgreSQL DDL/queries are implemented alongside SQLite but only the SQLite path is exercised by local tests (no PostgreSQL server available here), and CSV/ODBC, CEL query APIs and post-capture recording duration updates are not implemented yet |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | `[[queue]]` and `[[agent]]` config load into `AcEngine` and wire into `SipHandler::with_acd`: dialplan `Queue(name)` enqueues the caller, selects the next available agent round-robin (ordered by extension), rings the agent's registered AOR, bridges media on answer (marking the agent OnCall and dequeuing), releases the agent back to Available on BYE/CANCEL/rejection, and rejects with 503 when no agent is available; only one agent attempt per call, no queue hold/MoH/position announcements, no wrap-up timer, and no skill/priority selection wired yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
@@ -313,7 +314,7 @@ cargo test -p pbx-media --test jitter_relay    # buffered playout, reordering an
 cargo test -p pbx-media --test playback_relay  # playlist playback toward a leg, stop on demand
 cargo test -p pbx-media --test recording_relay # both-leg capture into a WAV file
 cargo test -p pbx-media --test conference_bridge # three-party RTP mixing
-cargo test -p pbx-acd                          # ACD queues/CDR and WAV-backed MoH
+cargo test -p pbx-acd                          # ACD queues, SQLite store round-trips and WAV-backed MoH
 cargo test -p pbx-sip --test acd_queue         # dialplan Queue → ACD agent round-robin routing
 cargo test -p pbx-sip --test codec_negotiation # endpoint codec negotiation + transcoding over SIP
 cargo test -p pbx-sip --test dtmf_bridge       # INFO → RFC 4733 bridging over SIP dialogues
@@ -321,13 +322,13 @@ cargo test -p pbx-sip --test dialplan_routing # dialplan routing, IVR playback a
 cargo test -p pbx-sip --test routing_webhook  # HTTP routing webhook decisions and fallback
 cargo test -p pbx-api --test ws_control       # WebSocket control originate/bridge/hold/play/record
 cargo test -p pbx-api                          # webhook HMAC/retry/filter delivery and API units
-cargo test -p pbx-server                       # server config + event→webhook/CDR mapping
+cargo test -p pbx-server                       # server config + event→webhook/CDR and storage writers
 cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**310 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**321 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -346,7 +347,8 @@ round-robin to registered agents via `SipHandler::with_acd`), the
 `[router]` HTTP routing webhook (`SipHandler::with_webhook_router`), outbound
 webhook event/CDR delivery (`[webhook]` config: `call_started`,
 `channel_state_changed`, `call_ended`, `cdr_generated`, `cdr_batch`, HMAC-SHA256
-signing, retries), and the
+signing, retries), SQLite/PostgreSQL persistence (`[storage] url`: endpoint
+loading plus CDR/CEL/recording metadata written from the event bus), and the
 `[ws]` WebSocket call-control server (`CallController`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,

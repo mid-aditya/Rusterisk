@@ -780,6 +780,11 @@ impl SipHandler {
             .record_at(0, &path, RecordingMode::Mono, caller, callee)
             .is_some()
         {
+            self.registry.send_event(Event::RecordingStarted {
+                call_id: call_id.to_string(),
+                path: path.display().to_string(),
+                mode: "mono".to_string(),
+            });
             debug!(%call_id, path = %path.display(), "dialplan recording started");
         } else {
             warn!(%call_id, path = %path.display(), "failed to start dialplan recording");

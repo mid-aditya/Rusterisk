@@ -1,0 +1,750 @@
+//! SQLite and PostgreSQL persistence for endpoints, CDRs, CEL events and recordings.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pbx_core::{Endpoint, Transport};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::Row;
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::cdr::{Cdr, CelEvent};
+
+/// Storage backend selected from the configured URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+impl Backend {
+    pub fn from_url(url: &str) -> Result<Self, StoreError> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+            Ok(Backend::Postgres)
+        } else if lower.starts_with("sqlite:")
+            || lower == ":memory:"
+            || lower.ends_with(".db")
+            || lower.ends_with(".sqlite")
+            || lower.ends_with(".sqlite3")
+        {
+            Ok(Backend::Sqlite)
+        } else {
+            Err(StoreError::UnsupportedUrl(trimmed.to_string()))
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("unsupported storage URL: {0}")]
+    UnsupportedUrl(String),
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("core error: {0}")]
+    Core(#[from] pbx_core::CoreError),
+}
+
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS endpoints (\
+        id TEXT PRIMARY KEY,\
+        aors TEXT NOT NULL,\
+        auths TEXT NOT NULL,\
+        transport TEXT,\
+        context TEXT,\
+        caller_id TEXT,\
+        codecs TEXT NOT NULL\
+    )",
+    "CREATE TABLE IF NOT EXISTS cdr (\
+        id TEXT PRIMARY KEY,\
+        call_id TEXT NOT NULL,\
+        event_type TEXT NOT NULL,\
+        timestamp BIGINT NOT NULL,\
+        data TEXT NOT NULL\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_cdr_call_id ON cdr(call_id)",
+    "CREATE TABLE IF NOT EXISTS cel (\
+        id TEXT PRIMARY KEY,\
+        call_id TEXT NOT NULL,\
+        event_time BIGINT NOT NULL,\
+        event_type TEXT NOT NULL,\
+        channel TEXT NOT NULL,\
+        channel_state TEXT NOT NULL,\
+        data TEXT NOT NULL\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_cel_call_id ON cel(call_id)",
+    "CREATE TABLE IF NOT EXISTS recordings (\
+        id TEXT PRIMARY KEY,\
+        call_id TEXT NOT NULL,\
+        path TEXT NOT NULL,\
+        mode TEXT NOT NULL,\
+        format TEXT NOT NULL,\
+        started_at BIGINT NOT NULL,\
+        duration_secs BIGINT\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_recordings_call_id ON recordings(call_id)",
+];
+
+/// Recording metadata stored for a call recording file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingRecord {
+    pub id: Uuid,
+    pub call_id: Uuid,
+    pub path: String,
+    pub mode: String,
+    pub format: String,
+    pub started_at: SystemTime,
+    pub duration_secs: Option<u64>,
+}
+
+/// Deterministic UUID key for a SIP Call-ID string.
+pub fn call_uuid(call_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, call_id.as_bytes())
+}
+
+pub enum Store {
+    Sqlite(SqlitePool),
+    Postgres(PgPool),
+}
+
+impl Store {
+    pub async fn connect(url: &str) -> Result<Self, StoreError> {
+        match Backend::from_url(url)? {
+            Backend::Sqlite => {
+                let connections = if url.contains(":memory:") { 1 } else { 5 };
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(connections)
+                    .connect(url)
+                    .await?;
+                Ok(Store::Sqlite(pool))
+            }
+            Backend::Postgres => {
+                let pool = PgPoolOptions::new().max_connections(5).connect(url).await?;
+                Ok(Store::Postgres(pool))
+            }
+        }
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self {
+            Store::Sqlite(_) => Backend::Sqlite,
+            Store::Postgres(_) => Backend::Postgres,
+        }
+    }
+
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        match self {
+            Store::Sqlite(pool) => {
+                for statement in SCHEMA {
+                    sqlx::query(statement).execute(pool).await?;
+                }
+            }
+            Store::Postgres(pool) => {
+                for statement in SCHEMA {
+                    sqlx::query(statement).execute(pool).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_endpoint(&self, endpoint: &Endpoint) -> Result<(), StoreError> {
+        let aors = serde_json::to_string(&endpoint.aors)?;
+        let auths = serde_json::to_string(&endpoint.auths)?;
+        let codecs = serde_json::to_string(&endpoint.codecs)?;
+        let transport = endpoint.transport.as_ref().map(enum_text).transpose()?;
+        let update = "ON CONFLICT(id) DO UPDATE SET aors = excluded.aors, auths = excluded.auths, transport = excluded.transport, context = excluded.context, caller_id = excluded.caller_id, codecs = excluded.codecs";
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO endpoints (id, aors, auths, transport, context, caller_id, codecs) VALUES (?, ?, ?, ?, ?, ?, ?) {update}"
+                ))
+                .bind(&endpoint.id)
+                .bind(&aors)
+                .bind(&auths)
+                .bind(transport.as_deref())
+                .bind(endpoint.context.as_deref())
+                .bind(endpoint.caller_id.as_deref())
+                .bind(&codecs)
+                .execute(pool)
+                .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO endpoints (id, aors, auths, transport, context, caller_id, codecs) VALUES ($1, $2, $3, $4, $5, $6, $7) {update}"
+                ))
+                .bind(&endpoint.id)
+                .bind(&aors)
+                .bind(&auths)
+                .bind(transport.as_deref())
+                .bind(endpoint.context.as_deref())
+                .bind(endpoint.caller_id.as_deref())
+                .bind(&codecs)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn endpoints(&self) -> Result<Vec<Endpoint>, StoreError> {
+        const SELECT: &str = "SELECT id, aors, auths, transport, context, caller_id, codecs FROM endpoints ORDER BY id";
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                let mut endpoints = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    endpoints.push(build_endpoint(
+                        row.try_get("id")?,
+                        row.try_get("aors")?,
+                        row.try_get("auths")?,
+                        row.try_get("transport")?,
+                        row.try_get("context")?,
+                        row.try_get("caller_id")?,
+                        row.try_get("codecs")?,
+                    )?);
+                }
+                Ok(endpoints)
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                let mut endpoints = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    endpoints.push(build_endpoint(
+                        row.try_get("id")?,
+                        row.try_get("aors")?,
+                        row.try_get("auths")?,
+                        row.try_get("transport")?,
+                        row.try_get("context")?,
+                        row.try_get("caller_id")?,
+                        row.try_get("codecs")?,
+                    )?);
+                }
+                Ok(endpoints)
+            }
+        }
+    }
+
+    pub async fn save_cdr(&self, cdr: &Cdr) -> Result<(), StoreError> {
+        let data = serde_json::to_string(cdr)?;
+        let event_type = enum_text(&cdr.event_type)?;
+        let timestamp = unix_nanos(cdr.timestamp);
+        let id = cdr.id.to_string();
+        let call_id = cdr.call_id.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query("INSERT INTO cdr (id, call_id, event_type, timestamp, data) VALUES (?, ?, ?, ?, ?)")
+                    .bind(&id)
+                    .bind(&call_id)
+                    .bind(&event_type)
+                    .bind(timestamp)
+                    .bind(&data)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query("INSERT INTO cdr (id, call_id, event_type, timestamp, data) VALUES ($1, $2, $3, $4, $5)")
+                    .bind(&id)
+                    .bind(&call_id)
+                    .bind(&event_type)
+                    .bind(timestamp)
+                    .bind(&data)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn cdrs_for_call(&self, call_id: &Uuid) -> Result<Vec<Cdr>, StoreError> {
+        let call_id = call_id.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                let rows =
+                    sqlx::query("SELECT data FROM cdr WHERE call_id = ? ORDER BY timestamp, id")
+                        .bind(&call_id)
+                        .fetch_all(pool)
+                        .await?;
+                let mut cdrs = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let data: String = row.try_get("data")?;
+                    cdrs.push(serde_json::from_str(&data)?);
+                }
+                Ok(cdrs)
+            }
+            Store::Postgres(pool) => {
+                let rows =
+                    sqlx::query("SELECT data FROM cdr WHERE call_id = $1 ORDER BY timestamp, id")
+                        .bind(&call_id)
+                        .fetch_all(pool)
+                        .await?;
+                let mut cdrs = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let data: String = row.try_get("data")?;
+                    cdrs.push(serde_json::from_str(&data)?);
+                }
+                Ok(cdrs)
+            }
+        }
+    }
+
+    pub async fn cdrs_for_call_ref(&self, call_ref: &str) -> Result<Vec<Cdr>, StoreError> {
+        self.cdrs_for_call(&call_uuid(call_ref)).await
+    }
+
+    pub async fn save_cel(&self, cel: &CelEvent) -> Result<(), StoreError> {
+        let data = serde_json::to_string(cel)?;
+        let event_type = enum_text(&cel.event_type)?;
+        let channel_state = enum_text(&cel.channel_state)?;
+        let event_time = unix_nanos(cel.event_time);
+        let id = cel.id.to_string();
+        let call_id = cel.call_id.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO cel (id, call_id, event_time, event_type, channel, channel_state, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(&call_id)
+                .bind(event_time)
+                .bind(&event_type)
+                .bind(&cel.channel)
+                .bind(&channel_state)
+                .bind(&data)
+                .execute(pool)
+                .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO cel (id, call_id, event_time, event_type, channel, channel_state, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(&id)
+                .bind(&call_id)
+                .bind(event_time)
+                .bind(&event_type)
+                .bind(&cel.channel)
+                .bind(&channel_state)
+                .bind(&data)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn cel_for_call(&self, call_id: &Uuid) -> Result<Vec<CelEvent>, StoreError> {
+        let call_id = call_id.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                let rows =
+                    sqlx::query("SELECT data FROM cel WHERE call_id = ? ORDER BY event_time, id")
+                        .bind(&call_id)
+                        .fetch_all(pool)
+                        .await?;
+                let mut events = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let data: String = row.try_get("data")?;
+                    events.push(serde_json::from_str(&data)?);
+                }
+                Ok(events)
+            }
+            Store::Postgres(pool) => {
+                let rows =
+                    sqlx::query("SELECT data FROM cel WHERE call_id = $1 ORDER BY event_time, id")
+                        .bind(&call_id)
+                        .fetch_all(pool)
+                        .await?;
+                let mut events = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let data: String = row.try_get("data")?;
+                    events.push(serde_json::from_str(&data)?);
+                }
+                Ok(events)
+            }
+        }
+    }
+
+    pub async fn cel_for_call_ref(&self, call_ref: &str) -> Result<Vec<CelEvent>, StoreError> {
+        self.cel_for_call(&call_uuid(call_ref)).await
+    }
+
+    pub async fn save_recording(&self, recording: &RecordingRecord) -> Result<(), StoreError> {
+        let id = recording.id.to_string();
+        let call_id = recording.call_id.to_string();
+        let started_at = unix_nanos(recording.started_at);
+        let duration = recording.duration_secs.map(u64_to_i64);
+        let update = "ON CONFLICT(id) DO UPDATE SET call_id = excluded.call_id, path = excluded.path, mode = excluded.mode, format = excluded.format, started_at = excluded.started_at, duration_secs = excluded.duration_secs";
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO recordings (id, call_id, path, mode, format, started_at, duration_secs) VALUES (?, ?, ?, ?, ?, ?, ?) {update}"
+                ))
+                .bind(&id)
+                .bind(&call_id)
+                .bind(&recording.path)
+                .bind(&recording.mode)
+                .bind(&recording.format)
+                .bind(started_at)
+                .bind(duration)
+                .execute(pool)
+                .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO recordings (id, call_id, path, mode, format, started_at, duration_secs) VALUES ($1, $2, $3, $4, $5, $6, $7) {update}"
+                ))
+                .bind(&id)
+                .bind(&call_id)
+                .bind(&recording.path)
+                .bind(&recording.mode)
+                .bind(&recording.format)
+                .bind(started_at)
+                .bind(duration)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn recordings_for_call(
+        &self,
+        call_id: &Uuid,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        let call_id = call_id.to_string();
+        const SELECT: &str = "SELECT id, call_id, path, mode, format, started_at, duration_secs FROM recordings WHERE call_id = ? ORDER BY started_at, id";
+        const SELECT_PG: &str = "SELECT id, call_id, path, mode, format, started_at, duration_secs FROM recordings WHERE call_id = $1 ORDER BY started_at, id";
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).bind(&call_id).fetch_all(pool).await?;
+                let mut recordings = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    recordings.push(RecordingRecord {
+                        id: Uuid::parse_str(row.try_get::<String, _>("id")?.as_str())
+                            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                        call_id: Uuid::parse_str(row.try_get::<String, _>("call_id")?.as_str())
+                            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                        path: row.try_get("path")?,
+                        mode: row.try_get("mode")?,
+                        format: row.try_get("format")?,
+                        started_at: from_unix_nanos(row.try_get("started_at")?),
+                        duration_secs: row
+                            .try_get::<Option<i64>, _>("duration_secs")?
+                            .map(i64_to_u64),
+                    });
+                }
+                Ok(recordings)
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(SELECT_PG)
+                    .bind(&call_id)
+                    .fetch_all(pool)
+                    .await?;
+                let mut recordings = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    recordings.push(RecordingRecord {
+                        id: Uuid::parse_str(row.try_get::<String, _>("id")?.as_str())
+                            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                        call_id: Uuid::parse_str(row.try_get::<String, _>("call_id")?.as_str())
+                            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                        path: row.try_get("path")?,
+                        mode: row.try_get("mode")?,
+                        format: row.try_get("format")?,
+                        started_at: from_unix_nanos(row.try_get("started_at")?),
+                        duration_secs: row
+                            .try_get::<Option<i64>, _>("duration_secs")?
+                            .map(i64_to_u64),
+                    });
+                }
+                Ok(recordings)
+            }
+        }
+    }
+
+    pub async fn recordings_for_call_ref(
+        &self,
+        call_ref: &str,
+    ) -> Result<Vec<RecordingRecord>, StoreError> {
+        self.recordings_for_call(&call_uuid(call_ref)).await
+    }
+}
+
+fn build_endpoint(
+    id: String,
+    aors: String,
+    auths: String,
+    transport: Option<String>,
+    context: Option<String>,
+    caller_id: Option<String>,
+    codecs: String,
+) -> Result<Endpoint, StoreError> {
+    let transport = transport
+        .map(|text| parse_enum::<Transport>(&text))
+        .transpose()?;
+    Ok(Endpoint {
+        id,
+        aors: serde_json::from_str(&aors)?,
+        auths: serde_json::from_str(&auths)?,
+        transport,
+        context,
+        caller_id,
+        codecs: serde_json::from_str(&codecs)?,
+    })
+}
+
+fn enum_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    match serde_json::to_value(value)? {
+        Value::String(text) => Ok(text),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn parse_enum<T: DeserializeOwned>(text: &str) -> Result<T, StoreError> {
+    Ok(serde_json::from_value(Value::String(text.to_string()))?)
+}
+
+fn unix_nanos(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn from_unix_nanos(nanos: i64) -> SystemTime {
+    if nanos <= 0 {
+        UNIX_EPOCH
+    } else {
+        UNIX_EPOCH + Duration::from_nanos(nanos as u64)
+    }
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn i64_to_u64(value: i64) -> u64 {
+    value.max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use crate::agent::AgentId;
+    use crate::cdr::{CallDirection, CdrEventType, CelEventType, ChannelState, DisconnectCause};
+    use crate::queue::QueueId;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    async fn memory_store() -> Store {
+        let store = Store::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory connects");
+        store.migrate().await.expect("schema migrates");
+        store
+    }
+
+    #[test]
+    fn backend_is_selected_from_url() {
+        assert_eq!(
+            Backend::from_url("sqlite://rusterisk.db").expect("sqlite url"),
+            Backend::Sqlite
+        );
+        assert_eq!(
+            Backend::from_url("sqlite::memory:").expect("sqlite memory"),
+            Backend::Sqlite
+        );
+        assert_eq!(
+            Backend::from_url("postgres://user:pass@localhost/pbx").expect("postgres url"),
+            Backend::Postgres
+        );
+        assert_eq!(
+            Backend::from_url("postgresql://user:pass@localhost/pbx").expect("postgresql url"),
+            Backend::Postgres
+        );
+        assert!(matches!(
+            Backend::from_url("mysql://localhost/pbx"),
+            Err(StoreError::UnsupportedUrl(_))
+        ));
+    }
+
+    #[test]
+    fn call_uuid_is_deterministic() {
+        let first = call_uuid("call-abc@host");
+        let second = call_uuid("call-abc@host");
+        let other = call_uuid("call-xyz@host");
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+    }
+
+    #[tokio::test]
+    async fn migrate_is_idempotent_and_endpoints_roundtrip() {
+        let store = memory_store().await;
+        store.migrate().await.expect("second migrate is idempotent");
+        assert_eq!(store.backend(), Backend::Sqlite);
+
+        let mut endpoint = Endpoint::new("ep-db");
+        endpoint.aors = vec!["1001".to_string(), "1002".to_string()];
+        endpoint.auths = vec!["auth-1".to_string()];
+        endpoint.transport = Some(Transport::Tls);
+        endpoint.context = Some("internal".to_string());
+        endpoint.caller_id = Some("<sip:1001@pbx.example>".to_string());
+        endpoint.codecs = vec!["opus".to_string(), "ulaw".to_string()];
+        store
+            .upsert_endpoint(&endpoint)
+            .await
+            .expect("insert endpoint");
+
+        let loaded = store.endpoints().await.expect("list endpoints");
+        assert_eq!(loaded, vec![endpoint.clone()]);
+
+        endpoint.context = Some("support".to_string());
+        endpoint.codecs = vec!["ulaw".to_string()];
+        endpoint.transport = None;
+        store
+            .upsert_endpoint(&endpoint)
+            .await
+            .expect("update endpoint");
+
+        let loaded = store.endpoints().await.expect("list endpoints");
+        assert_eq!(loaded, vec![endpoint]);
+    }
+
+    #[tokio::test]
+    async fn cdr_roundtrip_preserves_fields_and_orders_by_timestamp() {
+        let store = memory_store().await;
+        let call_id = call_uuid("call-cdr-1");
+        let mut metadata = HashMap::new();
+        metadata.insert("call_ref".to_string(), "call-cdr-1".to_string());
+        metadata.insert("tenant".to_string(), "acme".to_string());
+
+        let start = Cdr {
+            id: Uuid::new_v4(),
+            call_id,
+            linked_id: None,
+            event_type: CdrEventType::Start,
+            timestamp: at(1_700_000_000),
+            from: "1001".to_string(),
+            to: "2000".to_string(),
+            from_name: Some("Alice".to_string()),
+            to_name: None,
+            direction: CallDirection::Inbound,
+            queue_id: Some(QueueId::new()),
+            agent_id: Some(AgentId::new()),
+            duration_secs: 0,
+            billable_secs: 0,
+            hold_time_secs: 0,
+            talk_time_secs: 0,
+            wrap_up_time_secs: 0,
+            ring_time_secs: 0,
+            wait_time_secs: 5,
+            disconnection_cause: DisconnectCause::Unknown,
+            recording_path: None,
+            metadata: metadata.clone(),
+        };
+        let end = Cdr {
+            id: Uuid::new_v4(),
+            call_id,
+            event_type: CdrEventType::End,
+            timestamp: at(1_700_000_060),
+            duration_secs: 60,
+            billable_secs: 42,
+            talk_time_secs: 42,
+            hold_time_secs: 3,
+            ring_time_secs: 4,
+            disconnection_cause: DisconnectCause::NormalClearing,
+            recording_path: Some("recordings/call-cdr-1.wav".to_string()),
+            ..start.clone()
+        };
+
+        store.save_cdr(&end).await.expect("insert end CDR");
+        store.save_cdr(&start).await.expect("insert start CDR");
+
+        let loaded = store.cdrs_for_call(&call_id).await.expect("cdrs");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], start, "earlier timestamp sorts first");
+        assert_eq!(loaded[1], end);
+        let by_ref = store
+            .cdrs_for_call_ref("call-cdr-1")
+            .await
+            .expect("cdrs by ref");
+        assert_eq!(by_ref, loaded);
+    }
+
+    #[tokio::test]
+    async fn cel_roundtrip_preserves_fields() {
+        let store = memory_store().await;
+        let call_id = call_uuid("call-cel-1");
+        let mut extra = HashMap::new();
+        extra.insert("digit".to_string(), "5".to_string());
+        extra.insert("duration_ms".to_string(), "160".to_string());
+        let event = CelEvent {
+            id: Uuid::new_v4(),
+            call_id,
+            event_time: at(1_700_000_010),
+            event_type: CelEventType::DTMF,
+            channel: "SIP/alice-00000001".to_string(),
+            channel_state: ChannelState::Up,
+            application: Some("DTMF".to_string()),
+            application_data: Some("5".to_string()),
+            extra: extra.clone(),
+        };
+        store.save_cel(&event).await.expect("insert CEL");
+
+        let loaded = store.cel_for_call(&call_id).await.expect("cel");
+        assert_eq!(loaded, vec![event]);
+        let by_ref = store
+            .cel_for_call_ref("call-cel-1")
+            .await
+            .expect("cel by ref");
+        assert_eq!(by_ref.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recording_roundtrip_preserves_fields() {
+        let store = memory_store().await;
+        let call_id = call_uuid("call-rec-1");
+        let recording = RecordingRecord {
+            id: Uuid::new_v4(),
+            call_id,
+            path: "recordings/call-rec-1.wav".to_string(),
+            mode: "stereo".to_string(),
+            format: "wav".to_string(),
+            started_at: at(1_700_000_020),
+            duration_secs: None,
+        };
+        store
+            .save_recording(&recording)
+            .await
+            .expect("insert recording");
+
+        let loaded = store
+            .recordings_for_call(&call_id)
+            .await
+            .expect("recordings");
+        assert_eq!(loaded, vec![recording.clone()]);
+
+        let updated = RecordingRecord {
+            duration_secs: Some(30),
+            ..recording
+        };
+        store
+            .save_recording(&updated)
+            .await
+            .expect("update recording");
+        let loaded = store
+            .recordings_for_call_ref("call-rec-1")
+            .await
+            .expect("recordings by ref");
+        assert_eq!(loaded, vec![updated]);
+    }
+}

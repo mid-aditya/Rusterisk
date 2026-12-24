@@ -32,4 +32,10 @@ pub enum Event {
         duration_ms: Option<u16>,
         volume: Option<u8>,
     },
+    /// Call recording started (WAV path and recording mode).
+    RecordingStarted {
+        call_id: CallId,
+        path: String,
+        mode: String,
+    },
 }

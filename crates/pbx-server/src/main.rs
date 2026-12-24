@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 
 use pbx_acd::{
     AcEngine, Agent, AgentConfig, AgentId, AgentSkills, AgentState, CallQueue, CdrBatch, MohConfig,
-    MusicOnHold, QueueConfig, QueueId,
+    MusicOnHold, QueueConfig, QueueId, Store,
 };
 use pbx_api::{
     CallController, WebhookConfig, WebhookEndpoint, WebhookManager, WsConfig as ApiWsConfig,
@@ -24,8 +24,10 @@ use pbx_sip::{
 };
 
 mod config;
+mod storage_bus;
 mod webhook_bus;
 
+use storage_bus::{load_endpoints, spawn_storage_pump, StorageWriter};
 use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -131,6 +133,23 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
     }
 
+    let store = match &config.storage.url {
+        Some(url) => {
+            let store = Arc::new(Store::connect(url).await?);
+            store.migrate().await?;
+            info!(
+                url = %url,
+                backend = ?store.backend(),
+                "storage enabled"
+            );
+            let writer = StorageWriter::new(store.clone());
+            let storage_events = registry.subscribe();
+            spawn_storage_pump(writer, storage_events);
+            Some(store)
+        }
+        None => None,
+    };
+
     if config.webrtc.enabled {
         let bind_ip: std::net::IpAddr = config.webrtc.bind_ip.parse()?;
         let (mut sfu, mut sfu_events) = WebRtcSfu::bind(bind_ip).await?;
@@ -169,6 +188,10 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
     for trunk in &config.trunks {
         accounts.add_trunk(trunk.clone())?;
+    }
+    if let Some(store) = &store {
+        let loaded = load_endpoints(store, &accounts).await?;
+        info!(endpoints = loaded, "endpoints loaded from storage");
     }
 
     let mut security = SecurityPolicy::new();
