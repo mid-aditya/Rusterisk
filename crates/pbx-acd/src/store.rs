@@ -1,5 +1,7 @@
 //! SQLite and PostgreSQL persistence for endpoints, CDRs, CEL events and recordings.
 
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pbx_core::{Endpoint, Transport};
@@ -7,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
 use thiserror::Error;
 use uuid::Uuid;
@@ -50,6 +52,25 @@ pub enum StoreError {
     Serialization(#[from] serde_json::Error),
     #[error("core error: {0}")]
     Core(#[from] pbx_core::CoreError),
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
+}
+
+/// Extract the filesystem path from a SQLite storage URL. Returns `None` for
+/// in-memory databases.
+pub fn sqlite_file_path(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains(":memory:") {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("sqlite:").unwrap_or(trimmed);
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let rest = rest.split('?').next().unwrap_or(rest);
+    if rest.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(rest))
+    }
 }
 
 const SCHEMA: &[&str] = &[
@@ -118,10 +139,11 @@ impl Store {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
         match Backend::from_url(url)? {
             Backend::Sqlite => {
+                let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
                 let connections = if url.contains(":memory:") { 1 } else { 5 };
                 let pool = SqlitePoolOptions::new()
                     .max_connections(connections)
-                    .connect(url)
+                    .connect_with(options)
                     .await?;
                 Ok(Store::Sqlite(pool))
             }
@@ -129,6 +151,13 @@ impl Store {
                 let pool = PgPoolOptions::new().max_connections(5).connect(url).await?;
                 Ok(Store::Postgres(pool))
             }
+        }
+    }
+
+    pub async fn close(&self) {
+        match self {
+            Store::Sqlite(pool) => pool.close().await,
+            Store::Postgres(pool) => pool.close().await,
         }
     }
 
@@ -153,6 +182,22 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Write a consistent SQLite snapshot to `path` using `VACUUM INTO`.
+    pub async fn backup_sqlite_to(&self, path: &Path) -> Result<(), StoreError> {
+        match self {
+            Store::Sqlite(pool) => {
+                let target = path.to_string_lossy().replace('\'', "''");
+                sqlx::query(&format!("VACUUM INTO '{target}'"))
+                    .execute(pool)
+                    .await?;
+                Ok(())
+            }
+            Store::Postgres(_) => Err(StoreError::Unsupported(
+                "PostgreSQL backup requires pg_dump".to_string(),
+            )),
+        }
     }
 
     pub async fn upsert_endpoint(&self, endpoint: &Endpoint) -> Result<(), StoreError> {
@@ -575,6 +620,54 @@ mod tests {
             Backend::from_url("mysql://localhost/pbx"),
             Err(StoreError::UnsupportedUrl(_))
         ));
+    }
+
+    #[test]
+    fn sqlite_urls_map_to_file_paths() {
+        assert_eq!(
+            sqlite_file_path("sqlite://rusterisk.db"),
+            Some(PathBuf::from("rusterisk.db"))
+        );
+        assert_eq!(
+            sqlite_file_path("sqlite:///var/lib/rusterisk/pbx.db"),
+            Some(PathBuf::from("/var/lib/rusterisk/pbx.db"))
+        );
+        assert_eq!(
+            sqlite_file_path("sqlite:data/pbx.db?mode=rwc"),
+            Some(PathBuf::from("data/pbx.db"))
+        );
+        assert_eq!(sqlite_file_path("sqlite::memory:"), None);
+        assert_eq!(sqlite_file_path(":memory:"), None);
+    }
+
+    #[tokio::test]
+    async fn sqlite_backup_creates_readable_copy() {
+        let dir = std::env::temp_dir().join(format!("rusterisk-store-backup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source_url = format!("sqlite://{}", dir.join("source.db").display());
+        let store = Store::connect(&source_url).await.expect("source connects");
+        store.migrate().await.expect("source migrates");
+        let endpoint = Endpoint::new("ep-backup");
+        store
+            .upsert_endpoint(&endpoint)
+            .await
+            .expect("insert endpoint");
+        let path = dir.join("backup.db");
+        store
+            .backup_sqlite_to(&path)
+            .await
+            .expect("backup snapshot");
+        store.close().await;
+        assert!(path.is_file());
+        let restored = Store::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .expect("open backup");
+        assert_eq!(
+            restored.endpoints().await.expect("endpoints"),
+            vec![endpoint]
+        );
+        restored.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

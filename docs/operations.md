@@ -1,0 +1,120 @@
+# Operations — backup, restore, upgrade and troubleshooting
+
+## Backup
+
+Stop the server (or at least avoid writes) before taking a backup. The built-in
+backup command supports SQLite storage and copies recordings plus the config
+file:
+
+```powershell
+.\pbx-server.exe backup --config config.toml --out backups\2026-12-24
+```
+
+Docker:
+
+```powershell
+docker run --rm `
+  -v ${PWD}\deploy\config.toml:/etc/rusterisk/config.toml:ro `
+  -v rusterisk-data:/var/lib/rusterisk `
+  rusterisk:local backup --out /var/lib/rusterisk/backups/2026-12-24
+```
+
+The output directory must be empty or not exist. In-memory SQLite storage
+(`sqlite::memory:`) and PostgreSQL URLs are rejected with a clear message.
+It contains:
+
+- `manifest.json` — version, timestamp, storage kind, file list and sizes
+- `storage.db` — consistent SQLite snapshot (`VACUUM INTO`)
+- `recordings/` — copy of `[dialplan] recordings_dir` when configured
+- `config.toml` — copy of the config file passed to `--config`
+
+The backup contains secrets (config passwords, SIP credentials, JWT secret).
+Store it with restricted permissions.
+
+### PostgreSQL
+
+`pbx-server backup` rejects PostgreSQL URLs. Use `pg_dump` and archive the
+recordings directory separately:
+
+```powershell
+pg_dump --format=custom --file=backups\rusterisk.dump "postgres://rusterisk:secret@localhost/rusterisk"
+Compress-Archive -Path recordings -DestinationPath backups\recordings.zip
+```
+
+## Restore
+
+Stop the server first, then restore into the configured storage/recordings
+locations:
+
+```powershell
+.\pbx-server.exe restore --config config.toml --from backups\2026-12-24
+```
+
+Docker:
+
+```powershell
+docker run --rm `
+  -v ${PWD}\deploy\config.toml:/etc/rusterisk/config.toml:ro `
+  -v rusterisk-data:/var/lib/rusterisk `
+  rusterisk:local restore --from /var/lib/rusterisk/backups/2026-12-24
+```
+
+Restore copies `storage.db` over the SQLite file derived from `[storage] url`
+and copies `recordings/` into `[dialplan] recordings_dir`. It does not overwrite
+`config.toml`; compare the backed-up copy manually if needed.
+
+PostgreSQL restore:
+
+```powershell
+pg_restore --clean --if-exists --dbname "postgres://rusterisk:secret@localhost/rusterisk" backups\rusterisk.dump
+Expand-Archive -Path backups\recordings.zip -DestinationPath . -Force
+```
+
+Verify after restore: start the server, check `/health` and `/ready`, confirm
+registered endpoints and recent CDRs in the database, and place a test call.
+
+## Upgrade
+
+1. Take a backup (above).
+2. Stop the old server (`Ctrl+C` triggers graceful shutdown; containers receive
+   `SIGINT` via `STOPSIGNAL SIGINT`).
+3. Replace the binary or pull the new image (`ghcr.io/<repo>:<tag>`).
+4. Start the server; migrations run automatically at startup.
+5. Verify `/health`, `/ready`, `/metrics`, console login, and one test call.
+
+## Observability
+
+- Logs: `[logging] format = "json"` emits structured JSON lines with `level`
+  and `fields`; `level` controls verbosity.
+- Metrics: `[metrics] enabled = true` serves `GET /metrics` on `bind_addr`
+  (default `0.0.0.0:9090`) and on the console `/metrics` route.
+- Traces: set `[metrics] enable_otel = true` and `otel_endpoint` to export OTLP
+  spans to a collector.
+- Health: `GET /health` (liveness) and `GET /ready` (readiness) on the console
+  listener.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| SIP not reachable | UDP/TCP 5060 published, firewall allows it, `[sip] bind` correct |
+| One-way or no audio | `[media] advertise_ip` reachable by both sides; RTP ports `20000-20100/udp` open; NAT traversal (`rport`, symmetric RTP) enabled by default |
+| REGISTER 401 | `[[auth]]` credentials, endpoint `auths`, `realm`, digest scheme |
+| INVITE 404 | dialplan `path`, endpoint `context`, extension pattern |
+| Console 401/403 | `ws.jwt_secret` set, user exists, role has required permission |
+| Console unreachable | `[ws] enabled = true`, port `8081` published |
+| Metrics empty | `[metrics] enabled = true`; scrape `:9090/metrics` or console `/metrics` with `metrics:read` |
+| TLS handshake fails | `tls_cert`/`tls_key` readable by the `rusterisk` user; certificate reload is automatic |
+| Repeated auth failures | Check `SECURITY ...` log lines and fail2ban settings |
+| SQLite restore not applied | Server must be stopped; `[storage] url` must point to the SQLite file path |
+| Backup fails on Postgres | Use `pg_dump`/`pg_restore` as shown above |
+
+## Security notes
+
+- Change `ws.jwt_secret`, user passwords, SIP passwords and webhook secrets
+  before exposing the server.
+- Console user passwords are currently stored in `config.toml` as plaintext.
+- Restrict the console (`8081`), metrics (`9090`) and TURN ports to trusted
+  networks; the standalone `/metrics` listener has no authentication.
+- Use TLS (`tls_bind`, `wss_bind`) and SRTP for untrusted networks.
+- Keep backups private; they include credentials and call recordings.

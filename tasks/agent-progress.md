@@ -311,7 +311,18 @@ Gerbang Epic 5: routing webhook dipatuhi, queue dua agen bergantian benar.
   - Catatan jujur: `docker build` tidak dijalankan di mesin ini (tidak ada Docker daemon) dan workflow GitHub Actions belum dijalankan remote; script `.sh` tidak dieksekusi lokal di Windows (hanya diuji lewat CI Linux nanti); image belum multi-arch (hanya platform runner) dan belum ada signing/notarization/SBOM.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-server --test release_packaging` → 2 passed; `cargo run -q -p pbx-server -- --version` → `rusterisk 0.1.0`; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **344 passed, 0 failed, 0 ignored**.
   - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
-- [ ] **R-605** Dokumentasi + backup/restore
+- [x] **R-605** Dokumentasi + backup/restore — 2026-12-24
+  - `docs/quickstart.md`: Docker build/run, config minimal dua endpoint + dialplan, registrasi softphone, panggilan pertama, verifikasi console/metrics/CDR, troubleshooting.
+  - `docs/configuration.md`: referensi semua section config (`sip`, `media`, `logging`, `metrics`, `security`, `webrtc`, `turn`, `dialplan`, `router`, `ws`, `webhook`, `storage`, akun/trunk, queue/agent) + CLI.
+  - `docs/api.md`: auth/RBAC role-permission, endpoint REST console, WS control JSON, WebRTC offer/close, webhook header/HMAC/event, metrics/OTel.
+  - `docs/operations.md`: backup/restore SQLite + recordings + config, PostgreSQL `pg_dump`/`pg_restore`, upgrade, observability, troubleshooting, security notes.
+  - `crates/pbx-acd/src/store.rs`: `sqlite_file_path` (parse URL SQLite), `Store::backup_sqlite_to` (`VACUUM INTO '<path>'`), `Store::close()`, `StoreError::Unsupported`, plus `Store::connect` kini `create_if_missing(true)`.
+  - `crates/pbx-server/src/backup.rs` (baru): `create_backup` (validasi out dir kosong, snapshot SQLite, salin recordings rekursif, salin config, tulis `manifest.json` dengan versi/timestamp/files), `restore_backup` (baca manifest, salin DB ke path dari `[storage] url`, salin recordings ke `[dialplan] recordings_dir`), error jelas untuk PostgreSQL.
+  - `crates/pbx-server/src/cli.rs` + `main.rs` + `config.rs`: subcommand `backup --out <dir> [--config]` dan `restore --from <dir> [--config]`, `Config::load_from`, helper `load_cli_config`; help text diperbarui.
+  - Tes: 2 unit `pbx-acd::store` (`sqlite_urls_map_to_file_paths`, `sqlite_backup_creates_readable_copy`); 1 unit `cli` (`parses_backup_and_restore_subcommands`); 2 unit `backup` (round-trip backup/restore SQLite+recordings+config dengan verifikasi endpoint dari DB hasil restore; tolak out dir non-empty dan PostgreSQL).
+  - Catatan jujur: backup/restore PostgreSQL tidak otomatis (dokumentasi `pg_dump`/`pg_restore`); backup storage SQLite `:memory:` ditolak (VACUUM INTO dari in-memory tidak menghasilkan file); restore tidak menimpa `config.toml` dan harus saat server berhenti; backup tidak mengompresi/checksum; quickstart Docker belum diuji end-to-end di mesin ini (tidak ada Docker daemon) sehingga gerbang L1 belum terverifikasi nyata.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-acd` → 22 passed; `cargo test -p pbx-server` → 31 unit + 2 integration passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **349 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 
 Gerbang L1: Docker dari nol sampai panggilan pertama < 15 menit hanya mengikuti dokumentasi.
 

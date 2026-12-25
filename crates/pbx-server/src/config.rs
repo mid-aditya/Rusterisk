@@ -447,10 +447,16 @@ impl Config {
     pub fn load() -> anyhow::Result<Self> {
         let path = std::env::var("RUSTERISK_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
         if Path::new(&path).exists() {
-            let text = std::fs::read_to_string(&path)?;
-            return Ok(toml::from_str(&text)?);
+            return Self::load_from(Path::new(&path));
         }
         Ok(Config::default())
+    }
+
+    pub fn load_from(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            anyhow::anyhow!("failed to read config {}: {error}", path.display())
+        })?;
+        Ok(toml::from_str(&text)?)
     }
 }
 

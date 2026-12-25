@@ -1,0 +1,206 @@
+# Configuration reference
+
+`pbx-server` reads TOML from `RUSTERISK_CONFIG` (default `./config.toml`).
+Without a file the built-in defaults apply. `config.toml.example` contains a
+commented copy of every section.
+
+## CLI
+
+```text
+pbx-server [--help | -h] [--version | -V]
+pbx-server backup --out <dir> [--config <path>]
+pbx-server restore --from <dir> [--config <path>]
+```
+
+`--config` overrides `RUSTERISK_CONFIG` for backup/restore.
+
+## `[sip]`
+
+| Key | Default | Description |
+|---|---|---|
+| `bind` | `0.0.0.0:5060` | UDP SIP listener (required) |
+| `tcp_bind` | none | Optional TCP SIP listener |
+| `tls_bind` | none | Optional TLS SIP listener |
+| `ws_bind` | none | Optional SIP-over-WebSocket listener (RFC 7118) |
+| `wss_bind` | none | Optional secure WebSocket listener (uses TLS cert/key) |
+| `tls_cert` / `tls_key` | none | PEM certificate and private key (PKCS#8/PKCS#1/EC) |
+| `tls_reload_secs` | `60` | Certificate hot-reload interval |
+
+## `[media]`
+
+| Key | Default | Description |
+|---|---|---|
+| `bind` | `0.0.0.0` | Local IP for RTP relay sockets |
+| `advertise_ip` | `127.0.0.1` | IP written into SDP for the relay |
+
+## `[logging]`
+
+| Key | Default | Description |
+|---|---|---|
+| `format` | `text` | `text` or `json` (structured JSON lines) |
+| `level` | `info` | `trace`, `debug`, `info`, `warn`, `error` |
+
+## `[metrics]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Install the Prometheus recorder and metrics pump |
+| `bind_addr` | `0.0.0.0:9090` | Standalone `GET /metrics` listener when enabled |
+| `enable_otel` | `false` | Enable OTLP trace export |
+| `otel_endpoint` | none | OTLP/tonic endpoint (required when `enable_otel = true`) |
+
+The console also exposes `/metrics` (RBAC permission `metrics:read`) when a
+metrics exporter is configured.
+
+## `[security]`
+
+| Key | Default | Description |
+|---|---|---|
+| `acl` | `[]` | Rules like `"allow 10.0.0.0/8"` / `"deny 203.0.113.0/24"`; deny wins |
+| `rate_limit_burst` | none | Token bucket burst per source IP and per endpoint |
+| `rate_limit_refill_per_second` | none | Token refill rate (required with burst) |
+| `fail2ban_max_failures` | none | Auth failures before an in-process ban |
+| `fail2ban_window_secs` | `300` | Failure counting window |
+| `fail2ban_ban_secs` | `600` | Ban duration |
+
+Security events are logged as `SECURITY ...` lines (target
+`rusterisk::security`) for external fail2ban filters.
+
+## `[webrtc]` and `[turn]`
+
+| Key | Default | Description |
+|---|---|---|
+| `webrtc.enabled` | `false` | Bind and start the str0m WebRTC SFU |
+| `webrtc.bind_ip` | `0.0.0.0` | SFU UDP bind IP |
+| `turn.enabled` | `false` | Start the minimal STUN/TURN relay |
+| `turn.bind_ip` | `0.0.0.0` | TURN bind IP |
+| `turn.port` | `3478` | TURN port |
+
+## `[dialplan]`
+
+| Key | Default | Description |
+|---|---|---|
+| `path` | none | `extensions.conf`-compatible dialplan file |
+| `default_context` | `default` | Context used when the endpoint has none |
+| `sound_dir` | none | Directory for `Playback`/`Background` WAV files |
+| `recordings_dir` | none | Directory for `Record(...)` WAV files |
+
+Supported applications: `Dial(SIP/...)`, `Answer`, `Playback`, `Background`,
+`Record`, `Queue`, `Hangup(cause)`, `Goto`, `GotoIf`, `ExecIf`, `Gosub`,
+`Return`, `Set`, `NoOp`, `Wait`. Patterns support `_X.`, `_NXXNXXXXXX`,
+`_+1X.`, character sets and `.` wildcards.
+
+## `[router]`
+
+| Key | Default | Description |
+|---|---|---|
+| `url` | none | HTTP routing webhook consulted before the dialplan |
+| `timeout_ms` | `2000` | Webhook timeout |
+
+Request: `POST {"call_id","from","to","context"}`. Response actions: `dial`,
+`playback`, `hangup`, `dialplan`, `continue` (or HTTP 204). Errors fall back to
+the dialplan.
+
+## `[ws]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Serve the embedded console and `/ws` control on `bind_addr` |
+| `bind_addr` | `0.0.0.0:8081` | Console/WebSocket listener |
+| `jwt_secret` | none | Required when `[[ws.user]]` entries exist |
+| `jwt_expiry_secs` | `3600` | JWT lifetime |
+| `[[ws.user]]` | — | `username`, `password`, `name`, `role` (`admin`, `supervisor`, `agent`, `viewer`) |
+
+With no `[[ws.user]]` entries the console/API runs without authentication.
+
+## `[webhook]` and `[[webhook.endpoint]]`
+
+| Key | Default | Description |
+|---|---|---|
+| `retry_attempts` | `3` | Retries after the first failed delivery |
+| `timeout_secs` | `5` | Per-request timeout |
+| `retry_backoff_ms` | `250` | Base exponential backoff |
+| `cdr_batch_size` | `10` | CDRs buffered before a `cdr_batch` event |
+| `cdr_batch_interval_secs` | `5` | Periodic CDR batch flush |
+
+Endpoint fields: `id`, `url`, `events` (empty or `"*"` = all), `secret`
+(optional HMAC key), `enabled`.
+
+## `[storage]`
+
+| Key | Default | Description |
+|---|---|---|
+| `url` | none | `sqlite://...` / `:memory:` / `*.db` or `postgres://...` |
+
+Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`.
+Stored endpoints are loaded into `EndpointStore` (overriding config IDs and
+registering their AORs). CDR/CEL/recording rows are written from the core event
+bus.
+
+## Accounts and trunks
+
+```toml
+[[auth]]
+id = "auth-alice"
+username = "alice"
+password = "alice-secret"
+realm = "*"          # default "*"
+scheme = "md5"       # md5 | sha-256 | sha-512-256
+
+[[endpoint]]
+id = "ep-alice"
+aors = ["alice"]
+auths = ["auth-alice"]
+transport = "udp"    # optional: udp | tcp | tls | ws
+context = "internal"
+caller_id = "<sip:alice@pbx.example>"
+codecs = ["ulaw", "opus"]
+
+[[aor]]
+id = "alice"
+endpoint = "ep-alice"
+max_contacts = 5
+remove_existing = false
+qualify_frequency = 30
+
+[[identify]]
+id = "id-carrier"
+endpoint = "ep-carrier"
+ip = "203.0.113.0/24"
+port = 5060
+transport = "udp"
+
+[[trunk]]
+id = "carrier"
+endpoint = "ep-carrier"
+direction = "both"   # inbound | outbound | both
+targets = ["203.0.113.10:5060", "203.0.113.11:5060"]
+prefixes = ["1", "+62"]
+caller_id = "<sip:+15550000000@pbx.example>"
+max_cps = 5
+max_concurrent = 20
+```
+
+## ACD queues and agents
+
+```toml
+[[queue]]
+name = "support"
+strategy = "round_robin"  # round_robin | least_recent | skill_based | priority | ring_all
+max_size = 50
+timeout_secs = 300
+music_on_hold = "default"
+recording_enabled = false
+priority = 0
+
+[[agent]]
+name = "Alice"
+extension = "1001"        # registered AOR
+queues = ["support"]
+skills = ["support"]
+max_concurrent_calls = 1
+wrap_up_time_secs = 30
+```
+
+Dialplan `Queue(support)` selects the next available agent round-robin (sorted
+by extension), rings the agent's AOR, and bridges media on answer.

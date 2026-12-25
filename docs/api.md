@@ -1,0 +1,116 @@
+# API reference
+
+The console/WebSocket listener (`[ws] enabled`, default `0.0.0.0:8081`) serves
+the embedded console, REST endpoints, WebRTC signaling and `/ws` call control.
+
+## Authentication and RBAC
+
+`POST /api/v1/auth/login` with `{"username":"admin","password":"..."}` returns:
+
+```json
+{
+  "token": "<jwt>",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "user": { "username": "admin", "name": "Administrator", "role": "admin", "permissions": ["*"] }
+}
+```
+
+Send the token as `Authorization: Bearer <jwt>`, `X-API-Key: <key>` (API keys
+configured in `AuthConfig`), or `?token=<jwt>` on `/ws`.
+
+| Role | Permissions |
+|---|---|
+| `admin` | `*` |
+| `supervisor` | calls/queues/agents read+write, cdrs:read, webhooks read+write, metrics:read, console:access, phone:use |
+| `agent` | calls read+write, queues:read, agents:read, cdrs:read, console:access, phone:use |
+| `viewer` | calls/queues/agents/cdrs read, console:access |
+
+Missing/invalid credentials return `401`; insufficient permission returns
+`403` with `{"error":"forbidden","permission":"..."}`.
+
+## Console REST endpoints
+
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| GET | `/` | public | Embedded console HTML |
+| GET | `/health`, `/ready` | public | Liveness/readiness JSON |
+| POST | `/api/v1/auth/login` | public | JWT login |
+| GET | `/api/v1/auth/me` | authenticated | Current claims |
+| GET | `/api/v1/calls` | `calls:read` | Placeholder list |
+| POST | `/api/v1/calls` | `calls:write` | Forwards JSON to `CallController` (defaults to `originate`) |
+| GET | `/api/v1/queues` | `queues:read` | Placeholder list |
+| GET | `/api/v1/agents` | `agents:read` | Placeholder list |
+| GET | `/api/v1/cdrs`, `/api/v1/cel` | `cdrs:read` | Placeholder lists |
+| GET/PUT | `/api/v1/config` | `config:read` / `config:write` | Placeholder |
+| GET/POST | `/api/v1/webhooks` | `webhooks:read` / `webhooks:write` | Placeholder |
+| GET | `/metrics` | `metrics:read` | Prometheus text exposition |
+| POST | `/api/v1/webrtc/offer` | `phone:use` | SDP offer → SDP answer |
+| DELETE | `/api/v1/webrtc/:peer_id` | `phone:use` | Close WebRTC peer |
+| GET | `/ws` | `calls:write` | WebSocket call control |
+
+## WebSocket call control (`/ws`)
+
+Connect to `ws://host:8081/ws?token=<jwt>`. Send one JSON object per message;
+the response echoes `id` when supplied:
+
+```json
+{"id":"1","command":"originate","from":"alice","to":"bob"}
+{"id":"2","command":"bridge","call_id":"...","target_call_id":"..."}
+{"id":"3","command":"transfer","call_id":"...","target":"bob"}
+{"id":"4","command":"hold","call_id":"..."}
+{"id":"5","command":"unhold","call_id":"..."}
+{"id":"6","command":"play","call_id":"...","file":"welcome.wav"}
+{"id":"7","command":"record","call_id":"...","file":"call.wav","mode":"stereo"}
+```
+
+Response shape: `{"id":"1","ok":true,"call_id":"...","result":{...}}` or
+`{"id":"1","ok":false,"error":"..."}`. Server-pushed events use
+`{"type":"CallStateChanged",...}`.
+
+## WebRTC phone signaling
+
+1. Browser creates an `RTCPeerConnection`, adds the microphone track, creates an
+   offer and waits for ICE gathering to complete.
+2. `POST /api/v1/webrtc/offer` with `{"sdp":"<offer>"}` returns
+   `{"type":"answer","peer_id":"...","sdp":"<answer>"}`.
+3. Browser calls `setRemoteDescription({type:"answer", sdp})`.
+4. `DELETE /api/v1/webrtc/<peer_id>` closes the peer.
+
+The SFU is ICE-lite with DTLS-SRTP and forwards media between connected SFU
+peers. Browser media is not bridged to SIP/ACD legs yet.
+
+## Outbound webhooks
+
+`[webhook]` + `[[webhook.endpoint]]` POST JSON events to configured URLs.
+Headers:
+
+- `X-Rusterisk-Event`: event name
+- `X-Rusterisk-Delivery`: delivery UUID (same across retries)
+- `X-Rusterisk-Timestamp`: unix seconds
+- `X-Rusterisk-Signature`: `sha256=<hex>` HMAC-SHA256 over
+  `<timestamp>.<raw body>` when the endpoint has a `secret`
+
+Event names: `call_started`, `channel_state_changed` (`staging`, `dialing`,
+`ringing`, `up`, `hangup`), `call_ended`, `cdr_generated`, `cdr_batch`,
+`custom` (`dtmf_received`). Failed deliveries retry with exponential backoff
+(`retry_attempts`, `retry_backoff_ms`).
+
+## Prometheus metrics
+
+`GET /metrics` on the standalone `[metrics] bind_addr` and on the console
+(permission `metrics:read`). Metric names:
+
+- `rusterisk_calls_total`, `rusterisk_calls_active`,
+  `rusterisk_calls_terminated_total`, `rusterisk_call_duration_seconds`
+- `rusterisk_registrations_total`, `rusterisk_unregistrations_total`,
+  `rusterisk_endpoints_registered`
+- `rusterisk_dtmf_total`, `rusterisk_recordings_total`
+- `rusterisk_http_requests_total{method,path,status}`
+- `rusterisk_webrtc_offers_total`, `rusterisk_webrtc_offer_errors_total`,
+  `rusterisk_webrtc_closes_total`
+
+OpenTelemetry spans (`http.request`, `webrtc.offer`, `sip.message`,
+`call.created`, `call.state`, `call.dtmf`, `recording.started`,
+`endpoint.registered`/`unregistered`) are exported over OTLP/tonic when
+`[metrics] enable_otel = true` and `otel_endpoint` is set.

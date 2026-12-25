@@ -81,6 +81,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Persistence (SQLite / PostgreSQL) | 🟡 Partial | `[storage] url` selects SQLite (`sqlite://...`, `:memory:`, `*.db`) or PostgreSQL (`postgres://...`); startup migrations create `endpoints`, `cdr`, `cel`, `recordings` tables; stored endpoints are loaded into `EndpointStore` (existing IDs override config entries and their AORs are registered), and a core-event subscriber writes CDR rows (start/answer/end), CEL rows (channel create/update/progress/ring/answer/hangup, DTMF) and recording metadata when a recording starts; repository supports endpoint upsert/list plus CDR/CEL/recording queries by call ID or SIP Call-ID; PostgreSQL DDL/queries are implemented alongside SQLite but only the SQLite path is exercised by local tests (no PostgreSQL server available here), and CSV/ODBC, CEL query APIs and post-capture recording duration updates are not implemented yet |
 | Observability (Prometheus / OpenTelemetry / JSON logs) | 🟡 Partial | `[logging] format/level` selects text or structured JSON `tracing-subscriber` output; `[metrics] enabled` installs the global Prometheus recorder, serves `GET /metrics` on the standalone `bind_addr` (default `0.0.0.0:9090`) and on the console `/metrics` route (RBAC `metrics:read`), and a core-event subscriber records `rusterisk_calls_total`, `rusterisk_calls_active`, `rusterisk_calls_terminated_total`, `rusterisk_call_duration_seconds`, `rusterisk_registrations_total`, `rusterisk_unregistrations_total`, `rusterisk_endpoints_registered`, `rusterisk_dtmf_total`, `rusterisk_recordings_total`, plus console `rusterisk_http_requests_total{method,path,status}` and WebRTC offer/close counters; `enable_otel` + `otel_endpoint` configures an OTLP/tonic tracer provider and emits `http.request`, `webrtc.offer`, `sip.message`, `call.created`/`call.state`/`call.dtmf`/`recording.started` spans via the global tracer; OTLP export has not been verified against a live collector, and SIP transaction/media instrumentation is minimal (per-message span, no per-transaction trace propagation yet) |
 | Docker & release packaging | 🟡 Partial | `Dockerfile` multi-stage builds `pbx-server` with `--locked` + BuildKit cargo cache mounts and runs on `debian:bookworm-slim` as non-root `rusterisk` (ports 5060/udp-tcp, 5061/tcp, 8080/8443/tcp, 8081/tcp, 9090/tcp, 3478/udp, 20000-20100/udp, `STOPSIGNAL SIGINT`); `.github/workflows/release.yml` builds Linux (`.tar.gz`) and Windows (`.zip`) archives with `.sha256` checksums, attaches them to the GitHub release on `v*` tags and pushes a GHCR image; `scripts/package-release.ps1` / `scripts/package-release.sh` produce the same archives locally; `pbx-server --version`/`--help` supported; Docker build and the release workflow have not been executed in this environment (no Docker daemon / remote Actions) |
+| Documentation & backup/restore | 🟡 Partial | `docs/quickstart.md` (Docker to first call), `docs/configuration.md` (all config sections), `docs/api.md` (REST/RBAC/WS/WebRTC/webhooks/metrics) and `docs/operations.md` (backup/restore, upgrade, troubleshooting); `pbx-server backup --out <dir>` snapshots SQLite via `VACUUM INTO` plus recordings + config + `manifest.json`, `pbx-server restore --from <dir>` restores SQLite + recordings; PostgreSQL uses `pg_dump`/`pg_restore` (documented, not automated); restore requires the server to be stopped and does not overwrite `config.toml` |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | `[[queue]]` and `[[agent]]` config load into `AcEngine` and wire into `SipHandler::with_acd`: dialplan `Queue(name)` enqueues the caller, selects the next available agent round-robin (ordered by extension), rings the agent's registered AOR, bridges media on answer (marking the agent OnCall and dequeuing), releases the agent back to Available on BYE/CANCEL/rejection, and rejects with 503 when no agent is available; only one agent attempt per call, no queue hold/MoH/position announcements, no wrap-up timer, and no skill/priority selection wired yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
@@ -318,6 +319,24 @@ checksums, publishes a GitHub release and pushes a GHCR image. Local packaging:
 
 On Linux/macOS use `bash scripts/package-release.sh 0.1.0`.
 
+### Backup and restore
+
+```powershell
+.\pbx-server.exe backup --config config.toml --out backups\2026-12-24
+.\pbx-server.exe restore --config config.toml --from backups\2026-12-24
+```
+
+Backups contain a consistent SQLite snapshot (`storage.db`), `recordings/`,
+`config.toml` and `manifest.json`. Stop the server before restoring. PostgreSQL
+deployments use `pg_dump`/`pg_restore` (see [docs/operations.md](docs/operations.md)).
+
+## Documentation
+
+- [docs/quickstart.md](docs/quickstart.md) — Docker to first call
+- [docs/configuration.md](docs/configuration.md) — full configuration reference
+- [docs/api.md](docs/api.md) — REST, RBAC, WebSocket, WebRTC, webhook and metrics API
+- [docs/operations.md](docs/operations.md) — backup/restore, upgrade, troubleshooting
+
 ## Tests
 
 ```powershell
@@ -351,6 +370,7 @@ cargo test -p pbx-api --test console_rbac     # web console, JWT RBAC, WS auth, 
 cargo test -p pbx-api                          # metrics, telemetry, webhook HMAC/retry/filter and API units
 cargo test -p pbx-server                       # server config, JSON logging, metrics pump, webhook/CDR and storage writers
 cargo test -p pbx-server --test release_packaging # Dockerfile/release workflow checks and archive packaging
+cargo test -p pbx-server backup                # SQLite + recordings backup/restore round-trip
 cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```

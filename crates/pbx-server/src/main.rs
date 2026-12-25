@@ -24,6 +24,7 @@ use pbx_sip::{
     TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
+mod backup;
 mod cli;
 mod config;
 mod logging;
@@ -37,25 +38,74 @@ use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), BoxError> {
-    match cli::parse_args(std::env::args().skip(1)) {
-        Ok(cli::Command::Help) => {
-            println!("{}", cli::HELP);
-            return Ok(());
-        }
-        Ok(cli::Command::Version) => {
-            println!("{}", cli::version_line());
-            return Ok(());
-        }
-        Ok(cli::Command::Run) => {}
+    let command = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("{error}\n\n{}", cli::HELP);
             std::process::exit(2);
         }
+    };
+    match command {
+        cli::Command::Help => {
+            println!("{}", cli::HELP);
+            return Ok(());
+        }
+        cli::Command::Version => {
+            println!("{}", cli::version_line());
+            return Ok(());
+        }
+        cli::Command::Backup { config, out } => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            return runtime.block_on(run_backup(config.as_deref(), &out));
+        }
+        cli::Command::Restore { config, from } => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            return runtime.block_on(run_restore(config.as_deref(), &from));
+        }
+        cli::Command::Run => {}
     }
     let config = config::Config::load()?;
     logging::init_logging(&config.logging.format, &config.logging.level)?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(run(config))
+}
+
+fn load_cli_config(arg: Option<&str>) -> Result<(PathBuf, config::Config), BoxError> {
+    let path = match arg {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(
+            std::env::var("RUSTERISK_CONFIG").unwrap_or_else(|_| "config.toml".to_string()),
+        ),
+    };
+    if !path.is_file() {
+        return Err(anyhow::anyhow!("config file not found: {}", path.display()).into());
+    }
+    let config = config::Config::load_from(&path)?;
+    Ok((path, config))
+}
+
+async fn run_backup(config_arg: Option<&str>, out: &str) -> Result<(), BoxError> {
+    let (config_path, config) = load_cli_config(config_arg)?;
+    let summary =
+        backup::create_backup(&config, Some(&config_path), std::path::Path::new(out)).await?;
+    println!(
+        "Backup created at {} ({} files, database={}, recordings={})",
+        summary.directory.display(),
+        summary.files,
+        summary.database,
+        summary.recordings
+    );
+    Ok(())
+}
+
+async fn run_restore(config_arg: Option<&str>, from: &str) -> Result<(), BoxError> {
+    let (_config_path, config) = load_cli_config(config_arg)?;
+    let summary = backup::restore_backup(&config, std::path::Path::new(from)).await?;
+    println!(
+        "Restore complete from {} (database={}, recordings={}, files={})",
+        from, summary.database, summary.recordings, summary.files
+    );
+    Ok(())
 }
 
 async fn run(config: config::Config) -> Result<(), BoxError> {
