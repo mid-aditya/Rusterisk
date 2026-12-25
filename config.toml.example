@@ -26,6 +26,18 @@ advertise_ip = "127.0.0.1"
 # SRTP SDES is negotiated automatically when an SDP offer contains a=crypto;
 # the B2BUA terminates SRTP per leg with freshly generated callee keys.
 
+[logging]
+# Log output format and maximum verbosity.
+# format = "text" # text | json (structured JSON lines)
+# level = "info"  # trace | debug | info | warn | error
+
+[metrics]
+# Prometheus metrics (GET /metrics) and OpenTelemetry OTLP trace export.
+# enabled = false
+# bind_addr = "0.0.0.0:9090" # standalone /metrics listener; console /metrics also works
+# enable_otel = false
+# otel_endpoint = "http://127.0.0.1:4317"
+
 [security]
 # Optional ACL rules: "allow <ip|cidr>" / "deny <ip|cidr>". Deny wins; if any
 # allow rule exists, unmatched sources are denied.

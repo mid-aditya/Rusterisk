@@ -25,6 +25,10 @@ pub struct Config {
     pub webhook: WebhookServerConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+    #[serde(default)]
+    pub metrics: MetricsServerConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -389,6 +393,54 @@ pub struct StorageConfig {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default = "default_log_level")]
+    pub level: String,
+}
+
+fn default_log_format() -> String {
+    "text".to_string()
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            format: default_log_format(),
+            level: default_log_level(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MetricsServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bind_addr: Option<String>,
+    #[serde(default)]
+    pub enable_otel: bool,
+    #[serde(default)]
+    pub otel_endpoint: Option<String>,
+}
+
+impl Default for MetricsServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: None,
+            enable_otel: false,
+            otel_endpoint: None,
+        }
+    }
+}
+
 impl Config {
     /// Load config from `RUSTERISK_CONFIG` (falling back to `./config.toml`),
     /// or return defaults when no file is present.
@@ -427,6 +479,8 @@ impl Default for Config {
             ws: WsConfig::default(),
             webhook: WebhookServerConfig::default(),
             storage: StorageConfig::default(),
+            logging: LoggingConfig::default(),
+            metrics: MetricsServerConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -479,6 +533,12 @@ mod tests {
         assert_eq!(config.webhook.cdr_batch_interval_secs, 5);
         assert!(config.webhook.endpoints.is_empty());
         assert!(config.storage.url.is_none());
+        assert_eq!(config.logging.format, "text");
+        assert_eq!(config.logging.level, "info");
+        assert!(!config.metrics.enabled);
+        assert!(config.metrics.bind_addr.is_none());
+        assert!(!config.metrics.enable_otel);
+        assert!(config.metrics.otel_endpoint.is_none());
         assert!(config.auths.is_empty());
         assert!(config.endpoints.is_empty());
         assert!(config.aors.is_empty());
@@ -785,6 +845,34 @@ mod tests {
         assert_eq!(config.ws.users[0].name, "Administrator");
         assert_eq!(config.ws.users[1].username, "viewer");
         assert_eq!(config.ws.users[1].role, "viewer");
+    }
+
+    #[test]
+    fn logging_and_metrics_config_parse() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [logging]
+            format = "json"
+            level = "debug"
+
+            [metrics]
+            enabled = true
+            bind_addr = "127.0.0.1:9090"
+            enable_otel = true
+            otel_endpoint = "http://127.0.0.1:4317"
+        "#;
+        let config: Config = toml::from_str(text).expect("observability config parses");
+        assert_eq!(config.logging.format, "json");
+        assert_eq!(config.logging.level, "debug");
+        assert!(config.metrics.enabled);
+        assert_eq!(config.metrics.bind_addr.as_deref(), Some("127.0.0.1:9090"));
+        assert!(config.metrics.enable_otel);
+        assert_eq!(
+            config.metrics.otel_endpoint.as_deref(),
+            Some("http://127.0.0.1:4317")
+        );
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use pbx_api::{
-    ApiKeyConfig, AuthConfig, AuthManager, CallController, Role, UserConfig, WsConfig, WsServer,
+    ApiKeyConfig, AuthConfig, AuthManager, CallController, MetricsConfig, MetricsExporter, Role,
+    UserConfig, WsConfig, WsServer,
 };
 use pbx_core::registry::Registry;
 use pbx_media::webrtc::WebRtcSfu;
@@ -88,9 +89,11 @@ async fn start_server() -> TestServer {
     sfu.start();
     let sfu = Arc::new(sfu);
     let auth = Arc::new(AuthManager::new(auth_config()));
+    let metrics = Arc::new(MetricsExporter::new(MetricsConfig::default()));
     let server = WsServer::with_controller(WsConfig::default(), controller)
         .with_auth(auth)
-        .with_webrtc(sfu.clone());
+        .with_webrtc(sfu.clone())
+        .with_metrics(metrics);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind console");
@@ -230,6 +233,12 @@ async fn rbac_enforces_read_write_permissions_rest_and_api_key() {
         .await
         .expect("metrics");
     assert_eq!(metrics.status(), 200);
+    let metrics_body = metrics.text().await.expect("metrics body");
+    assert!(
+        metrics_body.contains("rusterisk_http_requests_total"),
+        "http request counter missing:\n{metrics_body}"
+    );
+    assert!(metrics_body.contains("/api/v1/calls"));
     let viewer_metrics = client
         .get(format!("{base}/metrics"))
         .bearer_auth(&viewer)

@@ -12,6 +12,7 @@ pub mod control;
 pub mod grpc;
 pub mod metrics;
 pub mod rest;
+pub mod telemetry;
 pub mod webhook;
 pub mod ws;
 
@@ -20,6 +21,7 @@ pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};
 pub use metrics::{MetricsConfig, MetricsExporter};
 pub use rest::{RestApi, RestConfig};
+pub use telemetry::Telemetry;
 pub use webhook::{
     sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,
     WebhookManager,

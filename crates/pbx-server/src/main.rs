@@ -10,8 +10,9 @@ use pbx_acd::{
     MusicOnHold, QueueConfig, QueueId, Store,
 };
 use pbx_api::{
-    AuthConfig, AuthManager, CallController, Role, UserConfig, WebhookConfig, WebhookEndpoint,
-    WebhookManager, WsConfig as ApiWsConfig, WsServer,
+    AuthConfig, AuthManager, CallController, MetricsConfig as ApiMetricsConfig, MetricsExporter,
+    Role, Telemetry, UserConfig, WebhookConfig, WebhookEndpoint, WebhookManager,
+    WsConfig as ApiWsConfig, WsServer,
 };
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
@@ -24,6 +25,8 @@ use pbx_sip::{
 };
 
 mod config;
+mod logging;
+mod observability;
 mod storage_bus;
 mod webhook_bus;
 
@@ -33,11 +36,8 @@ use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), BoxError> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
-
     let config = config::Config::load()?;
+    logging::init_logging(&config.logging.format, &config.logging.level)?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(run(config))
 }
@@ -149,6 +149,44 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         None => None,
     };
+
+    let metrics_exporter = if config.metrics.enabled {
+        let exporter = Arc::new(MetricsExporter::new(ApiMetricsConfig {
+            prometheus_bind_addr: config
+                .metrics
+                .bind_addr
+                .clone()
+                .unwrap_or_else(|| "0.0.0.0:9090".to_string()),
+            enable_otel: config.metrics.enable_otel,
+            otel_endpoint: config.metrics.otel_endpoint.clone(),
+        }));
+        let bind = config
+            .metrics
+            .bind_addr
+            .clone()
+            .unwrap_or_else(|| "0.0.0.0:9090".to_string());
+        match exporter.serve_http(&bind).await {
+            Ok((addr, _handle)) => info!(%addr, "Prometheus metrics listener started"),
+            Err(error) => warn!(%error, addr = %bind, "failed to bind Prometheus metrics listener"),
+        }
+        Some(exporter)
+    } else {
+        None
+    };
+    let telemetry = Telemetry::init(
+        config.metrics.enable_otel,
+        config.metrics.otel_endpoint.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    if metrics_exporter.is_some() || telemetry.enabled() {
+        let metrics_events = registry.subscribe();
+        observability::spawn_metrics_pump(metrics_events);
+        info!(
+            prometheus = config.metrics.enabled,
+            otel = telemetry.enabled(),
+            "observability enabled"
+        );
+    }
 
     let webrtc_sfu: Option<Arc<WebRtcSfu>> = if config.webrtc.enabled {
         let bind_ip: std::net::IpAddr = config.webrtc.bind_ip.parse()?;
@@ -326,6 +364,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         if let Some(webrtc) = webrtc_sfu.clone() {
             ws = ws.with_webrtc(webrtc);
         }
+        if let Some(metrics) = metrics_exporter.clone() {
+            ws = ws.with_metrics(metrics);
+        }
         info!(
             bind = %config.ws.bind_addr,
             console = true,
@@ -401,6 +442,14 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 let handler_out = handler
                     .handle_with_media_on(&deliver, peer, transport)
                     .await;
+                pbx_api::telemetry::record_span(
+                    "sip.message",
+                    &[
+                        ("peer", peer.to_string()),
+                        ("transport", transport.as_sip_token().to_string()),
+                        ("outbound", handler_out.len().to_string()),
+                    ],
+                );
                 let send_now = std::time::Instant::now();
                 for outbound in transactions.send(handler_out, send_now) {
                     if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
@@ -411,6 +460,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
     }
 
+    telemetry.shutdown();
     Ok(())
 }
 

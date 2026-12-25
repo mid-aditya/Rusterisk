@@ -150,7 +150,52 @@ fn claims_json(claims: &Claims) -> Value {
     })
 }
 
-async fn auth_middleware(
+fn metric_path(path: &str) -> &'static str {
+    match path {
+        "/" => "/",
+        "/health" => "/health",
+        "/ready" => "/ready",
+        "/metrics" => "/metrics",
+        "/ws" => "/ws",
+        "/api/v1/auth/login" => "/api/v1/auth/login",
+        "/api/v1/auth/me" => "/api/v1/auth/me",
+        "/api/v1/webrtc/offer" => "/api/v1/webrtc/offer",
+        _ if path.starts_with("/api/v1/webrtc/") => "/api/v1/webrtc/:peer_id",
+        _ if path.starts_with("/api/v1/calls") => "/api/v1/calls",
+        _ if path.starts_with("/api/v1/queues") => "/api/v1/queues",
+        _ if path.starts_with("/api/v1/agents") => "/api/v1/agents",
+        _ if path.starts_with("/api/v1/cdrs") => "/api/v1/cdrs",
+        _ if path.starts_with("/api/v1/cel") => "/api/v1/cel",
+        _ if path.starts_with("/api/v1/config") => "/api/v1/config",
+        _ if path.starts_with("/api/v1/webhooks") => "/api/v1/webhooks",
+        _ => "other",
+    }
+}
+
+async fn auth_middleware(State(state): State<WsState>, request: Request, next: Next) -> Response {
+    let method = request.method().as_str().to_string();
+    let path = metric_path(request.uri().path());
+    let response = authorize_request(State(state), request, next).await;
+    let status = response.status().as_u16().to_string();
+    metrics::counter!(
+        "rusterisk_http_requests_total",
+        "method" => method.clone(),
+        "path" => path,
+        "status" => status.clone()
+    )
+    .increment(1);
+    crate::telemetry::record_span(
+        "http.request",
+        &[
+            ("method", method),
+            ("path", path.to_string()),
+            ("status", status),
+        ],
+    );
+    response
+}
+
+async fn authorize_request(
     State(state): State<WsState>,
     mut request: Request,
     next: Next,
@@ -254,13 +299,26 @@ async fn webrtc_offer(State(state): State<WsState>, Json(request): Json<OfferReq
     }
     let peer_id = Uuid::new_v4().to_string();
     match sfu.accept_audio_offer(&peer_id, &request.sdp) {
-        Ok(answer) => Json(json!({
-            "type": "answer",
-            "peer_id": peer_id,
-            "sdp": answer,
-        }))
-        .into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        Ok(answer) => {
+            metrics::counter!("rusterisk_webrtc_offers_total").increment(1);
+            crate::telemetry::record_span(
+                "webrtc.offer",
+                &[
+                    ("peer_id", peer_id.clone()),
+                    ("result", "answer".to_string()),
+                ],
+            );
+            Json(json!({
+                "type": "answer",
+                "peer_id": peer_id,
+                "sdp": answer,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            metrics::counter!("rusterisk_webrtc_offer_errors_total").increment(1);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+        }
     }
 }
 
@@ -273,6 +331,7 @@ async fn webrtc_close(State(state): State<WsState>, Path(peer_id): Path<String>)
             .into_response();
     };
     sfu.remove_peer(&peer_id);
+    metrics::counter!("rusterisk_webrtc_closes_total").increment(1);
     Json(json!({ "closed": true, "peer_id": peer_id })).into_response()
 }
 
@@ -339,12 +398,17 @@ async fn create_webhook(Json(_payload): Json<Value>) -> impl IntoResponse {
     Json(json!({ "webhook_id": Uuid::new_v4(), "created": true }))
 }
 
-async fn metrics_text() -> impl IntoResponse {
+async fn metrics_text(State(state): State<WsState>) -> Response {
+    let body = match state.metrics.as_ref() {
+        Some(exporter) => exporter.render(),
+        None => "# metrics exporter not enabled\n".to_string(),
+    };
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        "# rusterisk_console_requests_total 0\n",
+        body,
     )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -386,6 +450,18 @@ mod tests {
             required_permission(&Method::GET, "/metrics"),
             Some("metrics:read")
         );
+    }
+
+    #[test]
+    fn metric_paths_are_normalised_to_low_cardinality_labels() {
+        assert_eq!(metric_path("/api/v1/calls"), "/api/v1/calls");
+        assert_eq!(metric_path("/api/v1/webrtc/offer"), "/api/v1/webrtc/offer");
+        assert_eq!(
+            metric_path("/api/v1/webrtc/abc-123"),
+            "/api/v1/webrtc/:peer_id"
+        );
+        assert_eq!(metric_path("/api/v1/queues/42/stats"), "/api/v1/queues");
+        assert_eq!(metric_path("/unknown/path"), "other");
     }
 
     #[test]

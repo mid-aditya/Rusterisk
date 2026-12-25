@@ -16,6 +16,7 @@ use pbx_media::webrtc::WebRtcSfu;
 
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
+use crate::metrics::MetricsExporter;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WsConfig {
@@ -63,6 +64,7 @@ pub(crate) struct WsState {
     pub(crate) controller: Option<Arc<CallController>>,
     pub(crate) auth: Option<Arc<AuthManager>>,
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
+    pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -80,6 +82,7 @@ impl WsServer {
                 controller: None,
                 auth: None,
                 webrtc: None,
+                metrics: None,
                 event_tx,
             },
         }
@@ -98,6 +101,11 @@ impl WsServer {
 
     pub fn with_webrtc(mut self, webrtc: Arc<WebRtcSfu>) -> Self {
         self.state.webrtc = Some(webrtc);
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<MetricsExporter>) -> Self {
+        self.state.metrics = Some(metrics);
         self
     }
 
