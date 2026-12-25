@@ -80,6 +80,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Web console, RBAC & WebRTC phone | 🟡 Partial | `[ws] enabled` listener serves an embedded console (`GET /` with JWT sign-in, WebRTC phone panel, WebSocket call-control client and console API buttons); `[[ws.user]]` + `ws.jwt_secret` enable `AuthManager` login tokens (`Role`: admin/supervisor/agent/viewer permission sets) and RBAC middleware enforces `resource:read/write` on `/api/v1/*`, `/ws` (`calls:write`) and `/metrics` (`metrics:read`), accepting `Authorization: Bearer`, `?token=` on `/ws` or `X-API-Key`; `POST /api/v1/webrtc/offer` + `DELETE /api/v1/webrtc/:peer_id` (`phone:use`) negotiate a browser audio offer against the shared live `WebRtcSfu` (ICE-lite DTLS-SRTP), the SFU event loop now stays alive and accepts peers after start, and the SFU forwards media between connected peers; console list endpoints (`/calls`, `/queues`, `/agents`, `/cdrs`, `/cel`, `/config`, `/webhooks`) are RBAC-gated placeholders (only `POST /calls` originates through `CallController`), browser WebRTC media is not bridged to SIP/ACD legs yet, and user passwords live in config as plaintext |
 | Persistence (SQLite / PostgreSQL) | 🟡 Partial | `[storage] url` selects SQLite (`sqlite://...`, `:memory:`, `*.db`) or PostgreSQL (`postgres://...`); startup migrations create `endpoints`, `cdr`, `cel`, `recordings` tables; stored endpoints are loaded into `EndpointStore` (existing IDs override config entries and their AORs are registered), and a core-event subscriber writes CDR rows (start/answer/end), CEL rows (channel create/update/progress/ring/answer/hangup, DTMF) and recording metadata when a recording starts; repository supports endpoint upsert/list plus CDR/CEL/recording queries by call ID or SIP Call-ID; PostgreSQL DDL/queries are implemented alongside SQLite but only the SQLite path is exercised by local tests (no PostgreSQL server available here), and CSV/ODBC, CEL query APIs and post-capture recording duration updates are not implemented yet |
 | Observability (Prometheus / OpenTelemetry / JSON logs) | 🟡 Partial | `[logging] format/level` selects text or structured JSON `tracing-subscriber` output; `[metrics] enabled` installs the global Prometheus recorder, serves `GET /metrics` on the standalone `bind_addr` (default `0.0.0.0:9090`) and on the console `/metrics` route (RBAC `metrics:read`), and a core-event subscriber records `rusterisk_calls_total`, `rusterisk_calls_active`, `rusterisk_calls_terminated_total`, `rusterisk_call_duration_seconds`, `rusterisk_registrations_total`, `rusterisk_unregistrations_total`, `rusterisk_endpoints_registered`, `rusterisk_dtmf_total`, `rusterisk_recordings_total`, plus console `rusterisk_http_requests_total{method,path,status}` and WebRTC offer/close counters; `enable_otel` + `otel_endpoint` configures an OTLP/tonic tracer provider and emits `http.request`, `webrtc.offer`, `sip.message`, `call.created`/`call.state`/`call.dtmf`/`recording.started` spans via the global tracer; OTLP export has not been verified against a live collector, and SIP transaction/media instrumentation is minimal (per-message span, no per-transaction trace propagation yet) |
+| Docker & release packaging | 🟡 Partial | `Dockerfile` multi-stage builds `pbx-server` with `--locked` + BuildKit cargo cache mounts and runs on `debian:bookworm-slim` as non-root `rusterisk` (ports 5060/udp-tcp, 5061/tcp, 8080/8443/tcp, 8081/tcp, 9090/tcp, 3478/udp, 20000-20100/udp, `STOPSIGNAL SIGINT`); `.github/workflows/release.yml` builds Linux (`.tar.gz`) and Windows (`.zip`) archives with `.sha256` checksums, attaches them to the GitHub release on `v*` tags and pushes a GHCR image; `scripts/package-release.ps1` / `scripts/package-release.sh` produce the same archives locally; `pbx-server --version`/`--help` supported; Docker build and the release workflow have not been executed in this environment (no Docker daemon / remote Actions) |
 | ACD queues / agents / MoH / CDR | 🟡 Partial | `[[queue]]` and `[[agent]]` config load into `AcEngine` and wire into `SipHandler::with_acd`: dialplan `Queue(name)` enqueues the caller, selects the next available agent round-robin (ordered by extension), rings the agent's registered AOR, bridges media on answer (marking the agent OnCall and dequeuing), releases the agent back to Available on BYE/CANCEL/rejection, and rejects with 503 when no agent is available; only one agent attempt per call, no queue hold/MoH/position announcements, no wrap-up timer, and no skill/priority selection wired yet |
 | AI bridge (PCM → STT/TTS) | 🟡 Partial | crate compiles, not wired into the server yet |
 | REST / WS / gRPC / webhook API | 🟡 Partial | WebSocket call control server (axum `/ws`) is wired to `SipHandler` via `CallController` and `[ws]` config; REST/gRPC/webhook endpoints remain placeholders from earlier scaffolding |
@@ -294,6 +295,29 @@ maxretry = 5
 bantime = 600
 ```
 
+## Docker & Release
+
+```powershell
+docker build -t rusterisk:local .
+docker run --rm -p 5060:5060/udp -p 5060:5060/tcp -p 8081:8081 -p 9090:9090 rusterisk:local
+```
+
+The image builds `pbx-server` with `--locked` and runs as non-root `rusterisk`
+with `/etc/rusterisk/config.toml` copied from `config.toml.example`
+(`RUSTERISK_CONFIG`). Mount your own config with
+`-v ${PWD}\config.toml:/etc/rusterisk/config.toml:ro`.
+
+Tag `vX.Y.Z` and push to trigger `.github/workflows/release.yml`, which builds
+Linux and Windows binaries, packages `rusterisk-<version>-<platform>.tar.gz` /
+`.zip` with `config.toml.example`, README and licenses, writes `.sha256`
+checksums, publishes a GitHub release and pushes a GHCR image. Local packaging:
+
+```powershell
+.\scripts\package-release.ps1 -Version 0.1.0
+```
+
+On Linux/macOS use `bash scripts/package-release.sh 0.1.0`.
+
 ## Tests
 
 ```powershell
@@ -326,12 +350,13 @@ cargo test -p pbx-api --test ws_control       # WebSocket control originate/brid
 cargo test -p pbx-api --test console_rbac     # web console, JWT RBAC, WS auth, WebRTC signaling and /metrics
 cargo test -p pbx-api                          # metrics, telemetry, webhook HMAC/retry/filter and API units
 cargo test -p pbx-server                       # server config, JSON logging, metrics pump, webhook/CDR and storage writers
+cargo test -p pbx-server --test release_packaging # Dockerfile/release workflow checks and archive packaging
 cargo test -p pbx-dialplan                    # dialplan parser/engine units
 cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**340 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**344 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,

@@ -1,12 +1,17 @@
 target/
+dist/
 .git/
 .github/
 .commandcode/
 tasks/
+scripts/
 config.toml
 .flyenv
 *.exe
 *.dll
 *.pdb
+*.zip
+*.tar.gz
+*.sha256
 build_output.txt
 cargo_check_output.txt

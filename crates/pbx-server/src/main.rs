@@ -24,6 +24,7 @@ use pbx_sip::{
     TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
+mod cli;
 mod config;
 mod logging;
 mod observability;
@@ -36,6 +37,21 @@ use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), BoxError> {
+    match cli::parse_args(std::env::args().skip(1)) {
+        Ok(cli::Command::Help) => {
+            println!("{}", cli::HELP);
+            return Ok(());
+        }
+        Ok(cli::Command::Version) => {
+            println!("{}", cli::version_line());
+            return Ok(());
+        }
+        Ok(cli::Command::Run) => {}
+        Err(error) => {
+            eprintln!("{error}\n\n{}", cli::HELP);
+            std::process::exit(2);
+        }
+    }
     let config = config::Config::load()?;
     logging::init_logging(&config.logging.format, &config.logging.level)?;
     let runtime = tokio::runtime::Runtime::new()?;
