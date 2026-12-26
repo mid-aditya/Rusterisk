@@ -207,6 +207,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn caller_speech_interrupts_tts_playback() {
+        let bridge = AiBridge::new(
+            SttClient::new(SttConfig::default()),
+            TtsClient::new(TtsConfig::default()),
+            SessionConfig::default(),
+        );
+        let session_id = bridge
+            .create_session(Uuid::now_v7(), None)
+            .await
+            .expect("session");
+        let session = bridge.get_session(&session_id).expect("session handle");
+        let mut events = session.subscribe();
+        session.speak("Hello there").await.expect("speak");
+        assert!(session.is_speaking());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::TtsAudio { .. }) => break,
+                    Ok(_) => continue,
+                    Err(_) => panic!("session event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("tts audio event");
+
+        session
+            .push_audio(&[5_000i16; 160])
+            .await
+            .expect("push audio");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::TtsInterrupted { session_id: got }) => {
+                        assert_eq!(got, session_id);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => panic!("session event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("barge-in event");
+        assert!(!session.is_speaking(), "speaking stops after barge-in");
+    }
+
     #[test]
     fn provider_names_parse_from_config() {
         assert_eq!(SttProvider::parse("custom"), Some(SttProvider::Custom));

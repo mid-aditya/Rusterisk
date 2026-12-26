@@ -39,9 +39,10 @@ advertise_ip = "127.0.0.1"
 # otel_endpoint = "http://127.0.0.1:4317"
 
 [ai]
-# Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback
-# and caller audio tap into STT. Providers are currently deterministic stubs
-# (mock transcript / synthetic 440 Hz tone) while the wiring is in place.
+# Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
+# caller audio tap into STT, barge-in (caller speech stops TTS), and server-side
+# transfer via AI(transfer=<registered AOR>, transfer_on=<keyword>). Providers are
+# currently deterministic stubs (mock transcript / synthetic 440 Hz tone).
 # enabled = false
 # stt_provider = "local" # local | whisper | google | aws | azure | deepgram | assemblyai | custom
 # stt_api_key = ""

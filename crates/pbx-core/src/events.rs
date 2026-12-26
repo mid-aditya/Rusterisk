@@ -46,4 +46,9 @@ pub enum Event {
         is_final: bool,
         confidence: f32,
     },
+    /// Caller speech interrupted AI bridge TTS playback (barge-in).
+    AiInterrupted {
+        call_id: CallId,
+        session_id: String,
+    },
 }

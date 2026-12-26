@@ -97,6 +97,8 @@ pub enum SessionEvent {
         session_id: SessionId,
         audio: AudioFrame,
     },
+    /// Caller speech interrupted ongoing TTS playback (barge-in)
+    TtsInterrupted { session_id: SessionId },
     /// Session ended
     Ended {
         session_id: SessionId,
@@ -124,6 +126,8 @@ pub struct AiBridgeSession {
     is_active: Arc<std::sync::atomic::AtomicBool>,
     last_audio_time: Arc<Mutex<Instant>>,
     silence_detected: Arc<std::sync::atomic::AtomicBool>,
+    speaking: Arc<std::sync::atomic::AtomicBool>,
+    tts_generation: Arc<std::sync::atomic::AtomicU64>,
     vad: Mutex<crate::audio::Vad>,
 }
 
@@ -156,6 +160,8 @@ impl AiBridgeSession {
             is_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             last_audio_time: Arc::new(Mutex::new(Instant::now())),
             silence_detected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            speaking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tts_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             vad,
         };
 
@@ -192,6 +198,10 @@ impl AiBridgeSession {
         self.is_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn is_speaking(&self) -> bool {
+        self.speaking.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Subscribe to session events (transcripts, TTS audio, errors).
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
         self.event_tx.subscribe()
@@ -219,6 +229,15 @@ impl AiBridgeSession {
             let mut vad = self.vad.lock().await;
             vad.process(&stt_audio)
         };
+        if is_speech
+            && self
+                .speaking
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = self.event_tx.send(SessionEvent::TtsInterrupted {
+                session_id: self.id,
+            });
+        }
 
         // Send to STT if speech detected or always send for continuous
         if is_speech || !self.config.audio.vad_enabled {
@@ -281,6 +300,23 @@ impl AiBridgeSession {
             bytes::Bytes::from(audio_bytes),
             self.config.audio.output_format,
         );
+        let duration_ms = (output_audio.len() as u64 * 1_000
+            / self.config.audio.output_format.sample_rate().max(1) as u64)
+            .max(1);
+        self.speaking
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .tts_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let speaking = self.speaking.clone();
+        let tts_generation = self.tts_generation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(duration_ms + 50)).await;
+            if tts_generation.load(std::sync::atomic::Ordering::Relaxed) == generation {
+                speaking.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
 
         // Emit TTS audio event (to be played to call)
         let _ = self.event_tx.send(SessionEvent::TtsAudio {
@@ -400,6 +436,10 @@ impl AiBridgeSession {
             .is_active
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
+            self.speaking
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.tts_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             info!(session_id = %self.id, reason = %reason, "AI Bridge session ended");
 
             let _ = self.event_tx.send(SessionEvent::Ended {

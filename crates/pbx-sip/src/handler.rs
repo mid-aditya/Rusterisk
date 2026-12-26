@@ -27,6 +27,7 @@ use pbx_media::recording::{Direction, RecordingMode};
 use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
 use pbx_media::{PlaybackHandle, RtpRelay};
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
@@ -108,6 +109,8 @@ enum DialplanRoute {
         listen: bool,
         language: Option<String>,
         voice: Option<String>,
+        transfer: Option<String>,
+        transfer_on: Option<String>,
         record: Option<String>,
     },
     Reject {
@@ -129,6 +132,17 @@ struct AiInvocation {
     listen: bool,
     language: Option<String>,
     voice: Option<String>,
+    transfer: Option<String>,
+    transfer_on: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct TransferContext {
+    pub(super) dialogs: Arc<DashMap<String, CallLeg>>,
+    pub(super) registry: Registry,
+    pub(super) bind_addr: SocketAddr,
+    pub(super) advertise_ip: IpAddr,
+    pub(super) outbound_tx: Option<mpsc::UnboundedSender<Outbound>>,
 }
 
 enum WebhookPrecheck {
@@ -214,14 +228,23 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
         DialplanAction::Record { file } => Some(file.clone()),
         _ => None,
     });
-    if let Some((greeting, listen, language, voice)) =
+    if let Some((greeting, listen, language, voice, transfer, transfer_on)) =
         flow.actions.iter().find_map(|action| match action {
             DialplanAction::Ai {
                 greeting,
                 listen,
                 language,
                 voice,
-            } => Some((greeting.clone(), *listen, language.clone(), voice.clone())),
+                transfer,
+                transfer_on,
+            } => Some((
+                greeting.clone(),
+                *listen,
+                language.clone(),
+                voice.clone(),
+                transfer.clone(),
+                transfer_on.clone(),
+            )),
             _ => None,
         })
     {
@@ -230,6 +253,8 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
             listen,
             language,
             voice,
+            transfer,
+            transfer_on,
             record,
         };
     }
@@ -359,6 +384,8 @@ struct CallLeg {
     local_ai: Option<AiInvocation>,
     /// AI bridge session bound to this leg (ended when the leg tears down)
     ai_session: Option<SessionId>,
+    /// This UAC leg is a server-side transfer target for an AI-answered call
+    transfer_pending: bool,
     /// Active playback tasks (stopped when the leg is torn down)
     playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
 }
@@ -546,7 +573,7 @@ fn extract_tag(header: &str) -> Option<String> {
 pub struct SipHandler {
     registry: Registry,
     /// Active dialogs, keyed by Call-ID + local tag
-    dialogs: DashMap<String, CallLeg>,
+    dialogs: Arc<DashMap<String, CallLeg>>,
     accounts: Option<EndpointStore>,
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
@@ -564,6 +591,7 @@ pub struct SipHandler {
     ai_bridge: Option<Arc<AiBridge>>,
     ai_default_greeting: Option<String>,
     ai_default_listen: bool,
+    outbound_tx: Option<mpsc::UnboundedSender<Outbound>>,
 }
 
 impl SipHandler {
@@ -575,7 +603,7 @@ impl SipHandler {
     ) -> Self {
         Self {
             registry,
-            dialogs: DashMap::new(),
+            dialogs: Arc::new(DashMap::new()),
             accounts: None,
             security: None,
             dialplan: None,
@@ -593,6 +621,22 @@ impl SipHandler {
             ai_bridge: None,
             ai_default_greeting: None,
             ai_default_listen: true,
+            outbound_tx: None,
+        }
+    }
+
+    pub fn with_outbound_tx(mut self, tx: mpsc::UnboundedSender<Outbound>) -> Self {
+        self.outbound_tx = Some(tx);
+        self
+    }
+
+    pub(super) fn transfer_context(&self) -> TransferContext {
+        TransferContext {
+            dialogs: self.dialogs.clone(),
+            registry: self.registry.clone(),
+            bind_addr: self.bind_addr,
+            advertise_ip: self.advertise_ip,
+            outbound_tx: self.outbound_tx.clone(),
         }
     }
 
@@ -795,12 +839,16 @@ impl SipHandler {
         }
     }
 
-    fn stop_leg_playback(leg: &CallLeg) {
-        if let Ok(mut handles) = leg.playback_handles.lock() {
+    fn stop_playback_handles(handles: &Arc<Mutex<Vec<PlaybackHandle>>>) {
+        if let Ok(mut handles) = handles.lock() {
             for handle in handles.drain(..) {
                 handle.stop();
             }
         }
+    }
+
+    fn stop_leg_playback(leg: &CallLeg) {
+        Self::stop_playback_handles(&leg.playback_handles);
     }
 
     fn load_playback_clips(&self, files: &[String], call_id: &str) -> Vec<AudioClip> {
@@ -1063,6 +1111,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -1619,10 +1668,23 @@ impl SipHandler {
         let relay_for_events = relay.clone();
         let handles_for_events = playback_handles.clone();
         let event_session_id = session_id;
+        let playback_session = session.clone();
+        let bridge_for_events = bridge.clone();
+        let transfer_ctx = self.transfer_context();
+        let transfer_target = ai.transfer.clone();
+        let transfer_on = ai
+            .transfer_on
+            .clone()
+            .map(|keyword| keyword.to_ascii_lowercase());
+        let caller_key_for_events = caller_key.to_string();
+        let transferred = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(SessionEvent::TtsAudio { audio, .. }) => {
+                        if !playback_session.is_speaking() {
+                            continue;
+                        }
                         let samples = pcm_bytes_to_i16(&audio.data);
                         if samples.is_empty() {
                             continue;
@@ -1635,6 +1697,17 @@ impl SipHandler {
                             }
                         }
                     }
+                    Ok(SessionEvent::TtsInterrupted {
+                        session_id: interrupted,
+                    }) => {
+                        if interrupted == event_session_id {
+                            Self::stop_playback_handles(&handles_for_events);
+                            registry.send_event(Event::AiInterrupted {
+                                call_id: call_ref.clone(),
+                                session_id: event_session_id.to_string(),
+                            });
+                        }
+                    }
                     Ok(SessionEvent::Transcript {
                         text,
                         is_final,
@@ -1644,10 +1717,42 @@ impl SipHandler {
                         registry.send_event(Event::AiTranscript {
                             call_id: call_ref.clone(),
                             session_id: event_session_id.to_string(),
-                            text,
+                            text: text.clone(),
                             is_final,
                             confidence,
                         });
+                        if is_final {
+                            if let Some(target) = transfer_target.clone() {
+                                let matches = transfer_on.as_ref().map_or(true, |keyword| {
+                                    text.to_ascii_lowercase().contains(keyword)
+                                });
+                                if matches
+                                    && !transferred.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    Self::stop_playback_handles(&handles_for_events);
+                                    relay_for_events.clear_tap_at(0, Direction::Caller);
+                                    if let Some(active) =
+                                        bridge_for_events.get_session(&event_session_id)
+                                    {
+                                        active.end("transferred".to_string()).await;
+                                    }
+                                    bridge_for_events.remove_session(&event_session_id);
+                                    if let Err(error) = transfer_ctx.transfer_invite(
+                                        &call_ref,
+                                        &caller_key_for_events,
+                                        &target,
+                                    ) {
+                                        warn!(call_id = %call_ref, %error, "AI transfer failed");
+                                    } else {
+                                        debug!(
+                                            call_id = %call_ref,
+                                            target = %target,
+                                            "AI transfer initiated"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     Ok(SessionEvent::Error { error, .. }) => {
                         warn!(call_id = %call_ref, %error, "AI bridge session error");
@@ -2247,6 +2352,8 @@ impl SipHandler {
                 listen,
                 language,
                 voice,
+                transfer,
+                transfer_on,
                 record,
             }) => {
                 return self.handle_local_invite(
@@ -2261,6 +2368,8 @@ impl SipHandler {
                         listen,
                         language,
                         voice,
+                        transfer,
+                        transfer_on,
                     }),
                 );
             }
@@ -2360,6 +2469,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2399,6 +2509,7 @@ impl SipHandler {
                         queue: queue_info.clone(),
                         local_ai: None,
                         ai_session: None,
+                        transfer_pending: false,
                         playback_handles: empty_playback_handles(),
                     },
                 );
@@ -2435,6 +2546,7 @@ impl SipHandler {
                     queue: None,
                     local_ai: None,
                     ai_session: None,
+                    transfer_pending: false,
                     playback_handles: empty_playback_handles(),
                 },
             );
@@ -2520,6 +2632,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: ai,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2762,6 +2875,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2792,6 +2906,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2893,6 +3008,18 @@ impl SipHandler {
             status_code,
             cseq_method,
             &source_key,
+        ) {
+            return out;
+        }
+        if let Some(out) = self.handle_transfer_response(
+            &source_key,
+            &source_leg,
+            msg,
+            peer,
+            call_id,
+            status_code,
+            cseq_method,
+            to_tag.as_deref(),
         ) {
             return out;
         }
@@ -3369,6 +3496,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );

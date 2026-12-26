@@ -93,9 +93,10 @@ Headers:
 
 Event names: `call_started`, `channel_state_changed` (`staging`, `dialing`,
 `ringing`, `up`, `hangup`), `call_ended`, `cdr_generated`, `cdr_batch`,
-`custom` (`dtmf_received`, `ai_transcript`). `ai_transcript` payload:
-`{"call_id","session_id","text","is_final","confidence"}`. Failed deliveries
-retry with exponential backoff (`retry_attempts`, `retry_backoff_ms`).
+`custom` (`dtmf_received`, `ai_transcript`, `ai_interrupted`). `ai_transcript`
+payload: `{"call_id","session_id","text","is_final","confidence"}`;
+`ai_interrupted` payload: `{"call_id","session_id"}`. Failed deliveries retry
+with exponential backoff (`retry_attempts`, `retry_backoff_ms`).
 
 ## Prometheus metrics
 
@@ -107,12 +108,13 @@ retry with exponential backoff (`retry_attempts`, `retry_backoff_ms`).
 - `rusterisk_registrations_total`, `rusterisk_unregistrations_total`,
   `rusterisk_endpoints_registered`
 - `rusterisk_dtmf_total`, `rusterisk_recordings_total`,
-  `rusterisk_ai_transcripts_total`
+  `rusterisk_ai_transcripts_total`, `rusterisk_ai_interruptions_total`
 - `rusterisk_http_requests_total{method,path,status}`
 - `rusterisk_webrtc_offers_total`, `rusterisk_webrtc_offer_errors_total`,
   `rusterisk_webrtc_closes_total`
 
 OpenTelemetry spans (`http.request`, `webrtc.offer`, `sip.message`,
 `call.created`, `call.state`, `call.dtmf`, `recording.started`,
-`endpoint.registered`/`unregistered`) are exported over OTLP/tonic when
+`ai.transcript`, `ai.interrupted`, `endpoint.registered`/`unregistered`) are
+exported over OTLP/tonic when
 `[metrics] enable_otel = true` and `otel_endpoint` is set.

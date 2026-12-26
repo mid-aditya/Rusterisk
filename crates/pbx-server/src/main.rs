@@ -430,9 +430,10 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
         handler_builder = handler_builder.with_webhook_router(router);
     }
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<Outbound>();
+    handler_builder = handler_builder.with_outbound_tx(control_tx.clone());
     let handler = Arc::new(handler_builder);
 
-    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<Outbound>();
     let _ws_handle = if config.ws.enabled {
         let auth = if config.ws.users.is_empty() {
             None

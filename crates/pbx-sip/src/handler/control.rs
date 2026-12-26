@@ -4,7 +4,7 @@
 //! calls are single-leg UAC dialogs (the PBX owns the caller side) that can be
 //! played to, recorded, put on hold or bridged with another call.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use pbx_core::events::Event;
@@ -22,7 +22,7 @@ use crate::negotiation;
 
 use super::{
     b2bua_contact, dialog_key, empty_playback_handles, extract_tag, host_for_uri, new_local_tag,
-    sip_uri_for_target, CallLeg, Outbound, SipHandler,
+    sip_uri_for_target, CallLeg, Outbound, SipHandler, TransferContext,
 };
 
 #[derive(Debug, Error)]
@@ -49,6 +49,110 @@ pub enum CallControlError {
     SameCall,
     #[error("relay bind failed: {0}")]
     RelayBind(String),
+    #[error("no outbound transport available")]
+    NoOutbound,
+}
+
+fn transfer_offer_sdp(advertise_ip: IpAddr, media_port: u16) -> String {
+    let host = host_for_uri(advertise_ip);
+    let family = if advertise_ip.is_ipv4() { "IP4" } else { "IP6" };
+    format!(
+        "v=0\r\n\
+         o=rusterisk 1 1 IN {family} {host}\r\n\
+         s=-\r\n\
+         c=IN {family} {host}\r\n\
+         t=0 0\r\n\
+         m=audio {media_port} RTP/AVP 0 8\r\n"
+    )
+}
+
+impl TransferContext {
+    pub(super) fn transfer_invite(
+        &self,
+        call_id: &str,
+        caller_key: &str,
+        target: &str,
+    ) -> Result<(), CallControlError> {
+        let outbound = self
+            .outbound_tx
+            .clone()
+            .ok_or(CallControlError::NoOutbound)?;
+        let caller = self
+            .dialogs
+            .get(caller_key)
+            .map(|leg| leg.clone())
+            .ok_or_else(|| CallControlError::CallNotFound(call_id.to_string()))?;
+        let relay = caller.relay.clone().ok_or(CallControlError::NoRelay)?;
+        let binding = self
+            .registry
+            .lookup(target)
+            .map_err(|_| CallControlError::EndpointNotFound(target.to_string()))?;
+        let media_addr = relay
+            .callee_addr_at(0, self.advertise_ip)
+            .map_err(|error| CallControlError::RelayBind(error.to_string()))?;
+        let offer = transfer_offer_sdp(self.advertise_ip, media_addr.port());
+        let local_tag = new_local_tag();
+        let key = dialog_key(call_id, &local_tag);
+        let request_uri = sip_uri_for_target(target, binding.source);
+        let mut invite = SipMessage::new_request(Method::Invite, &request_uri);
+        invite.push_header(
+            "Via",
+            &format!(
+                "SIP/2.0/UDP {};branch={};rport",
+                self.bind_addr,
+                new_branch()
+            ),
+        );
+        invite.set_header("Max-Forwards", "70");
+        invite.set_header(
+            "From",
+            &format!("<sip:ai@{}>;tag={local_tag}", self.bind_addr),
+        );
+        invite.set_header("To", &format!("<sip:{target}@{}>", self.bind_addr));
+        invite.set_header("Call-ID", call_id);
+        invite.set_header("CSeq", "1 INVITE");
+        invite.set_header("Contact", &b2bua_contact(self.bind_addr));
+        invite.set_header("Content-Type", "application/sdp");
+        invite.body = offer.clone().into_bytes();
+        invite.set_header("Content-Length", &invite.body.len().to_string());
+
+        let mut dialog = Dialog::new_uac(call_id.to_string(), local_tag.clone(), 1);
+        dialog.target = Some(request_uri);
+        dialog.local_sdp = Some(offer);
+        self.dialogs.insert(
+            key.clone(),
+            CallLeg {
+                dialog,
+                remote_addr: binding.source,
+                relay: Some(relay),
+                peer_key: caller_key.to_string(),
+                invite_request: Some(invite.clone()),
+                codecs: Vec::new(),
+                route_target: None,
+                local_playback: None,
+                record_file: None,
+                queue: None,
+                local_ai: None,
+                ai_session: None,
+                transfer_pending: true,
+                playback_handles: empty_playback_handles(),
+            },
+        );
+        if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
+            caller_leg.peer_key = key;
+            caller_leg.local_ai = None;
+            caller_leg.ai_session = None;
+        }
+        let bytes = invite.into_bytes();
+        outbound
+            .send(Outbound {
+                bytes,
+                addr: binding.source,
+            })
+            .map_err(|_| CallControlError::NoOutbound)?;
+        debug!(call_id, target, "AI transfer INVITE sent");
+        Ok(())
+    }
 }
 
 /// Outcome of originating a new outbound call leg.
@@ -324,6 +428,7 @@ impl SipHandler {
                 queue: None,
                 local_ai: None,
                 ai_session: None,
+                transfer_pending: false,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -597,6 +702,98 @@ impl SipHandler {
             }]);
         }
         Some(Vec::new())
+    }
+
+    /// Handle responses for a server-side transfer leg created by AI `transfer=`.
+    pub(super) fn handle_transfer_response(
+        &self,
+        source_key: &str,
+        source_leg: &CallLeg,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        call_id: &str,
+        status_code: u16,
+        cseq_method: Option<&str>,
+        to_tag: Option<&str>,
+    ) -> Option<Vec<Outbound>> {
+        if !source_leg.transfer_pending {
+            return None;
+        }
+        if !cseq_method.is_some_and(|method| method.eq_ignore_ascii_case("INVITE")) {
+            return Some(Vec::new());
+        }
+        if status_code < 200 {
+            if let Some(mut leg) = self.dialogs.get_mut(source_key) {
+                let _ = leg
+                    .dialog
+                    .uac_transition(UacEvent::Provisional(status_code));
+            }
+            return Some(Vec::new());
+        }
+        if !(200..300).contains(&status_code) {
+            if let Some(mut leg) = self.dialogs.get_mut(source_key) {
+                let _ = leg
+                    .dialog
+                    .uac_transition(UacEvent::ErrorResponse(status_code));
+            }
+            self.dialogs.remove(source_key);
+            if let Some(mut caller) = self.dialogs.get_mut(&source_leg.peer_key) {
+                caller.peer_key.clear();
+            }
+            debug!(call_id, status = status_code, "AI transfer failed");
+            return Some(Vec::new());
+        }
+        let has_sdp = msg
+            .header("Content-Type")
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"));
+        {
+            let Some(mut leg) = self.dialogs.get_mut(source_key) else {
+                return Some(Vec::new());
+            };
+            if let Some(tag) = to_tag {
+                leg.dialog.remote_tag = Some(tag.to_string());
+            }
+            if has_sdp {
+                leg.dialog.remote_sdp = Some(String::from_utf8_lossy(&msg.body).to_string());
+            }
+            let _ = leg.dialog.uac_transition(UacEvent::Success);
+        }
+        if has_sdp {
+            if let Some(answer) = SdpSession::parse(&msg.body) {
+                if let Some(relay) = source_leg.relay.clone() {
+                    for endpoint in answer.media_endpoints().unwrap_or_default() {
+                        relay.set_peer_at(endpoint.index, false, endpoint.addr);
+                    }
+                    let caller_payload = self
+                        .dialogs
+                        .get(&source_leg.peer_key)
+                        .and_then(|leg| leg.dialog.remote_sdp.clone())
+                        .and_then(|sdp| SdpSession::parse(sdp.as_bytes()))
+                        .and_then(|session| {
+                            session
+                                .media
+                                .iter()
+                                .find(|media| media.kind == "audio")
+                                .and_then(|media| negotiation::choose_codec(&media.codec_formats()))
+                        });
+                    let callee_payload = negotiation::chosen_from_answer(&answer, 0);
+                    if let (Some(caller), Some(callee)) = (caller_payload, callee_payload) {
+                        if let Err(error) = relay.set_codecs_at(0, Some(caller), Some(callee)) {
+                            debug!(call_id, %error, "AI transfer codec setup failed");
+                        }
+                    }
+                }
+            }
+        }
+        let ack_uri = response_contact_uri(msg)
+            .or_else(|| source_leg.dialog.target.clone())
+            .unwrap_or_else(|| "sip:unknown".to_string());
+        let ack = self.build_ack_from_response(msg, &ack_uri);
+        debug!(call_id, "AI transfer answered; bridging caller to target");
+        Some(vec![Outbound {
+            bytes: ack.into_bytes(),
+            addr: peer,
+        }])
     }
 
     /// Handle responses for a control-originated single-leg call (empty peer key).

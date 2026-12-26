@@ -212,6 +212,8 @@ pub struct AiArgs {
     pub listen: bool,
     pub language: Option<String>,
     pub voice: Option<String>,
+    pub transfer: Option<String>,
+    pub transfer_on: Option<String>,
 }
 
 impl Default for AiArgs {
@@ -221,6 +223,8 @@ impl Default for AiArgs {
             listen: true,
             language: None,
             voice: None,
+            transfer: None,
+            transfer_on: None,
         }
     }
 }
@@ -254,6 +258,16 @@ fn parse_ai_args(args: &[String]) -> AiArgs {
                 "voice" => {
                     if !value.is_empty() {
                         parsed.voice = Some(value.to_string());
+                    }
+                }
+                "transfer" | "target" => {
+                    if !value.is_empty() {
+                        parsed.transfer = Some(value.to_string());
+                    }
+                }
+                "transfer_on" | "transfer-on" | "keyword" => {
+                    if !value.is_empty() {
+                        parsed.transfer_on = Some(value.to_string());
                     }
                 }
                 _ if parsed.greeting.is_none() => parsed.greeting = Some(arg.to_string()),
@@ -297,6 +311,8 @@ pub enum DialplanAction {
         listen: bool,
         language: Option<String>,
         voice: Option<String>,
+        transfer: Option<String>,
+        transfer_on: Option<String>,
     },
 }
 
@@ -1491,6 +1507,8 @@ impl DialplanEngine {
                     listen: args.listen,
                     language: substitution(&args.language),
                     voice: substitution(&args.voice),
+                    transfer: substitution(&args.transfer),
+                    transfer_on: substitution(&args.transfer_on),
                 });
                 Ok(ExecutionResult::Continue)
             }
@@ -1892,6 +1910,7 @@ exten => 300,1,Hangup(17)
 exten => 900,1,AI(say=Hello ${CALLERID(num)}, listen=on, language=id-ID, voice=alloy)
 exten => 901,1,AI(Welcome)
 exten => 902,1,AI(listen=off)
+exten => 903,1,AI(say=Hello, transfer=100, transfer_on=Mock transcript)
 "#,
         );
         let mut engine = DialplanEngine::new(dialplan.clone());
@@ -1904,6 +1923,8 @@ exten => 902,1,AI(listen=off)
                 listen: true,
                 language: Some("id-ID".to_string()),
                 voice: Some("alloy".to_string()),
+                transfer: None,
+                transfer_on: None,
             }]
         );
 
@@ -1917,10 +1938,12 @@ exten => 902,1,AI(listen=off)
                 listen: true,
                 language: None,
                 voice: None,
+                transfer: None,
+                transfer_on: None,
             }]
         );
 
-        let flow = DialplanEngine::new(dialplan)
+        let flow = DialplanEngine::new(dialplan.clone())
             .run("internal", "902")
             .unwrap();
         assert_eq!(
@@ -1930,6 +1953,23 @@ exten => 902,1,AI(listen=off)
                 listen: false,
                 language: None,
                 voice: None,
+                transfer: None,
+                transfer_on: None,
+            }]
+        );
+
+        let flow = DialplanEngine::new(dialplan)
+            .run("internal", "903")
+            .unwrap();
+        assert_eq!(
+            flow.actions,
+            vec![DialplanAction::Ai {
+                greeting: Some("Hello".to_string()),
+                listen: true,
+                language: None,
+                voice: None,
+                transfer: Some("100".to_string()),
+                transfer_on: Some("Mock transcript".to_string()),
             }]
         );
     }

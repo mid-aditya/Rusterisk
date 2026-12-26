@@ -94,6 +94,16 @@ pub fn spawn_metrics_pump(mut events: broadcast::Receiver<Event>) -> tokio::task
                         ],
                     );
                 }
+                Ok(Event::AiInterrupted {
+                    call_id,
+                    session_id,
+                }) => {
+                    counter!("rusterisk_ai_interruptions_total").increment(1);
+                    record_span(
+                        "ai.interrupted",
+                        &[("call_ref", call_id), ("session_id", session_id)],
+                    );
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(skipped, "metrics event subscriber lagged");

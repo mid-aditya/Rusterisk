@@ -88,6 +88,16 @@ impl WebhookDispatcher {
                     "confidence": confidence,
                 }),
             }],
+            Event::AiInterrupted {
+                call_id,
+                session_id,
+            } => vec![WebhookEvent::Custom {
+                event: "ai_interrupted".to_string(),
+                data: json!({
+                    "call_id": call_id,
+                    "session_id": session_id,
+                }),
+            }],
             other => {
                 debug!(?other, "core event not mapped to webhook");
                 Vec::new()
@@ -411,6 +421,24 @@ mod tests {
                 assert_eq!(data["text"], "halo");
                 assert_eq!(data["is_final"].as_bool(), Some(true));
                 assert!((data["confidence"].as_f64().expect("confidence") - 0.9).abs() < 0.001);
+            }
+            other => panic!("expected Custom, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ai_interrupted_maps_to_custom_event() {
+        let mut dispatcher = WebhookDispatcher::new(10);
+        let events = dispatcher.handle_event(Event::AiInterrupted {
+            call_id: "call-ai".to_string(),
+            session_id: "session-1".to_string(),
+        });
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WebhookEvent::Custom { event, data } => {
+                assert_eq!(event, "ai_interrupted");
+                assert_eq!(data["call_id"], "call-ai");
+                assert_eq!(data["session_id"], "session-1");
             }
             other => panic!("expected Custom, got {other:?}"),
         }

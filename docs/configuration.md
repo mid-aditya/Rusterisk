@@ -75,6 +75,17 @@ greeting; `listen=off` disables the audio tap. Providers are currently
 deterministic stubs (mock transcript and synthetic tone) until real engines are
 implemented.
 
+Barge-in: caller speech (VAD) while TTS is playing emits `SessionEvent::TtsInterrupted`;
+the handler stops TTS playback immediately and publishes `Event::AiInterrupted`
+(`ai_interrupted` webhook + `rusterisk_ai_interruptions_total`).
+
+Transfer: `AI(..., transfer=<registered AOR>, transfer_on=<keyword>)` starts a
+server-side blind transfer when a final transcript contains the keyword (any
+final transcript when `transfer_on` is omitted). The AI session ends, an INVITE
+is sent to the registered target with a PCMU/PCMA offer on the relay's callee
+side, and on 2xx the relay is bridged/transcoded between caller and target. The
+target must be registered in the registrar (AOR).
+
 ## `[security]`
 
 | Key | Default | Description |

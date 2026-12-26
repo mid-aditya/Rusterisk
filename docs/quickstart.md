@@ -110,6 +110,7 @@ endpoint = "ep-bob"
 exten => 100,1,Dial(SIP/alice,30)
 exten => 101,1,Dial(SIP/bob,30)
 exten => 900,1,AI(say=Hello from Rusterisk, listen=on)
+exten => 901,1,AI(say=Hello, listen=on, transfer=bob, transfer_on=Mock transcript)
 ```
 
 ## 3. Run the container
@@ -149,6 +150,10 @@ audio should flow both ways.
 Dial `900` to exercise the AI bridge: the call is answered locally, a synthetic
 TTS greeting is played (stub provider), and caller audio is tapped into the
 stub STT which emits a mock transcript event (`ai_transcript` webhook / metric).
+Speaking while the greeting plays barges in and stops TTS (`ai_interrupted`).
+Dial `901` and speak to trigger the keyword-based transfer: the AI emits a final
+mock transcript containing `Mock transcript`, then the server INVITEs `bob` and
+bridges the caller's media to it.
 
 ## 6. Verify the console, metrics and CDR
 
