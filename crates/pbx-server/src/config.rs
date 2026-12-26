@@ -31,6 +31,8 @@ pub struct Config {
     pub metrics: MetricsServerConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default)]
+    pub capture: CaptureConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -156,6 +158,37 @@ impl Default for AiConfig {
             greeting: None,
             listen: default_ai_listen(),
             vad_enabled: default_ai_vad_enabled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptureConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_capture_dir")]
+    pub dir: String,
+    #[serde(default = "default_capture_protocol")]
+    pub include_sip: bool,
+    #[serde(default = "default_capture_protocol")]
+    pub include_rtp: bool,
+}
+
+fn default_capture_dir() -> String {
+    "captures".to_string()
+}
+
+fn default_capture_protocol() -> bool {
+    true
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: default_capture_dir(),
+            include_sip: true,
+            include_rtp: true,
         }
     }
 }
@@ -556,6 +589,7 @@ impl Default for Config {
             logging: LoggingConfig::default(),
             metrics: MetricsServerConfig::default(),
             ai: AiConfig::default(),
+            capture: CaptureConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -570,6 +604,27 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn capture_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[capture]
+enabled = true
+dir = "captures/calls"
+include_sip = true
+include_rtp = false
+"#,
+        )
+        .expect("capture config parses");
+        assert!(config.capture.enabled);
+        assert_eq!(config.capture.dir, "captures/calls");
+        assert!(config.capture.include_sip);
+        assert!(!config.capture.include_rtp);
+    }
 
     #[test]
     fn ai_config_parses() {
@@ -656,6 +711,10 @@ vad_enabled = false
         assert!(config.ai.listen);
         assert!(config.ai.vad_enabled);
         assert!(config.ai.greeting.is_none());
+        assert!(!config.capture.enabled);
+        assert_eq!(config.capture.dir, "captures");
+        assert!(config.capture.include_sip);
+        assert!(config.capture.include_rtp);
         assert!(config.metrics.bind_addr.is_none());
         assert!(!config.metrics.enable_otel);
         assert!(config.metrics.otel_endpoint.is_none());

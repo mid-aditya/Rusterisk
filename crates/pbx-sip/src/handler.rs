@@ -26,7 +26,7 @@ use pbx_media::playback::{AudioClip, Playlist};
 use pbx_media::recording::{Direction, RecordingMode};
 use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
-use pbx_media::{PlaybackHandle, RtpRelay};
+use pbx_media::{CaptureManager, PlaybackHandle, RtpRelay};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
@@ -592,6 +592,7 @@ pub struct SipHandler {
     ai_default_greeting: Option<String>,
     ai_default_listen: bool,
     outbound_tx: Option<mpsc::UnboundedSender<Outbound>>,
+    capture: Option<Arc<CaptureManager>>,
 }
 
 impl SipHandler {
@@ -622,12 +623,31 @@ impl SipHandler {
             ai_default_greeting: None,
             ai_default_listen: true,
             outbound_tx: None,
+            capture: None,
         }
     }
 
     pub fn with_outbound_tx(mut self, tx: mpsc::UnboundedSender<Outbound>) -> Self {
         self.outbound_tx = Some(tx);
         self
+    }
+
+    pub fn with_capture(mut self, capture: Arc<CaptureManager>) -> Self {
+        self.capture = Some(capture);
+        self
+    }
+
+    fn attach_relay_capture(&self, relay: &RtpRelay, call_id: &str) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        if !capture.rtp_enabled() {
+            return;
+        }
+        let sink = capture.sink(call_id);
+        for index in 0..relay.stream_count() {
+            relay.set_capture_at(index, sink.clone());
+        }
     }
 
     pub(super) fn transfer_context(&self) -> TransferContext {
@@ -1447,6 +1467,7 @@ impl SipHandler {
                 None => match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
                     Ok(relay) => {
                         let relay = Arc::new(relay);
+                        self.attach_relay_capture(&relay, &call_id);
                         if let Some(mut leg) = self.dialogs.get_mut(&caller_key) {
                             if leg.relay.is_none() {
                                 leg.relay = Some(relay.clone());
@@ -1827,7 +1848,11 @@ impl SipHandler {
     ) -> Vec<Outbound> {
         let media_count = session.media.len();
         let relay = match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
-            Ok(relay) => Arc::new(relay),
+            Ok(relay) => {
+                let relay = Arc::new(relay);
+                self.attach_relay_capture(&relay, call_id);
+                relay
+            }
             Err(error) => {
                 warn!(%error, %call_id, "failed to bind RTP relay for local IVR");
                 let mut resp = response_to(msg, 500, "Server Internal Error");

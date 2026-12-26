@@ -38,6 +38,15 @@ advertise_ip = "127.0.0.1"
 # enable_otel = false
 # otel_endpoint = "http://127.0.0.1:4317"
 
+[capture]
+# Per-call pcap capture (LINKTYPE_RAW; synthetic IPv4/IPv6 + UDP headers).
+# One <sanitized-call-id>-<hash>.pcap per Call-ID with SIP messages and RTP/RTCP
+# packets observed at the relay sockets.
+# enabled = false
+# dir = "captures"
+# include_sip = true
+# include_rtp = true
+
 [ai]
 # Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
 # caller audio tap into STT, barge-in (caller speech stops TTS), server-side

@@ -385,6 +385,7 @@ impl SipHandler {
             .map_err(|error| CallControlError::RelayBind(error.to_string()))?;
         let offer = self.offline_offer_sdp(media_addr.port());
         let call_id = format!("ctrl-{:x}", fastrand::u64(..));
+        self.attach_relay_capture(&relay, &call_id);
         let local_tag = new_local_tag();
         let key = dialog_key(&call_id, &local_tag);
         let request_uri = sip_uri_for_target(to, target.source);

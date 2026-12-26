@@ -73,6 +73,26 @@ Expand-Archive -Path backups\recordings.zip -DestinationPath . -Force
 Verify after restore: start the server, check `/health` and `/ready`, confirm
 registered endpoints and recent CDRs in the database, and place a test call.
 
+## Packet capture (SIP + RTP)
+
+Enable per-call pcap capture in `config.toml`:
+
+```toml
+[capture]
+enabled = true
+dir = "captures"
+include_sip = true
+include_rtp = true
+```
+
+Each `Call-ID` produces one `<sanitized-call-id>-<hash>.pcap` in `dir`
+(`LINKTYPE_RAW`, IPv4/IPv6 + UDP synthetic headers). SIP inbound/outbound
+messages are recorded in the server loop, RTP/RTCP ingress packets at the relay
+sockets are recorded when a relay is bound for that `Call-ID`. Files are
+flushed per packet and closed on `CallState::Terminated`. Open with Wireshark or
+`tshark -r captures/<file>.pcap`. SIP over TCP/TLS/WS is still recorded with
+synthetic UDP framing; capture files are not part of `pbx-server backup`.
+
 ## Offline transcription
 
 Transcribe a recorded WAV after the call:

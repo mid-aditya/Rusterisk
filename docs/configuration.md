@@ -52,6 +52,22 @@ pbx-server restore --from <dir> [--config <path>]
 The console also exposes `/metrics` (RBAC permission `metrics:read`) when a
 metrics exporter is configured.
 
+## `[capture]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Enable per-call pcap capture |
+| `dir` | `captures` | Output directory for capture files |
+| `include_sip` | `true` | Record inbound/outbound SIP datagrams by `Call-ID` |
+| `include_rtp` | `true` | Attach pcap sinks to RTP relays to record RTP/RTCP ingress |
+
+Each `Call-ID` gets one file `<sanitized-call-id>-<hash>.pcap` in classic pcap
+format with `LINKTYPE_RAW` (101): records contain synthetic IPv4/IPv6 + UDP
+headers plus the captured payload (SIP messages or decrypted RTP/RTCP packets).
+Writers are flushed per packet and closed when the call reaches the Terminated
+state; late packets append to the same file. Capture files are not included in
+`pbx-server backup`; archive the capture directory separately if needed.
+
 ## `[ai]`
 
 | Key | Default | Description |

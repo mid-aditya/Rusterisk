@@ -7,6 +7,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+pub mod capture;
 pub mod codec;
 pub mod conference;
 pub mod dtmf;
@@ -20,6 +21,7 @@ pub mod stun;
 pub mod turn;
 pub mod webrtc;
 
+pub use capture::{CaptureManager, CaptureSink};
 use codec::{CodecError, PayloadCodec, PcmDecoder, PcmEncoder, Resampler, RtpTranscoder};
 use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
 use jitter::{JitterBuffer, JitterConfig, JitterEvent};
@@ -60,6 +62,7 @@ struct RelayStream {
     recording: Arc<Mutex<Option<RecordingSlot>>>,
     caller_tap: Arc<Mutex<Option<AudioTap>>>,
     callee_tap: Arc<Mutex<Option<AudioTap>>>,
+    capture: Arc<Mutex<Option<CaptureSink>>>,
 }
 
 struct AudioTap {
@@ -162,6 +165,7 @@ impl RtpRelay {
             let recording = Arc::new(Mutex::new(None));
             let caller_tap = Arc::new(Mutex::new(None));
             let callee_tap = Arc::new(Mutex::new(None));
+            let capture = Arc::new(Mutex::new(None));
 
             let caller_task = relay(
                 caller_socket.clone(),
@@ -175,6 +179,7 @@ impl RtpRelay {
                 caller_jitter.clone(),
                 recording.clone(),
                 caller_tap.clone(),
+                capture.clone(),
                 Direction::Caller,
             );
             let callee_task = relay(
@@ -189,6 +194,7 @@ impl RtpRelay {
                 callee_jitter.clone(),
                 recording.clone(),
                 callee_tap.clone(),
+                capture.clone(),
                 Direction::Callee,
             );
 
@@ -218,6 +224,7 @@ impl RtpRelay {
                 recording,
                 caller_tap,
                 callee_tap,
+                capture,
             });
         }
         Ok(Self { streams })
@@ -655,6 +662,25 @@ impl RtpRelay {
         *slot.lock().expect("tap lock") = None;
     }
 
+    /// Attach a per-call pcap sink to one stream (captures both directions).
+    pub fn set_capture_at(&self, index: usize, sink: CaptureSink) {
+        let Some(stream) = self.streams.get(index) else {
+            return;
+        };
+        *stream.capture.lock().expect("capture lock") = Some(sink);
+    }
+
+    pub fn set_capture(&self, sink: CaptureSink) {
+        self.set_capture_at(0, sink);
+    }
+
+    pub fn clear_capture_at(&self, index: usize) {
+        let Some(stream) = self.streams.get(index) else {
+            return;
+        };
+        *stream.capture.lock().expect("capture lock") = None;
+    }
+
     pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
         self.streams
             .get(index)?
@@ -774,6 +800,7 @@ fn relay(
     jitter: Arc<Mutex<Option<JitterBuffer>>>,
     recording: Arc<Mutex<Option<RecordingSlot>>>,
     tap: Arc<Mutex<Option<AudioTap>>>,
+    capture: Arc<Mutex<Option<CaptureSink>>>,
     direction: Direction,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -835,6 +862,10 @@ fn relay(
                 if let Some(active) = guard.as_mut() {
                     active.push(&decrypted);
                 }
+            }
+            if let Some(sink) = capture.lock().expect("capture lock").as_ref() {
+                let local = incoming.local_addr().unwrap_or(source);
+                sink.record_rtp(source, local, &decrypted);
             }
             if !rtcp && looks_like_rtp(&decrypted) {
                 let mut guard = jitter.lock().expect("RTP jitter lock");
@@ -1245,6 +1276,77 @@ mod tests {
             .expect("forward timeout")
             .expect("forward recv");
         assert_eq!(&buffer[..len], &packet[..]);
+    }
+
+    #[tokio::test]
+    async fn relay_capture_writes_bidirectional_rtp_to_per_call_pcap() {
+        use crate::capture::CaptureManager;
+        use crate::codec::mulaw_encode;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rusterisk-relay-capture-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let capture = Arc::new(CaptureManager::new(&dir, false, true).expect("capture"));
+        let sink = capture.sink("call-relay-capture");
+        let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller socket");
+        let callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("relay");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        relay.set_peer(true, caller.local_addr().expect("caller addr"));
+        relay.set_peer(false, callee.local_addr().expect("callee addr"));
+        relay.set_capture(sink);
+
+        let mut caller_rtp = vec![0x80, 0x00, 0x00, 0x01, 0, 0, 0, 160, 0x11, 0x22, 0x33, 0x44];
+        caller_rtp.extend((0..160).map(|_| mulaw_encode(2_000)));
+        let mut callee_rtp = vec![0x80, 0x00, 0x00, 0x02, 0, 0, 0, 160, 0x55, 0x66, 0x77, 0x88];
+        callee_rtp.extend((0..160).map(|_| mulaw_encode(1_000)));
+        caller
+            .send_to(
+                &caller_rtp,
+                relay.caller_addr(ip).expect("caller relay addr"),
+            )
+            .await
+            .expect("send caller RTP");
+        let mut buffer = [0u8; 512];
+        timeout(Duration::from_secs(1), callee.recv_from(&mut buffer))
+            .await
+            .expect("forward timeout")
+            .expect("forward recv");
+        callee
+            .send_to(
+                &callee_rtp,
+                relay.callee_addr(ip).expect("callee relay addr"),
+            )
+            .await
+            .expect("send callee RTP");
+        timeout(Duration::from_secs(1), caller.recv_from(&mut buffer))
+            .await
+            .expect("reverse forward timeout")
+            .expect("reverse forward recv");
+        capture.close_call("call-relay-capture");
+
+        let bytes = std::fs::read(capture.call_file("call-relay-capture")).expect("pcap");
+        assert_eq!(&bytes[..4], &[0xd4, 0xc3, 0xb2, 0xa1]);
+        assert!(bytes
+            .windows(caller_rtp.len())
+            .any(|window| window == caller_rtp.as_slice()));
+        assert!(bytes
+            .windows(callee_rtp.len())
+            .any(|window| window == callee_rtp.as_slice()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

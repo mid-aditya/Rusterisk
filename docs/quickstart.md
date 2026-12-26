@@ -168,9 +168,12 @@ bridges the caller's media to it.
 - Metrics: open `http://localhost:9090/metrics` (or `GET /metrics` on the
   console with an admin token). Look for `rusterisk_calls_total` and
   `rusterisk_calls_active`.
+- Capture: set `[capture] enabled = true` (and mount `captures/` to a volume)
+  to get one `.pcap` per `Call-ID` containing SIP + RTP/RTCP; open it in
+  Wireshark (see [operations.md](operations.md)).
 - CDR: the SQLite database lives in the `rusterisk-data` volume at
   `/var/lib/rusterisk/rusterisk.db` (tables `endpoints`, `cdr`, `cel`,
-  `recordings`). Use `pbx-server backup` (see [operations.md](operations.md))
+  `recordings`, `transcripts`). Use `pbx-server backup` (see [operations.md](operations.md))
   to snapshot it.
 
 ## Troubleshooting

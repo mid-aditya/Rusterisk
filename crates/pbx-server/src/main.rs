@@ -23,12 +23,14 @@ use pbx_core::EndpointStore;
 use pbx_dialplan::Parser;
 use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::{SfuEvent, WebRtcSfu};
+use pbx_media::CaptureManager;
 use pbx_sip::{
     DialplanOptions, InboundMessage, Outbound, SecurityPolicy, SipHandler, TransactionLayer,
     TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
 mod backup;
+mod capture_bus;
 mod cli;
 mod config;
 mod logging;
@@ -199,6 +201,22 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let (registry, mut events) = Registry::new();
     let media_bind_ip = config.media.bind.parse()?;
     let advertise_ip = config.media.advertise_ip.parse()?;
+    let capture = if config.capture.enabled {
+        let manager = Arc::new(CaptureManager::new(
+            &config.capture.dir,
+            config.capture.include_sip,
+            config.capture.include_rtp,
+        )?);
+        info!(
+            dir = %config.capture.dir,
+            sip = config.capture.include_sip,
+            rtp = config.capture.include_rtp,
+            "packet capture enabled"
+        );
+        Some(manager)
+    } else {
+        None
+    };
 
     if !config.webhook.endpoints.is_empty() {
         let endpoints: Vec<WebhookEndpoint> = config
@@ -399,6 +417,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
             sound_dir: config.dialplan.sound_dir.as_ref().map(PathBuf::from),
             recordings_dir: config.dialplan.recordings_dir.as_ref().map(PathBuf::from),
         });
+    if let Some(capture) = &capture {
+        handler_builder = handler_builder.with_capture(capture.clone());
+    }
     if let Some(dialplan) = dialplan {
         handler_builder = handler_builder.with_dialplan(dialplan);
     }
@@ -529,8 +550,18 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let _control_tx = control_tx;
 
     // Log core events (registrations, call lifecycle) on the event bus.
+    let capture_for_events = capture.clone();
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
+            if let pbx_core::events::Event::CallStateChanged {
+                call_id,
+                state: pbx_core::model::CallState::Terminated,
+            } = &event
+            {
+                if let Some(capture) = capture_for_events.as_ref() {
+                    capture.close_call(call_id);
+                }
+            }
             info!(?event, "core event");
         }
     });
@@ -557,16 +588,12 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                     debug!(?timed_out, "SIP transaction timed out");
                 }
                 for outbound in tick.outbound {
-                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
-                        warn!(error = %e, addr = %outbound.addr, "send failed");
-                    }
+                    send_captured(&hub, capture.as_ref(), &outbound, local).await;
                 }
             }
             control_outbound = control_rx.recv() => {
                 if let Some(outbound) = control_outbound {
-                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
-                        warn!(error = %e, addr = %outbound.addr, "control send failed");
-                    }
+                    send_captured(&hub, capture.as_ref(), &outbound, local).await;
                 }
             }
             message = inbound.recv() => {
@@ -579,12 +606,11 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                     warn!("all SIP transports closed");
                     break;
                 };
+                capture_bus::capture_sip(capture.as_ref(), &data, peer, local);
                 let now = std::time::Instant::now();
                 let received = transactions.receive(&data, peer, now);
                 for outbound in received.outbound {
-                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
-                        warn!(error = %e, addr = %outbound.addr, "send failed");
-                    }
+                    send_captured(&hub, capture.as_ref(), &outbound, local).await;
                 }
                 let Some(deliver) = received.deliver else {
                     continue;
@@ -602,9 +628,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 );
                 let send_now = std::time::Instant::now();
                 for outbound in transactions.send(handler_out, send_now) {
-                    if let Err(e) = hub.send(&outbound.bytes, outbound.addr).await {
-                        warn!(error = %e, addr = %outbound.addr, "send failed");
-                    }
+                    send_captured(&hub, capture.as_ref(), &outbound, local).await;
                 }
             }
         }
@@ -612,6 +636,18 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
 
     telemetry.shutdown();
     Ok(())
+}
+
+async fn send_captured(
+    hub: &TransportHub,
+    capture: Option<&Arc<CaptureManager>>,
+    outbound: &Outbound,
+    local: std::net::SocketAddr,
+) {
+    capture_bus::capture_sip(capture, &outbound.bytes, local, outbound.addr);
+    if let Err(error) = hub.send(&outbound.bytes, outbound.addr).await {
+        warn!(%error, addr = %outbound.addr, "send failed");
+    }
 }
 
 fn build_acd(config: &config::Config) -> Result<Option<Arc<AcEngine>>, BoxError> {
