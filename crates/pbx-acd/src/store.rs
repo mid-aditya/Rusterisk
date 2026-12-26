@@ -111,6 +111,18 @@ const SCHEMA: &[&str] = &[
         duration_secs BIGINT\
     )",
     "CREATE INDEX IF NOT EXISTS idx_recordings_call_id ON recordings(call_id)",
+    "CREATE TABLE IF NOT EXISTS transcripts (\
+        id TEXT PRIMARY KEY,\
+        call_id TEXT NOT NULL,\
+        session_id TEXT,\
+        source TEXT NOT NULL,\
+        source_path TEXT,\
+        text TEXT NOT NULL,\
+        is_final BOOLEAN NOT NULL,\
+        confidence DOUBLE PRECISION NOT NULL,\
+        created_at BIGINT NOT NULL\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_transcripts_call_id ON transcripts(call_id)",
 ];
 
 /// Recording metadata stored for a call recording file.
@@ -123,6 +135,20 @@ pub struct RecordingRecord {
     pub format: String,
     pub started_at: SystemTime,
     pub duration_secs: Option<u64>,
+}
+
+/// Transcript row stored for a call (live STT segments or offline recording transcription).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptRecord {
+    pub id: Uuid,
+    pub call_id: Uuid,
+    pub session_id: Option<String>,
+    pub source: String,
+    pub source_path: Option<String>,
+    pub text: String,
+    pub is_final: bool,
+    pub confidence: f32,
+    pub created_at: SystemTime,
 }
 
 /// Deterministic UUID key for a SIP Call-ID string.
@@ -519,6 +545,169 @@ impl Store {
     ) -> Result<Vec<RecordingRecord>, StoreError> {
         self.recordings_for_call(&call_uuid(call_ref)).await
     }
+
+    pub async fn save_transcript(&self, transcript: &TranscriptRecord) -> Result<(), StoreError> {
+        let id = transcript.id.to_string();
+        let call_id = transcript.call_id.to_string();
+        let created_at = unix_nanos(transcript.created_at);
+        let confidence = transcript.confidence as f64;
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO transcripts (id, call_id, session_id, source, source_path, text, is_final, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(&call_id)
+                .bind(transcript.session_id.as_deref())
+                .bind(&transcript.source)
+                .bind(transcript.source_path.as_deref())
+                .bind(&transcript.text)
+                .bind(transcript.is_final)
+                .bind(confidence)
+                .bind(created_at)
+                .execute(pool)
+                .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO transcripts (id, call_id, session_id, source, source_path, text, is_final, confidence, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(&id)
+                .bind(&call_id)
+                .bind(transcript.session_id.as_deref())
+                .bind(&transcript.source)
+                .bind(transcript.source_path.as_deref())
+                .bind(&transcript.text)
+                .bind(transcript.is_final)
+                .bind(confidence)
+                .bind(created_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn transcripts_for_call(
+        &self,
+        call_id: &Uuid,
+    ) -> Result<Vec<TranscriptRecord>, StoreError> {
+        let call_id = call_id.to_string();
+        const SELECT: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts WHERE call_id = ? ORDER BY created_at, id";
+        const SELECT_PG: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts WHERE call_id = $1 ORDER BY created_at, id";
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).bind(&call_id).fetch_all(pool).await?;
+                let mut transcripts = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    transcripts.push(transcript_from_sqlite_row(row)?);
+                }
+                Ok(transcripts)
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(SELECT_PG)
+                    .bind(&call_id)
+                    .fetch_all(pool)
+                    .await?;
+                let mut transcripts = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    transcripts.push(transcript_from_pg_row(row)?);
+                }
+                Ok(transcripts)
+            }
+        }
+    }
+
+    pub async fn transcripts_for_call_ref(
+        &self,
+        call_ref: &str,
+    ) -> Result<Vec<TranscriptRecord>, StoreError> {
+        self.transcripts_for_call(&call_uuid(call_ref)).await
+    }
+
+    pub async fn recent_transcripts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<TranscriptRecord>, StoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        const SELECT: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts ORDER BY created_at DESC, id DESC LIMIT ?";
+        const SELECT_PG: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts ORDER BY created_at DESC, id DESC LIMIT $1";
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).bind(limit).fetch_all(pool).await?;
+                let mut transcripts = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    transcripts.push(transcript_from_sqlite_row(row)?);
+                }
+                Ok(transcripts)
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(SELECT_PG).bind(limit).fetch_all(pool).await?;
+                let mut transcripts = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    transcripts.push(transcript_from_pg_row(row)?);
+                }
+                Ok(transcripts)
+            }
+        }
+    }
+}
+
+fn transcript_from_sqlite_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<TranscriptRecord, StoreError> {
+    use sqlx::Row;
+    transcript_from_parts(
+        row.try_get("id")?,
+        row.try_get("call_id")?,
+        row.try_get("session_id")?,
+        row.try_get("source")?,
+        row.try_get("source_path")?,
+        row.try_get("text")?,
+        row.try_get("is_final")?,
+        row.try_get("confidence")?,
+        row.try_get("created_at")?,
+    )
+}
+
+fn transcript_from_pg_row(row: &sqlx::postgres::PgRow) -> Result<TranscriptRecord, StoreError> {
+    use sqlx::Row;
+    transcript_from_parts(
+        row.try_get("id")?,
+        row.try_get("call_id")?,
+        row.try_get("session_id")?,
+        row.try_get("source")?,
+        row.try_get("source_path")?,
+        row.try_get("text")?,
+        row.try_get("is_final")?,
+        row.try_get("confidence")?,
+        row.try_get("created_at")?,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcript_from_parts(
+    id: String,
+    call_id: String,
+    session_id: Option<String>,
+    source: String,
+    source_path: Option<String>,
+    text: String,
+    is_final: bool,
+    confidence: f64,
+    created_at: i64,
+) -> Result<TranscriptRecord, StoreError> {
+    Ok(TranscriptRecord {
+        id: Uuid::parse_str(&id).map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        call_id: Uuid::parse_str(&call_id).map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        session_id,
+        source,
+        source_path,
+        text,
+        is_final,
+        confidence: confidence as f32,
+        created_at: from_unix_nanos(created_at),
+    })
 }
 
 fn build_endpoint(
@@ -668,6 +857,45 @@ mod tests {
         );
         restored.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn transcripts_roundtrip_and_order_by_time() {
+        let store = memory_store().await;
+        let call = call_uuid("call-transcript");
+        let interim = TranscriptRecord {
+            id: Uuid::new_v4(),
+            call_id: call,
+            session_id: Some("session-1".to_string()),
+            source: "live".to_string(),
+            source_path: None,
+            text: "hel".to_string(),
+            is_final: false,
+            confidence: 0.5,
+            created_at: at(10),
+        };
+        let final_row = TranscriptRecord {
+            id: Uuid::new_v4(),
+            call_id: call,
+            session_id: Some("session-1".to_string()),
+            source: "offline".to_string(),
+            source_path: Some("recordings/call.wav".to_string()),
+            text: "hello".to_string(),
+            is_final: true,
+            confidence: 0.9,
+            created_at: at(11),
+        };
+        store.save_transcript(&interim).await.expect("save interim");
+        store.save_transcript(&final_row).await.expect("save final");
+        assert_eq!(
+            store
+                .transcripts_for_call_ref("call-transcript")
+                .await
+                .expect("by call ref"),
+            vec![interim, final_row.clone()]
+        );
+        let recent = store.recent_transcripts(1).await.expect("recent");
+        assert_eq!(recent, vec![final_row]);
     }
 
     #[test]

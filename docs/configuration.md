@@ -86,6 +86,17 @@ is sent to the registered target with a PCMU/PCMA offer on the relay's callee
 side, and on 2xx the relay is bridged/transcoded between caller and target. The
 target must be registered in the registrar (AOR).
 
+Transcripts:
+- Live: every `Event::AiTranscript` is persisted to the `transcripts` table
+  (`source = "live"`, `session_id`, `text`, `is_final`, `confidence`) when
+  `[storage] url` is configured, broadcast as a WebSocket `Transcript` event,
+  and queryable via `GET /api/v1/transcripts`.
+- Offline: `pbx-server transcribe --config config.toml --file <wav>
+  [--call-id <ref>]` decodes the recording to 16 kHz PCM, runs STT
+  `recognize_once`, persists a row with `source = "offline"` and `source_path`,
+  and prints the transcript text to stdout. When `--call-id` is omitted the WAV
+  file stem is used as call reference.
+
 ## `[security]`
 
 | Key | Default | Description |
@@ -166,7 +177,8 @@ Endpoint fields: `id`, `url`, `events` (empty or `"*"` = all), `secret`
 |---|---|---|
 | `url` | none | `sqlite://...` / `:memory:` / `*.db` or `postgres://...` |
 
-Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`.
+Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`
+and `transcripts`.
 Stored endpoints are loaded into `EndpointStore` (overriding config IDs and
 registering their AORs). CDR/CEL/recording rows are written from the core event
 bus.

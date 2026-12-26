@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info};
 
+use pbx_acd::Store;
 use pbx_media::webrtc::WebRtcSfu;
 
 use crate::auth::AuthManager;
@@ -53,6 +54,13 @@ pub enum WsEvent {
     CdrGenerated {
         call_id: String,
     },
+    Transcript {
+        call_id: String,
+        session_id: String,
+        text: String,
+        is_final: bool,
+        confidence: f32,
+    },
     Custom {
         event: String,
         data: serde_json::Value,
@@ -65,6 +73,7 @@ pub(crate) struct WsState {
     pub(crate) auth: Option<Arc<AuthManager>>,
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
+    pub(crate) store: Option<Arc<Store>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -83,6 +92,7 @@ impl WsServer {
                 auth: None,
                 webrtc: None,
                 metrics: None,
+                store: None,
                 event_tx,
             },
         }
@@ -107,6 +117,15 @@ impl WsServer {
     pub fn with_metrics(mut self, metrics: Arc<MetricsExporter>) -> Self {
         self.state.metrics = Some(metrics);
         self
+    }
+
+    pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.state.store = Some(store);
+        self
+    }
+
+    pub fn event_sender(&self) -> broadcast::Sender<WsEvent> {
+        self.state.event_tx.clone()
     }
 
     /// Start listening on the configured address in a background task.

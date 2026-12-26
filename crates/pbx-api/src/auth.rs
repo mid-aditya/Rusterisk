@@ -49,6 +49,7 @@ impl Role {
                 "agents:read",
                 "agents:write",
                 "cdrs:read",
+                "transcripts:read",
                 "webhooks:read",
                 "webhooks:write",
                 "metrics:read",
@@ -61,6 +62,7 @@ impl Role {
                 "queues:read",
                 "agents:read",
                 "cdrs:read",
+                "transcripts:read",
                 "console:access",
                 "phone:use",
             ],
@@ -69,6 +71,7 @@ impl Role {
                 "queues:read",
                 "agents:read",
                 "cdrs:read",
+                "transcripts:read",
                 "console:access",
             ],
         };

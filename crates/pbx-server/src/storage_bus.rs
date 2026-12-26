@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use pbx_acd::store::call_uuid;
 use pbx_acd::{
     CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, DisconnectCause,
-    RecordingRecord, Store,
+    RecordingRecord, Store, TranscriptRecord,
 };
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
@@ -214,6 +214,27 @@ impl StorageWriter {
                 };
                 self.store.save_recording(&recording).await?;
                 debug!(call_ref = %call_id, "persisted recording metadata");
+            }
+            Event::AiTranscript {
+                call_id,
+                session_id,
+                text,
+                is_final,
+                confidence,
+            } => {
+                let transcript = TranscriptRecord {
+                    id: Uuid::new_v4(),
+                    call_id: call_uuid(&call_id),
+                    session_id: Some(session_id),
+                    source: "live".to_string(),
+                    source_path: None,
+                    text,
+                    is_final,
+                    confidence,
+                    created_at: SystemTime::now(),
+                };
+                self.store.save_transcript(&transcript).await?;
+                debug!(call_ref = %call_id, "persisted live AI transcript");
             }
             other => {
                 debug!(?other, "core event not persisted");
@@ -470,6 +491,44 @@ mod tests {
         assert_eq!(recordings[0].format, "wav");
         assert_eq!(recordings[0].duration_secs, None);
         assert_eq!(recordings[0].call_id, call_uuid("call-persist-2"));
+    }
+
+    #[tokio::test]
+    async fn persists_live_ai_transcripts() {
+        let store = memory_store().await;
+        let mut writer = StorageWriter::new(store.clone());
+        writer
+            .handle_event(Event::AiTranscript {
+                call_id: "call-ai-store".to_string(),
+                session_id: "session-1".to_string(),
+                text: "hello world".to_string(),
+                is_final: true,
+                confidence: 0.9,
+            })
+            .await;
+        writer
+            .handle_event(Event::AiTranscript {
+                call_id: "call-ai-store".to_string(),
+                session_id: "session-1".to_string(),
+                text: "hel".to_string(),
+                is_final: false,
+                confidence: 0.4,
+            })
+            .await;
+
+        let rows = store
+            .transcripts_for_call_ref("call-ai-store")
+            .await
+            .expect("transcripts");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.source == "live"));
+        assert!(rows
+            .iter()
+            .all(|row| row.session_id.as_deref() == Some("session-1")));
+        assert!(rows
+            .iter()
+            .any(|row| row.text == "hello world" && row.is_final));
+        assert!(rows.iter().any(|row| row.text == "hel" && !row.is_final));
     }
 
     #[tokio::test]

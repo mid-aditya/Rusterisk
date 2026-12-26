@@ -22,9 +22,9 @@ configured in `AuthConfig`), or `?token=<jwt>` on `/ws`.
 | Role | Permissions |
 |---|---|
 | `admin` | `*` |
-| `supervisor` | calls/queues/agents read+write, cdrs:read, webhooks read+write, metrics:read, console:access, phone:use |
-| `agent` | calls read+write, queues:read, agents:read, cdrs:read, console:access, phone:use |
-| `viewer` | calls/queues/agents/cdrs read, console:access |
+| `supervisor` | calls/queues/agents read+write, cdrs:read, transcripts:read, webhooks read+write, metrics:read, console:access, phone:use |
+| `agent` | calls read+write, queues:read, agents:read, cdrs:read, transcripts:read, console:access, phone:use |
+| `viewer` | calls/queues/agents/cdrs/transcripts read, console:access |
 
 Missing/invalid credentials return `401`; insufficient permission returns
 `403` with `{"error":"forbidden","permission":"..."}`.
@@ -42,6 +42,7 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | GET | `/api/v1/queues` | `queues:read` | Placeholder list |
 | GET | `/api/v1/agents` | `agents:read` | Placeholder list |
 | GET | `/api/v1/cdrs`, `/api/v1/cel` | `cdrs:read` | Placeholder lists |
+| GET | `/api/v1/transcripts` | `transcripts:read` | Stored live+offline transcripts; query `call_id` (call ref or UUID), `final_only=true`, `limit` (1-500) |
 | GET/PUT | `/api/v1/config` | `config:read` / `config:write` | Placeholder |
 | GET/POST | `/api/v1/webhooks` | `webhooks:read` / `webhooks:write` | Placeholder |
 | GET | `/metrics` | `metrics:read` | Prometheus text exposition |
@@ -67,6 +68,31 @@ the response echoes `id` when supplied:
 Response shape: `{"id":"1","ok":true,"call_id":"...","result":{...}}` or
 `{"id":"1","ok":false,"error":"..."}`. Server-pushed events use
 `{"type":"CallStateChanged",...}`.
+
+Live AI transcripts are pushed to every WebSocket client as:
+
+```json
+{"type":"Transcript","call_id":"call-1","session_id":"...","text":"...","is_final":true,"confidence":0.9}
+```
+
+`GET /api/v1/transcripts` returns stored rows (newest first unless `call_id` is
+given):
+
+```json
+{
+  "storage_enabled": true,
+  "transcripts": [
+    {
+      "id": "...", "call_id": "...", "session_id": "..." ,
+      "source": "live", "source_path": null, "text": "...",
+      "is_final": true, "confidence": 0.9, "created_at": 1760000000
+    }
+  ]
+}
+```
+
+Rows from offline WAV transcription have `source = "offline"` and
+`source_path` set to the recording path.
 
 ## WebRTC phone signaling
 

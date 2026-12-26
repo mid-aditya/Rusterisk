@@ -1,11 +1,12 @@
 //! Embedded web console, JWT login, RBAC middleware and WebRTC signaling.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Router};
+use pbx_acd::{call_uuid, TranscriptRecord};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -29,6 +30,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/agents", get(list_agents))
         .route("/api/v1/cdrs", get(list_cdrs))
         .route("/api/v1/cel", get(list_cel))
+        .route("/api/v1/transcripts", get(list_transcripts))
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -106,6 +108,13 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     if path.starts_with("/api/v1/cdrs") || path.starts_with("/api/v1/cel") {
         return Some("cdrs:read");
     }
+    if path.starts_with("/api/v1/transcripts") {
+        return Some(if write {
+            "transcripts:write"
+        } else {
+            "transcripts:read"
+        });
+    }
     if path.starts_with("/api/v1/webhooks") {
         return Some(if write {
             "webhooks:write"
@@ -166,6 +175,7 @@ fn metric_path(path: &str) -> &'static str {
         _ if path.starts_with("/api/v1/agents") => "/api/v1/agents",
         _ if path.starts_with("/api/v1/cdrs") => "/api/v1/cdrs",
         _ if path.starts_with("/api/v1/cel") => "/api/v1/cel",
+        _ if path.starts_with("/api/v1/transcripts") => "/api/v1/transcripts",
         _ if path.starts_with("/api/v1/config") => "/api/v1/config",
         _ if path.starts_with("/api/v1/webhooks") => "/api/v1/webhooks",
         _ => "other",
@@ -382,6 +392,64 @@ async fn list_cel() -> impl IntoResponse {
     Json(json!({ "cel": [] }))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct TranscriptQuery {
+    call_id: Option<String>,
+    #[serde(default)]
+    final_only: Option<bool>,
+    limit: Option<usize>,
+}
+
+fn transcript_json(row: &TranscriptRecord) -> Value {
+    let created_at = row
+        .created_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    json!({
+        "id": row.id.to_string(),
+        "call_id": row.call_id.to_string(),
+        "session_id": row.session_id,
+        "source": row.source,
+        "source_path": row.source_path,
+        "text": row.text,
+        "is_final": row.is_final,
+        "confidence": row.confidence,
+        "created_at": created_at,
+    })
+}
+
+async fn list_transcripts(
+    State(state): State<WsState>,
+    Query(query): Query<TranscriptQuery>,
+) -> Response {
+    let Some(store) = state.store.as_ref() else {
+        return Json(json!({ "transcripts": [], "storage_enabled": false })).into_response();
+    };
+    let result = if let Some(call_ref) = query.call_id.as_deref() {
+        let call_id = Uuid::parse_str(call_ref).unwrap_or_else(|_| call_uuid(call_ref));
+        store.transcripts_for_call(&call_id).await
+    } else {
+        store.recent_transcripts(query.limit.unwrap_or(100)).await
+    };
+    match result {
+        Ok(rows) => {
+            let final_only = query.final_only.unwrap_or(false);
+            let transcripts: Vec<Value> = rows
+                .into_iter()
+                .filter(|row| !final_only || row.is_final)
+                .map(|row| transcript_json(&row))
+                .collect();
+            Json(json!({ "transcripts": transcripts, "storage_enabled": true })).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_config() -> impl IntoResponse {
     Json(json!({ "config": {} }))
 }
@@ -432,6 +500,10 @@ mod tests {
         assert_eq!(
             required_permission(&Method::GET, "/api/v1/cel"),
             Some("cdrs:read")
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/transcripts"),
+            Some("transcripts:read")
         );
         assert_eq!(
             required_permission(&Method::POST, "/api/v1/webrtc/offer"),

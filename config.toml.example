@@ -40,9 +40,10 @@ advertise_ip = "127.0.0.1"
 
 [ai]
 # Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
-# caller audio tap into STT, barge-in (caller speech stops TTS), and server-side
-# transfer via AI(transfer=<registered AOR>, transfer_on=<keyword>). Providers are
-# currently deterministic stubs (mock transcript / synthetic 440 Hz tone).
+# caller audio tap into STT, barge-in (caller speech stops TTS), server-side
+# transfer via AI(transfer=<registered AOR>, transfer_on=<keyword>), and live
+# transcript persistence. Offline transcription uses `pbx-server transcribe`.
+# Providers are currently deterministic stubs (mock transcript / synthetic tone).
 # enabled = false
 # stt_provider = "local" # local | whisper | google | aws | azure | deepgram | assemblyai | custom
 # stt_api_key = ""
@@ -147,7 +148,7 @@ advertise_ip = "127.0.0.1"
 # enabled = true
 
 [storage]
-# Optional SQLite or PostgreSQL persistence for endpoints, CDR, CEL and recording metadata.
+# Optional SQLite or PostgreSQL persistence for endpoints, CDR, CEL, recording metadata and transcripts.
 # Endpoints stored in the database are loaded into EndpointStore at startup (existing IDs
 # override config entries, and their AORs are registered). CDR/CEL/recording rows are written
 # from the core event bus while the server runs.

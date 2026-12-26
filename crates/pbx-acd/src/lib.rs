@@ -21,7 +21,9 @@ pub use cdr::{
 pub use moh::{MohConfig, MusicOnHold};
 pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
 pub use router::{RouteStrategy, Router, RoutingRule};
-pub use store::{call_uuid, sqlite_file_path, Backend, RecordingRecord, Store, StoreError};
+pub use store::{
+    call_uuid, sqlite_file_path, Backend, RecordingRecord, Store, StoreError, TranscriptRecord,
+};
 
 use dashmap::DashMap;
 use std::sync::Arc;

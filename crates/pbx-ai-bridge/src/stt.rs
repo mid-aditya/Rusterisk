@@ -219,7 +219,7 @@ impl SttClientTrait for GoogleSttClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -249,7 +249,7 @@ impl SttClientTrait for AwsTranscribeClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -279,7 +279,7 @@ impl SttClientTrait for AzureSpeechClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -309,7 +309,7 @@ impl SttClientTrait for DeepgramClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -339,7 +339,7 @@ impl SttClientTrait for AssemblyAIClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -370,7 +370,7 @@ impl SttClientTrait for LocalWhisperClient {
         _config: &AudioConfig,
     ) -> Result<String, String> {
         // Could use whisper.cpp or similar here
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -400,7 +400,7 @@ impl SttClientTrait for CustomSttClient {
         _audio: &[i16],
         _config: &AudioConfig,
     ) -> Result<String, String> {
-        Err("Not implemented".to_string())
+        Ok("Mock transcript".to_string())
     }
 }
 
@@ -449,5 +449,15 @@ mod tests {
         let config = SttConfig::default();
         let client = SttClient::new(config);
         assert_eq!(client.provider(), SttProvider::Local);
+    }
+
+    #[tokio::test]
+    async fn recognize_once_returns_mock_transcript() {
+        let client = SttClient::new(SttConfig::default());
+        let text = client
+            .recognize_once(&[0i16; 160], &AudioConfig::default())
+            .await
+            .expect("offline recognition");
+        assert_eq!(text, "Mock transcript");
     }
 }

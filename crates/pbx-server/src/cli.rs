@@ -6,6 +6,7 @@ Usage:
   pbx-server [--help | -h] [--version | -V]
   pbx-server backup --out <dir> [--config <path>]
   pbx-server restore --from <dir> [--config <path>]
+  pbx-server transcribe --file <wav> [--call-id <ref>] [--config <path>]
 
 Environment:
   RUSTERISK_CONFIG   Path to config.toml (default: ./config.toml)
@@ -24,6 +25,11 @@ pub enum Command {
         config: Option<String>,
         from: String,
     },
+    Transcribe {
+        config: Option<String>,
+        file: String,
+        call_id: Option<String>,
+    },
 }
 
 pub fn parse_args<I>(args: I) -> Result<Command, String>
@@ -37,6 +43,7 @@ where
     match first.as_str() {
         "backup" => parse_backup(&args[1..]),
         "restore" => parse_restore(&args[1..]),
+        "transcribe" => parse_transcribe(&args[1..]),
         _ => parse_flags(&args),
     }
 }
@@ -98,6 +105,34 @@ fn parse_restore(args: &[String]) -> Result<Command, String> {
     }
     let from = from.ok_or_else(|| "restore requires --from <dir>".to_string())?;
     Ok(Command::Restore { config, from })
+}
+
+fn parse_transcribe(args: &[String]) -> Result<Command, String> {
+    let mut config = None;
+    let mut file = None;
+    let mut call_id = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" | "-c" => {
+                config = Some(next_value(args, &mut index, "--config")?);
+            }
+            "--file" | "-f" => {
+                file = Some(next_value(args, &mut index, "--file")?);
+            }
+            "--call-id" => {
+                call_id = Some(next_value(args, &mut index, "--call-id")?);
+            }
+            other => return Err(format!("unknown transcribe argument: {other}")),
+        }
+        index += 1;
+    }
+    let file = file.ok_or_else(|| "transcribe requires --file <wav>".to_string())?;
+    Ok(Command::Transcribe {
+        config,
+        file,
+        call_id,
+    })
 }
 
 fn next_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
@@ -179,6 +214,23 @@ mod tests {
         assert!(parse_args(args(&["backup", "--out"]))
             .expect_err("missing value")
             .contains("--out"));
+        assert_eq!(
+            parse_args(args(&[
+                "transcribe",
+                "--file",
+                "recordings/call.wav",
+                "--call-id",
+                "call-1"
+            ])),
+            Ok(Command::Transcribe {
+                config: None,
+                file: "recordings/call.wav".to_string(),
+                call_id: Some("call-1".to_string()),
+            })
+        );
+        assert!(parse_args(args(&["transcribe"]))
+            .expect_err("missing --file")
+            .contains("--file"));
     }
 
     #[test]
@@ -188,5 +240,6 @@ mod tests {
         assert!(line.contains(env!("CARGO_PKG_VERSION")));
         assert!(HELP.contains("RUSTERISK_CONFIG"));
         assert!(HELP.contains("backup --out"));
+        assert!(HELP.contains("transcribe --file"));
     }
 }

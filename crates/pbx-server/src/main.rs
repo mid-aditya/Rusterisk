@@ -34,7 +34,9 @@ mod config;
 mod logging;
 mod observability;
 mod storage_bus;
+mod transcribe;
 mod webhook_bus;
+mod ws_bus;
 
 use storage_bus::{load_endpoints, spawn_storage_pump, StorageWriter};
 use webhook_bus::{spawn_event_pump, WebhookDispatcher};
@@ -65,6 +67,14 @@ fn main() -> Result<(), BoxError> {
         cli::Command::Restore { config, from } => {
             let runtime = tokio::runtime::Runtime::new()?;
             return runtime.block_on(run_restore(config.as_deref(), &from));
+        }
+        cli::Command::Transcribe {
+            config,
+            file,
+            call_id,
+        } => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            return runtime.block_on(run_transcribe(config.as_deref(), &file, call_id.as_deref()));
         }
         cli::Command::Run => {}
     }
@@ -109,6 +119,27 @@ async fn run_restore(config_arg: Option<&str>, from: &str) -> Result<(), BoxErro
         "Restore complete from {} (database={}, recordings={}, files={})",
         from, summary.database, summary.recordings, summary.files
     );
+    Ok(())
+}
+
+async fn run_transcribe(
+    config_arg: Option<&str>,
+    file: &str,
+    call_id: Option<&str>,
+) -> Result<(), BoxError> {
+    let (_config_path, config) = load_cli_config(config_arg)?;
+    let result = transcribe::transcribe_file(&config, std::path::Path::new(file), call_id).await?;
+    println!("{}", result.text);
+    if result.persisted {
+        eprintln!(
+            "persisted transcript {} for call {}",
+            result
+                .transcript_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            result.call_id
+        );
+    }
     Ok(())
 }
 
@@ -360,7 +391,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         None => None,
     };
-    let mut handler_builder = SipHandler::new(registry, local, media_bind_ip, advertise_ip)
+    let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
         .with_accounts(accounts)
         .with_security(security)
         .with_dialplan_options(DialplanOptions {
@@ -482,6 +513,10 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         if let Some(metrics) = metrics_exporter.clone() {
             ws = ws.with_metrics(metrics);
         }
+        if let Some(store) = store.as_ref() {
+            ws = ws.with_store(store.clone());
+        }
+        ws_bus::spawn_ws_event_pump(ws.event_sender(), registry.subscribe());
         info!(
             bind = %config.ws.bind_addr,
             console = true,

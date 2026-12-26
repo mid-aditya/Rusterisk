@@ -159,7 +159,12 @@ bridges the caller's media to it.
 
 - Console: open `http://localhost:8081/`, sign in with `admin` /
   `change-this-password`. The WebRTC phone panel can negotiate an audio session
-  with the SFU; the WebSocket panel can send call-control JSON.
+  with the SFU; the WebSocket panel can send call-control JSON and receives
+  live `Transcript` events from AI calls.
+- Transcripts: live segments are stored in the `transcripts` table and exposed
+  at `GET /api/v1/transcripts?call_id=<call ref>`. Offline transcription of a
+  recording runs via `pbx-server transcribe --file <wav>` (see
+  [operations.md](operations.md)).
 - Metrics: open `http://localhost:9090/metrics` (or `GET /metrics` on the
   console with an admin token). Look for `rusterisk_calls_total` and
   `rusterisk_calls_active`.

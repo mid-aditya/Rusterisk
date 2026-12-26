@@ -73,6 +73,22 @@ Expand-Archive -Path backups\recordings.zip -DestinationPath . -Force
 Verify after restore: start the server, check `/health` and `/ready`, confirm
 registered endpoints and recent CDRs in the database, and place a test call.
 
+## Offline transcription
+
+Transcribe a recorded WAV after the call:
+
+```powershell
+.\pbx-server.exe transcribe --config config.toml --file recordings\call.wav --call-id call-123
+```
+
+The text is printed to stdout; when `[storage] url` is configured a
+`transcripts` row is stored with `source = "offline"`, `source_path` and
+`is_final = true`. Query stored live and offline rows with
+`GET /api/v1/transcripts?call_id=call-123` (permission `transcripts:read`).
+With the current stub STT provider the returned text is `Mock transcript`; the
+audio pipeline (WAV decode → mono 8 kHz → resample 16 kHz → `recognize_once`)
+is real and ready for a real provider.
+
 ## Upgrade
 
 1. Take a backup (above).
