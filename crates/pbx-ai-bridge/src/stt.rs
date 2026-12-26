@@ -28,6 +28,21 @@ pub enum SttProvider {
     Custom,
 }
 
+impl SttProvider {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "google" => Some(SttProvider::Google),
+            "aws" | "transcribe" => Some(SttProvider::AWS),
+            "azure" => Some(SttProvider::Azure),
+            "deepgram" => Some(SttProvider::Deepgram),
+            "assemblyai" | "assembly_ai" | "assembly-ai" => Some(SttProvider::AssemblyAI),
+            "local" | "whisper" | "vosk" => Some(SttProvider::Local),
+            "custom" => Some(SttProvider::Custom),
+            _ => None,
+        }
+    }
+}
+
 /// STT configuration
 #[derive(Debug, Clone)]
 pub struct SttConfig {
@@ -100,6 +115,10 @@ impl SttStream {
         self.audio_tx
             .send(frame)
             .map_err(|_| "STT stream closed".to_string())
+    }
+
+    pub fn sender(&self) -> mpsc::UnboundedSender<AudioFrame> {
+        self.audio_tx.clone()
     }
 
     pub async fn next(&mut self) -> Option<Result<SttEvent, String>> {

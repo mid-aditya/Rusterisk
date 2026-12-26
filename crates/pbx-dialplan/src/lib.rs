@@ -143,6 +143,9 @@ pub enum Priority {
     /// Queue: `exten => pattern,n,Queue(queuename)`
     Queue(String),
 
+    /// AI voice agent: `exten => pattern,n,AI(say=Hello,listen=on,language=en-US,voice=...)`
+    Ai(AiArgs),
+
     /// Other applications (passthrough)
     Other(String),
 }
@@ -202,6 +205,67 @@ pub struct DialArgs {
     pub options: Option<String>,
 }
 
+/// Arguments for the `AI(...)` dialplan application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiArgs {
+    pub greeting: Option<String>,
+    pub listen: bool,
+    pub language: Option<String>,
+    pub voice: Option<String>,
+}
+
+impl Default for AiArgs {
+    fn default() -> Self {
+        Self {
+            greeting: None,
+            listen: true,
+            language: None,
+            voice: None,
+        }
+    }
+}
+
+fn parse_ai_args(args: &[String]) -> AiArgs {
+    let mut parsed = AiArgs::default();
+    for arg in args {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = arg.split_once('=') {
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "say" | "greeting" => {
+                    if !value.is_empty() {
+                        parsed.greeting = Some(value.to_string());
+                    }
+                }
+                "listen" => {
+                    parsed.listen = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "on" | "true" | "yes" | "1"
+                    );
+                }
+                "language" | "lang" => {
+                    if !value.is_empty() {
+                        parsed.language = Some(value.to_string());
+                    }
+                }
+                "voice" => {
+                    if !value.is_empty() {
+                        parsed.voice = Some(value.to_string());
+                    }
+                }
+                _ if parsed.greeting.is_none() => parsed.greeting = Some(arg.to_string()),
+                _ => {}
+            }
+        } else if parsed.greeting.is_none() {
+            parsed.greeting = Some(arg.to_string());
+        }
+    }
+    parsed
+}
+
 /// Action produced by executing a dialplan extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialplanAction {
@@ -227,6 +291,12 @@ pub enum DialplanAction {
     },
     Voicemail {
         mailbox: String,
+    },
+    Ai {
+        greeting: Option<String>,
+        listen: bool,
+        language: Option<String>,
+        voice: Option<String>,
     },
 }
 
@@ -769,6 +839,7 @@ impl Parser {
             "BACKGROUND" => Priority::Background(args.join(",")),
             "VOICEMAIL" => Priority::Voicemail(args.join(",")),
             "QUEUE" => Priority::Queue(args.join(",")),
+            "AI" | "VOICEAI" => Priority::Ai(parse_ai_args(&args)),
             _ => Priority::App(AppCall { name, args }),
         }
     }
@@ -1408,6 +1479,21 @@ impl DialplanEngine {
                 actions.push(DialplanAction::Queue { queue });
                 Ok(ExecutionResult::Continue)
             }
+            Priority::Ai(args) => {
+                let substitution = |value: &Option<String>| {
+                    value
+                        .as_ref()
+                        .map(|value| self.substitute(value, context, exten))
+                        .filter(|value| !value.is_empty())
+                };
+                actions.push(DialplanAction::Ai {
+                    greeting: substitution(&args.greeting),
+                    listen: args.listen,
+                    language: substitution(&args.language),
+                    voice: substitution(&args.voice),
+                });
+                Ok(ExecutionResult::Continue)
+            }
             Priority::Other(s) => {
                 tracing::debug!(action = %s, "Other action");
                 Ok(ExecutionResult::Continue)
@@ -1795,6 +1881,56 @@ exten => 300,1,Hangup(17)
         assert_eq!(
             flow.actions,
             vec![DialplanAction::Hangup { cause: Some(17) }]
+        );
+    }
+
+    #[test]
+    fn ai_application_parses_and_executes_into_action() {
+        let dialplan = parse(
+            r#"
+[internal]
+exten => 900,1,AI(say=Hello ${CALLERID(num)}, listen=on, language=id-ID, voice=alloy)
+exten => 901,1,AI(Welcome)
+exten => 902,1,AI(listen=off)
+"#,
+        );
+        let mut engine = DialplanEngine::new(dialplan.clone());
+        engine.set_variable("CALLERID(num)", "alice");
+        let flow = engine.run("internal", "900").unwrap();
+        assert_eq!(
+            flow.actions,
+            vec![DialplanAction::Ai {
+                greeting: Some("Hello alice".to_string()),
+                listen: true,
+                language: Some("id-ID".to_string()),
+                voice: Some("alloy".to_string()),
+            }]
+        );
+
+        let flow = DialplanEngine::new(dialplan.clone())
+            .run("internal", "901")
+            .unwrap();
+        assert_eq!(
+            flow.actions,
+            vec![DialplanAction::Ai {
+                greeting: Some("Welcome".to_string()),
+                listen: true,
+                language: None,
+                voice: None,
+            }]
+        );
+
+        let flow = DialplanEngine::new(dialplan)
+            .run("internal", "902")
+            .unwrap();
+        assert_eq!(
+            flow.actions,
+            vec![DialplanAction::Ai {
+                greeting: None,
+                listen: false,
+                language: None,
+                voice: None,
+            }]
         );
     }
 

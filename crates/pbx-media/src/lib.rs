@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub mod codec;
@@ -20,7 +20,7 @@ pub mod stun;
 pub mod turn;
 pub mod webrtc;
 
-use codec::{CodecError, PayloadCodec, PcmEncoder, Resampler, RtpTranscoder};
+use codec::{CodecError, PayloadCodec, PcmDecoder, PcmEncoder, Resampler, RtpTranscoder};
 use dtmf::{duration_units, DtmfDigit, TelephoneEvent};
 use jitter::{JitterBuffer, JitterConfig, JitterEvent};
 use playback::PlaybackSource;
@@ -58,6 +58,38 @@ struct RelayStream {
     caller_playout: Mutex<Option<JoinHandle<()>>>,
     callee_playout: Mutex<Option<JoinHandle<()>>>,
     recording: Arc<Mutex<Option<RecordingSlot>>>,
+    caller_tap: Arc<Mutex<Option<AudioTap>>>,
+    callee_tap: Arc<Mutex<Option<AudioTap>>>,
+}
+
+struct AudioTap {
+    payload_type: u8,
+    decoder: PcmDecoder,
+    tx: mpsc::UnboundedSender<Vec<i16>>,
+}
+
+impl AudioTap {
+    fn new(payload: PayloadCodec, tx: mpsc::UnboundedSender<Vec<i16>>) -> Option<Self> {
+        let decoder = PcmDecoder::new(payload.codec).ok()?;
+        Some(Self {
+            payload_type: payload.payload_type,
+            decoder,
+            tx,
+        })
+    }
+
+    fn push(&mut self, packet: &[u8]) {
+        if packet.len() < 12 || packet[1] & 0x7F != self.payload_type {
+            return;
+        }
+        let Ok(payload) = crate::codec::rtp_payload(packet) else {
+            return;
+        };
+        let Ok(pcm) = self.decoder.decode_8k(payload) else {
+            return;
+        };
+        let _ = self.tx.send(pcm);
+    }
 }
 
 pub struct RtpRelay {
@@ -128,6 +160,8 @@ impl RtpRelay {
             let caller_jitter = Arc::new(Mutex::new(None));
             let callee_jitter = Arc::new(Mutex::new(None));
             let recording = Arc::new(Mutex::new(None));
+            let caller_tap = Arc::new(Mutex::new(None));
+            let callee_tap = Arc::new(Mutex::new(None));
 
             let caller_task = relay(
                 caller_socket.clone(),
@@ -140,6 +174,7 @@ impl RtpRelay {
                 caller_transcoder.clone(),
                 caller_jitter.clone(),
                 recording.clone(),
+                caller_tap.clone(),
                 Direction::Caller,
             );
             let callee_task = relay(
@@ -153,6 +188,7 @@ impl RtpRelay {
                 callee_transcoder.clone(),
                 callee_jitter.clone(),
                 recording.clone(),
+                callee_tap.clone(),
                 Direction::Callee,
             );
 
@@ -180,6 +216,8 @@ impl RtpRelay {
                 caller_playout: Mutex::new(None),
                 callee_playout: Mutex::new(None),
                 recording,
+                caller_tap,
+                callee_tap,
             });
         }
         Ok(Self { streams })
@@ -588,6 +626,35 @@ impl RtpRelay {
         self.record_at(0, path, mode, caller, callee)
     }
 
+    /// Tap decoded 8 kHz PCM from one direction of a stream (for STT/AI).
+    pub fn tap_at(
+        &self,
+        index: usize,
+        direction: Direction,
+        payload: PayloadCodec,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<i16>>> {
+        let stream = self.streams.get(index)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tap = AudioTap::new(payload, tx)?;
+        let slot = match direction {
+            Direction::Caller => &stream.caller_tap,
+            Direction::Callee => &stream.callee_tap,
+        };
+        *slot.lock().expect("tap lock") = Some(tap);
+        Some(rx)
+    }
+
+    pub fn clear_tap_at(&self, index: usize, direction: Direction) {
+        let Some(stream) = self.streams.get(index) else {
+            return;
+        };
+        let slot = match direction {
+            Direction::Caller => &stream.caller_tap,
+            Direction::Callee => &stream.callee_tap,
+        };
+        *slot.lock().expect("tap lock") = None;
+    }
+
     pub fn caller_crypto_at(&self, index: usize) -> Option<CryptoAttribute> {
         self.streams
             .get(index)?
@@ -706,6 +773,7 @@ fn relay(
     transcoder: Arc<Mutex<Option<RtpTranscoder>>>,
     jitter: Arc<Mutex<Option<JitterBuffer>>>,
     recording: Arc<Mutex<Option<RecordingSlot>>>,
+    tap: Arc<Mutex<Option<AudioTap>>>,
     direction: Direction,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -760,6 +828,12 @@ fn relay(
                     if let Err(error) = slot.push(direction, &decrypted) {
                         tracing::debug!(error = %error, "recording push failed");
                     }
+                }
+            }
+            if !rtcp && looks_like_rtp(&decrypted) {
+                let mut guard = tap.lock().expect("tap lock");
+                if let Some(active) = guard.as_mut() {
+                    active.push(&decrypted);
                 }
             }
             if !rtcp && looks_like_rtp(&decrypted) {
@@ -1126,6 +1200,51 @@ mod tests {
             .expect("caller video timeout")
             .expect("caller video recv");
         assert_eq!(&buffer[..len], b"video-back");
+    }
+
+    #[tokio::test]
+    async fn caller_audio_tap_decodes_pcmu_to_8k_pcm() {
+        use crate::codec::{mulaw_encode, Codec, PayloadCodec};
+        use crate::recording::Direction;
+
+        let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("caller socket");
+        let callee = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("callee socket");
+        let relay = RtpRelay::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("relay");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        relay.set_peer(true, caller.local_addr().expect("caller addr"));
+        relay.set_peer(false, callee.local_addr().expect("callee addr"));
+        let mut tap = relay
+            .tap_at(0, Direction::Caller, PayloadCodec::new(Codec::Pcmu, 0))
+            .expect("tap");
+
+        let mut packet = vec![
+            0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xa0, 0x11, 0x22, 0x33, 0x44,
+        ];
+        packet.extend((0..160).map(|_| mulaw_encode(1_000)));
+        caller
+            .send_to(&packet, relay.caller_addr(ip).expect("caller relay addr"))
+            .await
+            .expect("send caller RTP");
+
+        let pcm = timeout(Duration::from_secs(1), tap.recv())
+            .await
+            .expect("tap timeout")
+            .expect("tap pcm");
+        assert_eq!(pcm.len(), 160);
+        assert!(pcm.iter().all(|&sample| (sample - 1_000).abs() < 300));
+
+        let mut buffer = [0u8; 512];
+        let (len, _) = timeout(Duration::from_secs(1), callee.recv_from(&mut buffer))
+            .await
+            .expect("forward timeout")
+            .expect("forward recv");
+        assert_eq!(&buffer[..len], &packet[..]);
     }
 
     #[tokio::test]

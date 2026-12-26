@@ -64,6 +64,10 @@ impl AiBridge {
     }
 
     /// Get a session by ID
+    pub fn default_config(&self) -> &SessionConfig {
+        &self.default_config
+    }
+
     pub fn get_session(&self, id: &SessionId) -> Option<Arc<AiBridgeSession>> {
         self.sessions.get(id).map(|s| s.clone())
     }
@@ -123,11 +127,96 @@ pub enum AiBridgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn test_session_id() {
         let id1 = SessionId::new();
         let id2 = SessionId::new();
         assert_ne!(id1, id2);
+    }
+
+    #[tokio::test]
+    async fn push_audio_reaches_stt_and_emits_transcript() {
+        let bridge = AiBridge::new(
+            SttClient::new(SttConfig::default()),
+            TtsClient::new(TtsConfig::default()),
+            SessionConfig::default(),
+        );
+        let session_id = bridge
+            .create_session(Uuid::now_v7(), None)
+            .await
+            .expect("session");
+        let session = bridge.get_session(&session_id).expect("session handle");
+        let mut events = session.subscribe();
+        session
+            .push_audio(&[5_000i16; 160])
+            .await
+            .expect("push audio");
+
+        let transcript = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::Transcript { text, is_final, .. }) if is_final => {
+                        return text;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return String::new(),
+                }
+            }
+        })
+        .await
+        .expect("transcript event");
+        assert_eq!(transcript, "Mock transcript");
+        assert_eq!(
+            bridge.get_transcript(&session_id).await.as_deref(),
+            Some("Mock transcript")
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_emits_non_silent_tts_audio() {
+        let bridge = AiBridge::new(
+            SttClient::new(SttConfig::default()),
+            TtsClient::new(TtsConfig::default()),
+            SessionConfig::default(),
+        );
+        let session_id = bridge
+            .create_session(Uuid::now_v7(), None)
+            .await
+            .expect("session");
+        let session = bridge.get_session(&session_id).expect("session handle");
+        let mut events = session.subscribe();
+        session.speak("Hello").await.expect("speak");
+
+        let audio = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::TtsAudio { audio, .. }) => return audio,
+                    Ok(_) => continue,
+                    Err(_) => panic!("session event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("tts audio event");
+        assert!(!audio.data.is_empty());
+        assert!(
+            audio.data.iter().any(|&byte| byte != 0),
+            "synthetic TTS tone must not be silent"
+        );
+    }
+
+    #[test]
+    fn provider_names_parse_from_config() {
+        assert_eq!(SttProvider::parse("custom"), Some(SttProvider::Custom));
+        assert_eq!(SttProvider::parse("WHISPER"), Some(SttProvider::Local));
+        assert_eq!(SttProvider::parse("nope"), None);
+        assert_eq!(TtsProvider::parse("piper"), Some(TtsProvider::Piper));
+        assert_eq!(
+            TtsProvider::parse("elevenlabs"),
+            Some(TtsProvider::ElevenLabs)
+        );
+        assert_eq!(TtsProvider::parse("nope"), None);
     }
 }

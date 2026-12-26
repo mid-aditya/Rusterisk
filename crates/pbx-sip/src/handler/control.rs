@@ -322,6 +322,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: None,
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );

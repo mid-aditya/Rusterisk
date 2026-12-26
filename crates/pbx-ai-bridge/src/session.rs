@@ -4,7 +4,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -117,7 +117,8 @@ pub struct AiBridgeSession {
     stt_client: Arc<SttClient>,
     tts_client: Arc<TtsClient>,
     converter: Mutex<PcmConverter>,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    event_tx: broadcast::Sender<SessionEvent>,
+    stt_audio_tx: Mutex<Option<mpsc::UnboundedSender<AudioFrame>>>,
     transcript_buffer: Arc<Mutex<String>>,
     final_transcript: Arc<Mutex<String>>,
     is_active: Arc<std::sync::atomic::AtomicBool>,
@@ -134,7 +135,7 @@ impl AiBridgeSession {
         stt_client: Arc<SttClient>,
         tts_client: Arc<TtsClient>,
     ) -> Result<Self, crate::AiBridgeError> {
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (event_tx, _) = broadcast::channel(128);
         let converter = Mutex::new(PcmConverter::new(config.audio.clone()));
         let vad = Mutex::new(crate::audio::Vad::new(
             100.0,
@@ -149,6 +150,7 @@ impl AiBridgeSession {
             tts_client,
             converter,
             event_tx,
+            stt_audio_tx: Mutex::new(None),
             transcript_buffer: Arc::new(Mutex::new(String::new())),
             final_transcript: Arc::new(Mutex::new(String::new())),
             is_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -190,6 +192,11 @@ impl AiBridgeSession {
         self.is_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Subscribe to session events (transcripts, TTS audio, errors).
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.event_tx.subscribe()
+    }
+
     /// Push audio from call to STT
     pub async fn push_audio(&self, audio: &[i16]) -> Result<(), crate::AiBridgeError> {
         if !self.is_active() {
@@ -220,11 +227,13 @@ impl AiBridgeSession {
 
             let frame = AudioFrame::new(Bytes::from(audio_bytes), self.config.audio.stt_format);
 
-            // Emit event
             let _ = self.event_tx.send(SessionEvent::AudioReceived {
                 session_id: self.id,
-                frame,
+                frame: frame.clone(),
             });
+            if let Some(sender) = self.stt_audio_tx.lock().await.as_ref() {
+                let _ = sender.send(frame);
+            }
         }
 
         Ok(())
@@ -284,28 +293,20 @@ impl AiBridgeSession {
 
     /// Start STT streaming
     async fn start_stt(&self) -> Result<(), crate::AiBridgeError> {
+        let mut stream = self
+            .stt_client
+            .start_stream(&self.config.audio)
+            .await
+            .map_err(crate::AiBridgeError::Stt)?;
+        *self.stt_audio_tx.lock().await = Some(stream.sender());
+
         let session_id = self.id;
         let transcript_buffer = self.transcript_buffer.clone();
         let final_transcript = self.final_transcript.clone();
         let event_tx = self.event_tx.clone();
         let is_active = self.is_active.clone();
-        let stt_client = self.stt_client.clone();
-        let config = self.config.clone();
 
-        // Start STT streaming in background
         tokio::spawn(async move {
-            let mut stream = match stt_client.start_stream(&config.audio).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(session_id = %session_id, error = %e, "Failed to start STT stream");
-                    let _ = event_tx.send(SessionEvent::Error {
-                        session_id,
-                        error: format!("STT stream failed: {}", e),
-                    });
-                    return;
-                }
-            };
-
             while is_active.load(std::sync::atomic::Ordering::Relaxed) {
                 match stream.next().await {
                     Some(Ok(SttEvent::Transcript {
@@ -407,6 +408,7 @@ impl AiBridgeSession {
             });
 
             // Stop STT stream
+            *self.stt_audio_tx.lock().await = None;
             if self.config.stt_enabled {
                 let _ = self.stt_client.stop_stream().await;
             }

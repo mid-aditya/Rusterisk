@@ -52,6 +52,29 @@ pbx-server restore --from <dir> [--config <path>]
 The console also exposes `/metrics` (RBAC permission `metrics:read`) when a
 metrics exporter is configured.
 
+## `[ai]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Build `AiBridge` and expose the `AI(...)` dialplan application |
+| `stt_provider` | `local` | `local`/`whisper`/`vosk`, `google`, `aws`, `azure`, `deepgram`, `assemblyai`, `custom` |
+| `stt_api_key` / `stt_endpoint` / `stt_model` | none | Provider credentials/endpoint/model |
+| `tts_provider` | `local` | `local`, `piper`, `coqui`, `google`, `aws`, `azure`, `elevenlabs`, `custom` |
+| `tts_api_key` / `tts_endpoint` / `tts_voice` | none | Provider credentials/endpoint/voice |
+| `language` | `en-US` | STT/TTS language |
+| `greeting` | none | Default greeting when `AI(...)` has no `say=` |
+| `listen` | `true` | Tap caller RTP audio into STT when the dialplan allows it |
+| `vad_enabled` | `true` | Forward only speech-like frames to STT |
+
+Dialplan application: `AI(say=Hello, listen=on, language=en-US, voice=alloy)`.
+The caller is answered locally, the greeting is synthesized and played through
+the RTP relay, caller audio is decoded to 8 kHz PCM and streamed to STT, and
+transcripts are published as `Event::AiTranscript` (`ai_transcript` webhooks +
+`rusterisk_ai_transcripts_total`). `AI(Welcome)` treats `Welcome` as the
+greeting; `listen=off` disables the audio tap. Providers are currently
+deterministic stubs (mock transcript and synthetic tone) until real engines are
+implemented.
+
 ## `[security]`
 
 | Key | Default | Description |

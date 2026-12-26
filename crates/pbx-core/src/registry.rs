@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 
@@ -24,10 +26,11 @@ fn contact_identity(contact: &str) -> String {
 /// Backed by `DashMap` (lock-free reads) for the endpoint table and a
 /// `tokio::sync::broadcast` channel for the event bus, so no `Mutex`/`RwLock`
 /// is ever held across an `.await`.
+#[derive(Clone)]
 pub struct Registry {
-    endpoints: DashMap<AorId, Vec<ContactBinding>>,
+    endpoints: Arc<DashMap<AorId, Vec<ContactBinding>>>,
     /// Active subscriptions, keyed by Call-ID + local tag
-    subscriptions: DashMap<String, Subscription>,
+    subscriptions: Arc<DashMap<String, Subscription>>,
     tx: broadcast::Sender<Event>,
 }
 
@@ -36,8 +39,8 @@ impl Registry {
         let (tx, rx) = broadcast::channel(256);
         (
             Self {
-                endpoints: DashMap::new(),
-                subscriptions: DashMap::new(),
+                endpoints: Arc::new(DashMap::new()),
+                subscriptions: Arc::new(DashMap::new()),
                 tx,
             },
             rx,

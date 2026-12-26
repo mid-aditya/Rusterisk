@@ -29,6 +29,8 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub metrics: MetricsServerConfig,
+    #[serde(default)]
+    pub ai: AiConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -90,6 +92,72 @@ fn default_agent_max_concurrent_calls() -> usize {
 
 fn default_agent_wrap_up_time_secs() -> u64 {
     30
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ai_provider")]
+    pub stt_provider: String,
+    #[serde(default)]
+    pub stt_api_key: Option<String>,
+    #[serde(default)]
+    pub stt_endpoint: Option<String>,
+    #[serde(default)]
+    pub stt_model: Option<String>,
+    #[serde(default = "default_ai_provider")]
+    pub tts_provider: String,
+    #[serde(default)]
+    pub tts_api_key: Option<String>,
+    #[serde(default)]
+    pub tts_endpoint: Option<String>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
+    #[serde(default = "default_ai_language")]
+    pub language: String,
+    #[serde(default)]
+    pub greeting: Option<String>,
+    #[serde(default = "default_ai_listen")]
+    pub listen: bool,
+    #[serde(default = "default_ai_vad_enabled")]
+    pub vad_enabled: bool,
+}
+
+fn default_ai_provider() -> String {
+    "local".to_string()
+}
+
+fn default_ai_language() -> String {
+    "en-US".to_string()
+}
+
+fn default_ai_listen() -> bool {
+    true
+}
+
+fn default_ai_vad_enabled() -> bool {
+    true
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stt_provider: default_ai_provider(),
+            stt_api_key: None,
+            stt_endpoint: None,
+            stt_model: None,
+            tts_provider: default_ai_provider(),
+            tts_api_key: None,
+            tts_endpoint: None,
+            tts_voice: None,
+            language: default_ai_language(),
+            greeting: None,
+            listen: default_ai_listen(),
+            vad_enabled: default_ai_vad_enabled(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -487,6 +555,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             logging: LoggingConfig::default(),
             metrics: MetricsServerConfig::default(),
+            ai: AiConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -501,6 +570,44 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn ai_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[ai]
+enabled = true
+stt_provider = "custom"
+stt_api_key = "stt-key"
+stt_endpoint = "ws://127.0.0.1:9001/stt"
+stt_model = "whisper-large"
+tts_provider = "piper"
+tts_api_key = "tts-key"
+tts_endpoint = "http://127.0.0.1:9002/tts"
+tts_voice = "alloy"
+language = "id-ID"
+greeting = "Halo, ada yang bisa dibantu?"
+listen = false
+vad_enabled = false
+"#,
+        )
+        .expect("ai config parses");
+        assert!(config.ai.enabled);
+        assert_eq!(config.ai.stt_provider, "custom");
+        assert_eq!(config.ai.stt_api_key.as_deref(), Some("stt-key"));
+        assert_eq!(config.ai.tts_provider, "piper");
+        assert_eq!(config.ai.tts_voice.as_deref(), Some("alloy"));
+        assert_eq!(config.ai.language, "id-ID");
+        assert_eq!(
+            config.ai.greeting.as_deref(),
+            Some("Halo, ada yang bisa dibantu?")
+        );
+        assert!(!config.ai.listen);
+        assert!(!config.ai.vad_enabled);
+    }
 
     #[test]
     fn example_config_parses() {
@@ -542,6 +649,13 @@ mod tests {
         assert_eq!(config.logging.format, "text");
         assert_eq!(config.logging.level, "info");
         assert!(!config.metrics.enabled);
+        assert!(!config.ai.enabled);
+        assert_eq!(config.ai.stt_provider, "local");
+        assert_eq!(config.ai.tts_provider, "local");
+        assert_eq!(config.ai.language, "en-US");
+        assert!(config.ai.listen);
+        assert!(config.ai.vad_enabled);
+        assert!(config.ai.greeting.is_none());
         assert!(config.metrics.bind_addr.is_none());
         assert!(!config.metrics.enable_otel);
         assert!(config.metrics.otel_endpoint.is_none());

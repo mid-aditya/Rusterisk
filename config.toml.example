@@ -38,6 +38,24 @@ advertise_ip = "127.0.0.1"
 # enable_otel = false
 # otel_endpoint = "http://127.0.0.1:4317"
 
+[ai]
+# Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback
+# and caller audio tap into STT. Providers are currently deterministic stubs
+# (mock transcript / synthetic 440 Hz tone) while the wiring is in place.
+# enabled = false
+# stt_provider = "local" # local | whisper | google | aws | azure | deepgram | assemblyai | custom
+# stt_api_key = ""
+# stt_endpoint = "ws://127.0.0.1:9001/stt"
+# stt_model = ""
+# tts_provider = "local" # local | piper | coqui | google | aws | azure | elevenlabs | custom
+# tts_api_key = ""
+# tts_endpoint = "http://127.0.0.1:9002/tts"
+# tts_voice = ""
+# language = "en-US"
+# greeting = "Hello, how can I help?" # fallback when AI(...) has no say=
+# listen = true # tap caller RTP audio into STT
+# vad_enabled = true # forward only speech-like frames to STT
+
 [security]
 # Optional ACL rules: "allow <ip|cidr>" / "deny <ip|cidr>". Deny wins; if any
 # allow rule exists, unmatched sources are denied.

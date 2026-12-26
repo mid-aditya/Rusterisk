@@ -38,6 +38,14 @@ level = "info"
 enabled = true
 bind_addr = "0.0.0.0:9090"
 
+[ai]
+enabled = true
+stt_provider = "local"
+tts_provider = "local"
+language = "en-US"
+greeting = "Hello from Rusterisk"
+listen = true
+
 [dialplan]
 path = "/etc/rusterisk/extensions.conf"
 default_context = "internal"
@@ -101,6 +109,7 @@ endpoint = "ep-bob"
 [internal]
 exten => 100,1,Dial(SIP/alice,30)
 exten => 101,1,Dial(SIP/bob,30)
+exten => 900,1,AI(say=Hello from Rusterisk, listen=on)
 ```
 
 ## 3. Run the container
@@ -136,6 +145,10 @@ The server challenges REGISTER with Digest auth (MD5 by default).
 Dial `101` from the `alice` softphone. The server forwards the INVITE to the
 registered `bob` contact and relays RTP between the two legs. Answer on `bob`;
 audio should flow both ways.
+
+Dial `900` to exercise the AI bridge: the call is answered locally, a synthetic
+TTS greeting is played (stub provider), and caller audio is tapped into the
+stub STT which emits a mock transcript event (`ai_transcript` webhook / metric).
 
 ## 6. Verify the console, metrics and CDR
 

@@ -328,7 +328,20 @@ Gerbang L1: Docker dari nol sampai panggilan pertama < 15 menit hanya mengikuti 
 
 ## Epic 7 — AI/Analitik
 
-- [ ] **R-701** Wire AI bridge STT/TTS
+- [x] **R-701** Wire AI bridge STT/TTS — 2026-12-24
+  - `crates/pbx-ai-bridge/src/session.rs`: event bus diganti `broadcast::Sender` + `AiBridgeSession::subscribe()`; `push_audio` kini benar-benar meneruskan frame ke `SttStream` via sender yang disimpan (`stt_audio_tx`), `start_stt` membuat stream lebih dulu dan menyimpan `stream.sender()`; `end()` menutup sender + stop stream.
+  - `crates/pbx-ai-bridge/src/stt.rs` / `tts.rs`: `SttProvider::parse` dan `TtsProvider::parse` untuk config; provider stub TTS kini menghasilkan tone sintetis 440 Hz (bukan silence) sehingga TTS terdengar; `stt.rs::SttStream::sender()`.
+  - `crates/pbx-ai-bridge/src/lib.rs`: `AiBridge::default_config()`.
+  - `crates/pbx-core/src/registry.rs`: `Registry` cloneable (`Arc<DashMap<...>>`, `#[derive(Clone)]`) untuk dipakai task event AI; `events.rs`: `Event::AiTranscript { call_id, session_id, text, is_final, confidence }`.
+  - `crates/pbx-media/src/lib.rs`: `RtpRelay::tap_at(index, Direction, PayloadCodec)` / `clear_tap_at` + `AudioTap` (decode RTP ke PCM 8 kHz via `PcmDecoder`, kirim via mpsc) di task relay.
+  - `crates/pbx-dialplan/src/lib.rs`: aplikasi `AI(...)` / `VOICEAI(...)` → `Priority::Ai(AiArgs)` / `DialplanAction::Ai { greeting, listen, language, voice }`; mendukung `say=`/`greeting=`, `listen=on|off`, `language=`/`lang=`, `voice=`, dan argumen pertama polos sebagai greeting; substitusi variabel dialplan.
+  - `crates/pbx-sip/src/handler.rs` (+ `handler/control.rs`): `DialplanRoute::Ai`, `CallLeg.local_ai/ai_session`, `SipHandler::with_ai_bridge(bridge, default_greeting, default_listen)`; INVITE `AI(...)` dijawab lokal via RTP relay, greeting TTS diputar dari `SessionEvent::TtsAudio` melalui `relay.play_at`, audio caller di-tap (`RtpRelay::tap_at`) lalu dikirim ke `session.push_audio`, transcript di-emit ke `Event::AiTranscript`; BYE/CANCEL mengakhiri + menghapus sesi AI.
+  - `crates/pbx-server/src/config.rs` + `main.rs`: section `[ai]` (`enabled`, `stt_provider`, `stt_api_key`, `stt_endpoint`, `stt_model`, `tts_provider`, `tts_api_key`, `tts_endpoint`, `tts_voice`, `language`, `greeting`, `listen`, `vad_enabled`) dan konstruksi `AiBridge` + wiring ke `SipHandler`; `webhook_bus.rs`: `ai_transcript` event; `observability.rs`: counter `rusterisk_ai_transcripts_total` + span `ai.transcript`.
+  - `config.toml.example`, `README.md`, `docs/configuration.md`, `docs/api.md`, `docs/quickstart.md` diperbarui.
+  - Tes: `pbx-ai-bridge` +3 (`push_audio_reaches_stt_and_emits_transcript`, `speak_emits_non_silent_tts_audio`, `provider_names_parse_from_config`); `pbx-media` +1 (`caller_audio_tap_decodes_pcmu_to_8k_pcm`); `pbx-dialplan` +1 (`ai_application_parses_and_executes_into_action`); `pbx-server` +2 (`ai_config_parses`, `ai_transcript_maps_to_custom_event`); `pbx-sip/tests/ai_bridge.rs` (baru): `dialplan_ai_plays_tts_and_streams_caller_audio_to_stt` — INVITE `AI(say=Hello, listen=on)`, verifikasi paket RTP TTS non-silent ke caller, audio PCMU caller masuk STT, event `AiTranscript` dengan text `Mock transcript`, sesi aktif, lalu BYE mengakhiri/menghapus sesi.
+  - Catatan jujur: semua provider STT/TTS masih stub (`Mock transcript` / tone 440 Hz); `api_key`/`endpoint`/`model`/`voice` belum dipakai untuk transport nyata (belum ada Whisper/Piper/cloud); tap audio hanya arah caller; VAD masih energy-based; AI belum bisa diinterupsi/barge-in/transfer ke leg dialplan (R-702); transcript baru event/webhook/metric, belum persisten ke SQLite (R-703); belum diuji dengan panggilan SIP nyata di luar loopback test.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --test ai_bridge` → 1 passed; `cargo test -p pbx-ai-bridge` → 14 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **357 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 - [ ] **R-702** AI peserta panggilan barge-in/transfer
 - [ ] **R-703** Transkrip offline+live
 - [ ] **R-704** Capture SIP+RTP per panggilan

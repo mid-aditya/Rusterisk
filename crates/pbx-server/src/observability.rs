@@ -76,6 +76,24 @@ pub fn spawn_metrics_pump(mut events: broadcast::Receiver<Event>) -> tokio::task
                         &[("call_ref", call_id), ("path", path), ("mode", mode)],
                     );
                 }
+                Ok(Event::AiTranscript {
+                    call_id,
+                    is_final,
+                    confidence,
+                    text,
+                    ..
+                }) => {
+                    counter!("rusterisk_ai_transcripts_total").increment(1);
+                    record_span(
+                        "ai.transcript",
+                        &[
+                            ("call_ref", call_id),
+                            ("is_final", is_final.to_string()),
+                            ("confidence", confidence.to_string()),
+                            ("text_len", text.len().to_string()),
+                        ],
+                    );
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(skipped, "metrics event subscriber lagged");

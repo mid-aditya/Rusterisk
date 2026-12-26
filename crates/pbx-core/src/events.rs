@@ -38,4 +38,12 @@ pub enum Event {
         path: String,
         mode: String,
     },
+    /// AI bridge speech-to-text transcript (interim or final).
+    AiTranscript {
+        call_id: CallId,
+        session_id: String,
+        text: String,
+        is_final: bool,
+        confidence: f32,
+    },
 }

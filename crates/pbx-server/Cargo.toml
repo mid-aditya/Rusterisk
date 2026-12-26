@@ -22,6 +22,7 @@ metrics = { workspace = true }
 config = { workspace = true }
 figment = { workspace = true }
 pbx-acd = { path = "../pbx-acd" }
+pbx-ai-bridge = { path = "../pbx-ai-bridge" }
 pbx-core = { path = "../pbx-core" }
 pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }

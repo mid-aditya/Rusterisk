@@ -29,6 +29,22 @@ pub enum TtsProvider {
     Custom,
 }
 
+impl TtsProvider {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "google" => Some(TtsProvider::Google),
+            "aws" | "polly" => Some(TtsProvider::AWS),
+            "azure" => Some(TtsProvider::Azure),
+            "elevenlabs" | "eleven_labs" | "eleven-labs" => Some(TtsProvider::ElevenLabs),
+            "coqui" => Some(TtsProvider::Coqui),
+            "piper" => Some(TtsProvider::Piper),
+            "local" => Some(TtsProvider::Local),
+            "custom" => Some(TtsProvider::Custom),
+            _ => None,
+        }
+    }
+}
+
 /// TTS configuration
 #[derive(Debug, Clone)]
 pub struct TtsConfig {
@@ -175,9 +191,9 @@ impl GoogleTtsClient {
 
 #[async_trait]
 impl TtsClientTrait for GoogleTtsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("Google TTS not fully implemented - returning silence");
-        Ok(vec![0; 16000]) // 1 second of silence at 16kHz
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("Google TTS not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -201,9 +217,9 @@ impl AwsPollyClient {
 
 #[async_trait]
 impl TtsClientTrait for AwsPollyClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("AWS Polly not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("AWS Polly not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -227,9 +243,9 @@ impl AzureTtsClient {
 
 #[async_trait]
 impl TtsClientTrait for AzureTtsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("Azure TTS not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("Azure TTS not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -253,9 +269,9 @@ impl ElevenLabsClient {
 
 #[async_trait]
 impl TtsClientTrait for ElevenLabsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("ElevenLabs not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("ElevenLabs not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -279,9 +295,9 @@ impl CoquiTtsClient {
 
 #[async_trait]
 impl TtsClientTrait for CoquiTtsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("Coqui TTS not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("Coqui TTS not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -305,9 +321,9 @@ impl PiperTtsClient {
 
 #[async_trait]
 impl TtsClientTrait for PiperTtsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("Piper TTS not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("Piper TTS not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -331,9 +347,9 @@ impl CustomTtsClient {
 
 #[async_trait]
 impl TtsClientTrait for CustomTtsClient {
-    async fn synthesize(&self, _text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
-        warn!("Custom TTS not fully implemented - returning silence");
-        Ok(vec![0; 16000])
+    async fn synthesize(&self, text: &str, _config: &SessionConfig) -> Result<Vec<i16>, String> {
+        warn!("Custom TTS not fully implemented - returning synthetic tone");
+        Ok(mock_tts_audio(text, &self.config))
     }
 
     async fn synthesize_streaming(
@@ -343,6 +359,19 @@ impl TtsClientTrait for CustomTtsClient {
     ) -> Result<TtsStream, String> {
         Ok(create_mock_tts_stream())
     }
+}
+
+/// Deterministic synthetic speech placeholder so end-to-end TTS playback is audible.
+fn mock_tts_audio(text: &str, config: &TtsConfig) -> Vec<i16> {
+    let sample_rate = config.sample_rate.max(8_000);
+    let duration_ms = (text.chars().count() as u32 * 40).clamp(100, 1_000);
+    let samples = (sample_rate as usize * duration_ms as usize) / 1_000;
+    (0..samples)
+        .map(|index| {
+            let t = index as f32 / sample_rate as f32;
+            ((t * 440.0 * std::f32::consts::TAU).sin() * 6_000.0) as i16
+        })
+        .collect()
 }
 
 /// Create a mock TTS stream for testing

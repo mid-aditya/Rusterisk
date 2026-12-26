@@ -9,6 +9,10 @@ use pbx_acd::{
     AcEngine, Agent, AgentConfig, AgentId, AgentSkills, AgentState, CallQueue, CdrBatch, MohConfig,
     MusicOnHold, QueueConfig, QueueId, Store,
 };
+use pbx_ai_bridge::{
+    AiBridge, AudioConfig as AiAudioConfig, SessionConfig as AiSessionConfig, SttClient, SttConfig,
+    SttProvider, TtsClient, TtsConfig, TtsProvider,
+};
 use pbx_api::{
     AuthConfig, AuthManager, CallController, MetricsConfig as ApiMetricsConfig, MetricsExporter,
     Role, Telemetry, UserConfig, WebhookConfig, WebhookEndpoint, WebhookManager,
@@ -369,6 +373,50 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
     if let Some(acd) = build_acd(&config)? {
         handler_builder = handler_builder.with_acd(acd);
+    }
+    if config.ai.enabled {
+        let stt_provider = SttProvider::parse(&config.ai.stt_provider).ok_or_else(|| {
+            anyhow::anyhow!("unknown ai.stt_provider: {}", config.ai.stt_provider)
+        })?;
+        let tts_provider = TtsProvider::parse(&config.ai.tts_provider).ok_or_else(|| {
+            anyhow::anyhow!("unknown ai.tts_provider: {}", config.ai.tts_provider)
+        })?;
+        let mut audio = AiAudioConfig::default();
+        audio.vad_enabled = config.ai.vad_enabled;
+        let stt = SttClient::new(SttConfig {
+            provider: stt_provider,
+            api_key: config.ai.stt_api_key.clone(),
+            endpoint: config.ai.stt_endpoint.clone(),
+            language: config.ai.language.clone(),
+            model: config.ai.stt_model.clone(),
+            sample_rate: 16_000,
+            ..SttConfig::default()
+        });
+        let tts = TtsClient::new(TtsConfig {
+            provider: tts_provider,
+            api_key: config.ai.tts_api_key.clone(),
+            endpoint: config.ai.tts_endpoint.clone(),
+            voice: config.ai.tts_voice.clone(),
+            language: config.ai.language.clone(),
+            sample_rate: 16_000,
+            ..TtsConfig::default()
+        });
+        let session = AiSessionConfig {
+            audio,
+            language: config.ai.language.clone(),
+            tts_voice: config.ai.tts_voice.clone(),
+            ..AiSessionConfig::default()
+        };
+        let bridge = Arc::new(AiBridge::new(stt, tts, session));
+        info!(
+            stt = %config.ai.stt_provider,
+            tts = %config.ai.tts_provider,
+            language = %config.ai.language,
+            listen = config.ai.listen,
+            "AI bridge enabled"
+        );
+        handler_builder =
+            handler_builder.with_ai_bridge(bridge, config.ai.greeting.clone(), config.ai.listen);
     }
     if let Some(url) = &config.router.url {
         let router = WebhookRouter::new(

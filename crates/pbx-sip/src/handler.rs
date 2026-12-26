@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use fastrand;
 use pbx_acd::{AcEngine, AgentId, AgentState, QueueId, QueuedCall};
+use pbx_ai_bridge::{AiBridge, SessionEvent, SessionId};
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
 use pbx_core::model::{
@@ -22,7 +23,7 @@ use pbx_core::registry::Registry;
 use pbx_core::Trunk;
 use pbx_dialplan::{CallFlow, Dialplan, DialplanAction, DialplanEngine};
 use pbx_media::playback::{AudioClip, Playlist};
-use pbx_media::recording::RecordingMode;
+use pbx_media::recording::{Direction, RecordingMode};
 use pbx_media::sdp::{CodecFormat, SdpSession};
 use pbx_media::srtp::CryptoAttribute;
 use pbx_media::{PlaybackHandle, RtpRelay};
@@ -102,6 +103,13 @@ enum DialplanRoute {
         playback: Vec<String>,
         record: Option<String>,
     },
+    Ai {
+        greeting: Option<String>,
+        listen: bool,
+        language: Option<String>,
+        voice: Option<String>,
+        record: Option<String>,
+    },
     Reject {
         code: u16,
         reason: String,
@@ -115,6 +123,14 @@ struct QueueLegInfo {
     agent_id: AgentId,
 }
 
+#[derive(Clone)]
+struct AiInvocation {
+    greeting: Option<String>,
+    listen: bool,
+    language: Option<String>,
+    voice: Option<String>,
+}
+
 enum WebhookPrecheck {
     NotApplicable,
     Denied(Vec<Outbound>),
@@ -122,6 +138,12 @@ enum WebhookPrecheck {
         call_id: String,
         route: Option<DialplanRoute>,
     },
+}
+
+fn pcm_bytes_to_i16(data: &[u8]) -> Vec<i16> {
+    data.chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
 }
 
 fn default_reason(code: u16) -> &'static str {
@@ -192,6 +214,25 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
         DialplanAction::Record { file } => Some(file.clone()),
         _ => None,
     });
+    if let Some((greeting, listen, language, voice)) =
+        flow.actions.iter().find_map(|action| match action {
+            DialplanAction::Ai {
+                greeting,
+                listen,
+                language,
+                voice,
+            } => Some((greeting.clone(), *listen, language.clone(), voice.clone())),
+            _ => None,
+        })
+    {
+        return DialplanRoute::Ai {
+            greeting,
+            listen,
+            language,
+            voice,
+            record,
+        };
+    }
     if let Some((technology, destination)) = flow.actions.iter().find_map(|action| match action {
         DialplanAction::Dial {
             technology,
@@ -314,6 +355,10 @@ struct CallLeg {
     record_file: Option<String>,
     /// Queue/agent assignment for calls routed through the ACD
     queue: Option<QueueLegInfo>,
+    /// Dialplan `AI(...)` invocation for a locally answered AI call
+    local_ai: Option<AiInvocation>,
+    /// AI bridge session bound to this leg (ended when the leg tears down)
+    ai_session: Option<SessionId>,
     /// Active playback tasks (stopped when the leg is torn down)
     playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
 }
@@ -516,6 +561,9 @@ pub struct SipHandler {
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
     advertise_ip: IpAddr,
+    ai_bridge: Option<Arc<AiBridge>>,
+    ai_default_greeting: Option<String>,
+    ai_default_listen: bool,
 }
 
 impl SipHandler {
@@ -542,7 +590,22 @@ impl SipHandler {
             bind_addr,
             media_bind_ip,
             advertise_ip,
+            ai_bridge: None,
+            ai_default_greeting: None,
+            ai_default_listen: true,
         }
+    }
+
+    pub fn with_ai_bridge(
+        mut self,
+        bridge: Arc<AiBridge>,
+        default_greeting: Option<String>,
+        default_listen: bool,
+    ) -> Self {
+        self.ai_bridge = Some(bridge);
+        self.ai_default_greeting = default_greeting;
+        self.ai_default_listen = default_listen;
+        self
     }
 
     pub fn with_accounts(mut self, accounts: EndpointStore) -> Self {
@@ -998,6 +1061,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: None,
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -1283,7 +1348,10 @@ impl SipHandler {
         let Some(caller_leg) = self.dialogs.get(&caller_key).map(|leg| leg.clone()) else {
             return out;
         };
-        if is_offer && caller_leg.local_playback.is_some() && caller_leg.relay.is_none() {
+        if is_offer
+            && (caller_leg.local_playback.is_some() || caller_leg.local_ai.is_some())
+            && caller_leg.relay.is_none()
+        {
             let from_tag = msg.header("From").and_then(extract_tag);
             if from_tag.as_deref() == caller_leg.dialog.remote_tag.as_deref() {
                 out.extend(
@@ -1511,6 +1579,137 @@ impl SipHandler {
         out
     }
 
+    async fn start_ai_session(
+        &self,
+        call_id: &str,
+        caller_key: &str,
+        ai: &AiInvocation,
+        relay: &Arc<RtpRelay>,
+        payload: pbx_media::codec::PayloadCodec,
+        playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
+    ) {
+        let Some(bridge) = self.ai_bridge.clone() else {
+            warn!(%call_id, "AI dialplan app invoked but AI bridge is disabled");
+            return;
+        };
+        let mut config = bridge.default_config().clone();
+        if let Some(language) = &ai.language {
+            config.language = language.clone();
+        }
+        if let Some(voice) = &ai.voice {
+            config.tts_voice = Some(voice.clone());
+        }
+        let session_id = match bridge
+            .create_session(pbx_acd::call_uuid(call_id), Some(config))
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                warn!(%call_id, %error, "failed to create AI bridge session");
+                return;
+            }
+        };
+        let Some(session) = bridge.get_session(&session_id) else {
+            return;
+        };
+
+        let mut events = session.subscribe();
+        let registry = self.registry.clone();
+        let call_ref = call_id.to_string();
+        let relay_for_events = relay.clone();
+        let handles_for_events = playback_handles.clone();
+        let event_session_id = session_id;
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::TtsAudio { audio, .. }) => {
+                        let samples = pcm_bytes_to_i16(&audio.data);
+                        if samples.is_empty() {
+                            continue;
+                        }
+                        let clip = AudioClip::from_pcm(samples, audio.format.sample_rate());
+                        let source = Playlist::from_clip(clip, false).play();
+                        if let Some(handle) = relay_for_events.play_at(0, true, source, payload) {
+                            if let Ok(mut handles) = handles_for_events.lock() {
+                                handles.push(handle);
+                            }
+                        }
+                    }
+                    Ok(SessionEvent::Transcript {
+                        text,
+                        is_final,
+                        confidence,
+                        ..
+                    }) => {
+                        registry.send_event(Event::AiTranscript {
+                            call_id: call_ref.clone(),
+                            session_id: event_session_id.to_string(),
+                            text,
+                            is_final,
+                            confidence,
+                        });
+                    }
+                    Ok(SessionEvent::Error { error, .. }) => {
+                        warn!(call_id = %call_ref, %error, "AI bridge session error");
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(call_id = %call_ref, skipped, "AI bridge event subscriber lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        if ai.listen && self.ai_default_listen {
+            if let Some(mut pcm_rx) = relay.tap_at(0, Direction::Caller, payload) {
+                let audio_session = session.clone();
+                let call_ref = call_id.to_string();
+                tokio::spawn(async move {
+                    while let Some(pcm) = pcm_rx.recv().await {
+                        if let Err(error) = audio_session.push_audio(&pcm).await {
+                            debug!(%call_ref, %error, "AI bridge audio push stopped");
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+
+        let greeting = ai
+            .greeting
+            .clone()
+            .or_else(|| self.ai_default_greeting.clone());
+        if let Some(greeting) = greeting.filter(|text| !text.trim().is_empty()) {
+            if let Err(error) = session.speak(&greeting).await {
+                warn!(%call_id, %error, "AI bridge greeting failed");
+            }
+        }
+
+        if let Some(mut leg) = self.dialogs.get_mut(caller_key) {
+            leg.ai_session = Some(session_id);
+        }
+        debug!(%call_id, session_id = %session_id, "AI bridge session started");
+    }
+
+    fn stop_leg_ai(&self, leg: &CallLeg) {
+        let Some(session_id) = leg.ai_session else {
+            return;
+        };
+        let Some(bridge) = self.ai_bridge.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Some(session) = bridge.get_session(&session_id) {
+                session.end("call ended".to_string()).await;
+            }
+            bridge.remove_session(&session_id);
+        });
+    }
+
     async fn answer_local_ivr(
         &self,
         msg: &SipMessage,
@@ -1598,6 +1797,17 @@ impl SipHandler {
                 payload,
                 payload,
             );
+        }
+        if let (Some(ai), Some(payload)) = (&caller_leg.local_ai, audio_payload) {
+            self.start_ai_session(
+                call_id,
+                caller_key,
+                ai,
+                &relay,
+                payload,
+                caller_leg.playback_handles.clone(),
+            )
+            .await;
         }
         let mut resp = dialog_response(msg, 200, "OK", &caller_leg.dialog.local_tag);
         resp.set_header("Contact", &b2bua_contact(self.bind_addr));
@@ -2029,7 +2239,30 @@ impl SipHandler {
                 (extension, record, Some(info))
             }
             Ok(DialplanRoute::Local { playback, record }) => {
-                return self.handle_local_invite(msg, peer, call_id, &target, playback, record);
+                return self
+                    .handle_local_invite(msg, peer, call_id, &target, playback, record, None);
+            }
+            Ok(DialplanRoute::Ai {
+                greeting,
+                listen,
+                language,
+                voice,
+                record,
+            }) => {
+                return self.handle_local_invite(
+                    msg,
+                    peer,
+                    call_id,
+                    &target,
+                    Vec::new(),
+                    record,
+                    Some(AiInvocation {
+                        greeting,
+                        listen,
+                        language,
+                        voice,
+                    }),
+                );
             }
             Ok(DialplanRoute::Reject { code, reason }) => {
                 return self.reject(msg, peer, code, &reason);
@@ -2125,6 +2358,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: record_file.clone(),
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2162,6 +2397,8 @@ impl SipHandler {
                         local_playback: None,
                         record_file: None,
                         queue: queue_info.clone(),
+                        local_ai: None,
+                        ai_session: None,
                         playback_handles: empty_playback_handles(),
                     },
                 );
@@ -2196,6 +2433,8 @@ impl SipHandler {
                     local_playback: None,
                     record_file: None,
                     queue: None,
+                    local_ai: None,
+                    ai_session: None,
                     playback_handles: empty_playback_handles(),
                 },
             );
@@ -2233,6 +2472,7 @@ impl SipHandler {
         target: &str,
         playback: Vec<String>,
         record: Option<String>,
+        ai: Option<AiInvocation>,
     ) -> Vec<Outbound> {
         let has_offer = msg
             .header("Content-Type")
@@ -2278,6 +2518,8 @@ impl SipHandler {
                 local_playback: Some(playback),
                 record_file: record,
                 queue: None,
+                local_ai: ai,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2518,6 +2760,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: None,
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2546,6 +2790,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: None,
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
@@ -2872,10 +3118,12 @@ impl SipHandler {
                     .set_call_state(call_id.to_string(), CallState::Terminated);
                 if let Some((_, removed)) = self.dialogs.remove(&source_key) {
                     Self::stop_leg_playback(&removed);
+                    self.stop_leg_ai(&removed);
                 }
                 if !peer_key.is_empty() {
                     if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
                         Self::stop_leg_playback(&removed);
+                        self.stop_leg_ai(&removed);
                     }
                 }
                 self.trunk_routes.remove(call_id);
@@ -2932,10 +3180,12 @@ impl SipHandler {
                         .set_call_state(call_id.to_string(), CallState::Terminated);
                     if let Some((_, removed)) = self.dialogs.remove(&source_key) {
                         Self::stop_leg_playback(&removed);
+                        self.stop_leg_ai(&removed);
                     }
                     if !peer_key.is_empty() {
                         if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
                             Self::stop_leg_playback(&removed);
+                            self.stop_leg_ai(&removed);
                         }
                     }
                     self.trunk_routes.remove(call_id);
@@ -3117,6 +3367,8 @@ impl SipHandler {
                 local_playback: None,
                 record_file: None,
                 queue: None,
+                local_ai: None,
+                ai_session: None,
                 playback_handles: empty_playback_handles(),
             },
         );
