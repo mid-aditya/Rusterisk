@@ -29,7 +29,10 @@ It contains:
 - `config.toml` — copy of the config file passed to `--config`
 
 The backup contains secrets (config passwords, SIP credentials, JWT secret).
-Store it with restricted permissions.
+Store it with restricted permissions. When `[security] field_encryption_key`
+(or `RUSTERISK_FIELD_ENCRYPTION_KEY`) is configured, sensitive CDR/CEL/recording/
+transcript fields in `storage.db` are ciphertext; restoring requires the same
+key (changing the key makes encrypted rows unreadable).
 
 ### PostgreSQL
 

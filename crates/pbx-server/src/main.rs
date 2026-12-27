@@ -252,13 +252,15 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
     }
 
+    let field_cipher = config.field_cipher()?;
     let store = match &config.storage.url {
         Some(url) => {
-            let store = Arc::new(Store::connect(url).await?);
+            let store = Arc::new(Store::connect(url).await?.with_cipher(field_cipher.clone()));
             store.migrate().await?;
             info!(
                 url = %url,
                 backend = ?store.backend(),
+                encrypted = store.encrypted(),
                 "storage enabled"
             );
             let writer = StorageWriter::new(store.clone());

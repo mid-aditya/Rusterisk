@@ -24,6 +24,8 @@ pub enum TranscribeError {
     Stt(String),
     #[error("storage error: {0}")]
     Storage(#[from] pbx_acd::StoreError),
+    #[error("field crypto error: {0}")]
+    Crypto(String),
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +78,10 @@ pub async fn transcribe_file(
     let mut persisted = false;
     let mut transcript_id = None;
     if let Some(url) = &config.storage.url {
-        let store = Store::connect(url).await?;
+        let cipher = config
+            .field_cipher()
+            .map_err(|error| TranscribeError::Crypto(error.to_string()))?;
+        let store = Store::connect(url).await?.with_cipher(cipher);
         store.migrate().await?;
         let record = TranscriptRecord {
             id: Uuid::new_v4(),
@@ -146,6 +151,7 @@ mod tests {
         config.storage.url = Some(format!("sqlite://{}", root.join("pbx.db").display()));
         config.ai.enabled = true;
         config.ai.stt_provider = "local".to_string();
+        config.security.field_encryption_key = Some("offline-field-key".to_string());
 
         let result = transcribe_file(&config, &wav, Some("call-offline"))
             .await
@@ -155,9 +161,12 @@ mod tests {
         assert!(result.transcript_id.is_some());
         assert_eq!(result.call_id, call_uuid("call-offline"));
 
+        let cipher = config.field_cipher().expect("field cipher");
         let store = Store::connect(config.storage.url.as_deref().expect("url"))
             .await
-            .expect("connect store");
+            .expect("connect store")
+            .with_cipher(cipher);
+        assert!(store.encrypted());
         let rows = store
             .transcripts_for_call_ref("call-offline")
             .await
@@ -172,6 +181,16 @@ mod tests {
             .as_deref()
             .is_some_and(|path| path.ends_with("call-offline.wav")));
         store.close().await;
+
+        let raw_store = Store::connect(config.storage.url.as_deref().expect("url"))
+            .await
+            .expect("connect raw store");
+        let raw_rows = raw_store
+            .transcripts_for_call_ref("call-offline")
+            .await
+            .expect("raw transcripts");
+        assert!(raw_rows[0].text.starts_with("enc:v1:"));
+        raw_store.close().await;
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod cdr;
+pub mod field_crypto;
 pub mod moh;
 pub mod queue;
 pub mod router;
@@ -18,6 +19,7 @@ pub use cdr::{
     CallDirection, Cdr, CdrBatch, CdrEventType, CelEvent, CelEventType, ChannelState,
     DisconnectCause,
 };
+pub use field_crypto::{FieldCipher, FieldCryptoError};
 pub use moh::{MohConfig, MusicOnHold};
 pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
 pub use router::{RouteStrategy, Router, RoutingRule};

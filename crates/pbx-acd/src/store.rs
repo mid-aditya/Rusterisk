@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pbx_core::{Endpoint, Transport};
@@ -15,6 +16,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::cdr::{Cdr, CelEvent};
+use crate::field_crypto::{FieldCipher, FieldCryptoError};
 
 /// Storage backend selected from the configured URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,14 @@ pub enum StoreError {
     Core(#[from] pbx_core::CoreError),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+    #[error("field crypto error: {0}")]
+    Crypto(String),
+}
+
+impl From<FieldCryptoError> for StoreError {
+    fn from(error: FieldCryptoError) -> Self {
+        StoreError::Crypto(error.to_string())
+    }
 }
 
 /// Extract the filesystem path from a SQLite storage URL. Returns `None` for
@@ -156,14 +166,19 @@ pub fn call_uuid(call_id: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, call_id.as_bytes())
 }
 
-pub enum Store {
+enum StoreBackend {
     Sqlite(SqlitePool),
     Postgres(PgPool),
 }
 
+pub struct Store {
+    backend: StoreBackend,
+    cipher: Option<Arc<FieldCipher>>,
+}
+
 impl Store {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        match Backend::from_url(url)? {
+        let backend = match Backend::from_url(url)? {
             Backend::Sqlite => {
                 let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
                 let connections = if url.contains(":memory:") { 1 } else { 5 };
@@ -171,37 +186,155 @@ impl Store {
                     .max_connections(connections)
                     .connect_with(options)
                     .await?;
-                Ok(Store::Sqlite(pool))
+                StoreBackend::Sqlite(pool)
             }
             Backend::Postgres => {
                 let pool = PgPoolOptions::new().max_connections(5).connect(url).await?;
-                Ok(Store::Postgres(pool))
+                StoreBackend::Postgres(pool)
             }
+        };
+        Ok(Self {
+            backend,
+            cipher: None,
+        })
+    }
+
+    pub fn with_cipher(mut self, cipher: Option<Arc<FieldCipher>>) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    pub fn encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    fn encrypt_field(&self, field: &str, value: &str) -> Result<String, StoreError> {
+        match &self.cipher {
+            Some(cipher) => Ok(cipher.encrypt(field, value)?),
+            None => Ok(value.to_string()),
         }
     }
 
+    fn encrypt_opt(
+        &self,
+        field: &str,
+        value: &Option<String>,
+    ) -> Result<Option<String>, StoreError> {
+        match (value, &self.cipher) {
+            (Some(value), Some(cipher)) => Ok(Some(cipher.encrypt(field, value)?)),
+            _ => Ok(value.clone()),
+        }
+    }
+
+    fn decrypt_field(&self, field: &str, value: &str) -> Result<String, StoreError> {
+        match &self.cipher {
+            Some(cipher) => Ok(cipher.decrypt(field, value)?),
+            None => Ok(value.to_string()),
+        }
+    }
+
+    fn decrypt_opt(
+        &self,
+        field: &str,
+        value: &Option<String>,
+    ) -> Result<Option<String>, StoreError> {
+        match (value, &self.cipher) {
+            (Some(value), Some(cipher)) => Ok(Some(cipher.decrypt(field, value)?)),
+            _ => Ok(value.clone()),
+        }
+    }
+
+    fn encrypt_cdr(&self, cdr: &Cdr) -> Result<Cdr, StoreError> {
+        let mut encrypted = cdr.clone();
+        encrypted.from = self.encrypt_field("cdr.from", &encrypted.from)?;
+        encrypted.to = self.encrypt_field("cdr.to", &encrypted.to)?;
+        encrypted.from_name = self.encrypt_opt("cdr.from_name", &encrypted.from_name)?;
+        encrypted.to_name = self.encrypt_opt("cdr.to_name", &encrypted.to_name)?;
+        encrypted.recording_path =
+            self.encrypt_opt("cdr.recording_path", &encrypted.recording_path)?;
+        for value in encrypted.metadata.values_mut() {
+            *value = self.encrypt_field("cdr.metadata", value)?;
+        }
+        Ok(encrypted)
+    }
+
+    fn decrypt_cdr(&self, cdr: &mut Cdr) -> Result<(), StoreError> {
+        cdr.from = self.decrypt_field("cdr.from", &cdr.from)?;
+        cdr.to = self.decrypt_field("cdr.to", &cdr.to)?;
+        cdr.from_name = self.decrypt_opt("cdr.from_name", &cdr.from_name)?;
+        cdr.to_name = self.decrypt_opt("cdr.to_name", &cdr.to_name)?;
+        cdr.recording_path = self.decrypt_opt("cdr.recording_path", &cdr.recording_path)?;
+        for value in cdr.metadata.values_mut() {
+            *value = self.decrypt_field("cdr.metadata", value)?;
+        }
+        Ok(())
+    }
+
+    fn encrypt_cel(&self, cel: &CelEvent) -> Result<CelEvent, StoreError> {
+        let mut encrypted = cel.clone();
+        encrypted.channel = self.encrypt_field("cel.channel", &encrypted.channel)?;
+        encrypted.application_data =
+            self.encrypt_opt("cel.application_data", &encrypted.application_data)?;
+        for value in encrypted.extra.values_mut() {
+            *value = self.encrypt_field("cel.extra", value)?;
+        }
+        Ok(encrypted)
+    }
+
+    fn decrypt_cel(&self, cel: &mut CelEvent) -> Result<(), StoreError> {
+        cel.channel = self.decrypt_field("cel.channel", &cel.channel)?;
+        cel.application_data = self.decrypt_opt("cel.application_data", &cel.application_data)?;
+        for value in cel.extra.values_mut() {
+            *value = self.decrypt_field("cel.extra", value)?;
+        }
+        Ok(())
+    }
+
+    fn decrypt_recording(&self, recording: &mut RecordingRecord) -> Result<(), StoreError> {
+        recording.path = self.decrypt_field("recording.path", &recording.path)?;
+        Ok(())
+    }
+
+    fn encrypt_transcript(
+        &self,
+        transcript: &TranscriptRecord,
+    ) -> Result<TranscriptRecord, StoreError> {
+        let mut encrypted = transcript.clone();
+        encrypted.text = self.encrypt_field("transcript.text", &encrypted.text)?;
+        encrypted.source_path =
+            self.encrypt_opt("transcript.source_path", &encrypted.source_path)?;
+        Ok(encrypted)
+    }
+
+    fn decrypt_transcript(&self, transcript: &mut TranscriptRecord) -> Result<(), StoreError> {
+        transcript.text = self.decrypt_field("transcript.text", &transcript.text)?;
+        transcript.source_path =
+            self.decrypt_opt("transcript.source_path", &transcript.source_path)?;
+        Ok(())
+    }
+
     pub async fn close(&self) {
-        match self {
-            Store::Sqlite(pool) => pool.close().await,
-            Store::Postgres(pool) => pool.close().await,
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => pool.close().await,
+            StoreBackend::Postgres(pool) => pool.close().await,
         }
     }
 
     pub fn backend(&self) -> Backend {
-        match self {
-            Store::Sqlite(_) => Backend::Sqlite,
-            Store::Postgres(_) => Backend::Postgres,
+        match &self.backend {
+            StoreBackend::Sqlite(_) => Backend::Sqlite,
+            StoreBackend::Postgres(_) => Backend::Postgres,
         }
     }
 
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 for statement in SCHEMA {
                     sqlx::query(statement).execute(pool).await?;
                 }
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 for statement in SCHEMA {
                     sqlx::query(statement).execute(pool).await?;
                 }
@@ -212,15 +345,15 @@ impl Store {
 
     /// Write a consistent SQLite snapshot to `path` using `VACUUM INTO`.
     pub async fn backup_sqlite_to(&self, path: &Path) -> Result<(), StoreError> {
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let target = path.to_string_lossy().replace('\'', "''");
                 sqlx::query(&format!("VACUUM INTO '{target}'"))
                     .execute(pool)
                     .await?;
                 Ok(())
             }
-            Store::Postgres(_) => Err(StoreError::Unsupported(
+            StoreBackend::Postgres(_) => Err(StoreError::Unsupported(
                 "PostgreSQL backup requires pg_dump".to_string(),
             )),
         }
@@ -232,8 +365,8 @@ impl Store {
         let codecs = serde_json::to_string(&endpoint.codecs)?;
         let transport = endpoint.transport.as_ref().map(enum_text).transpose()?;
         let update = "ON CONFLICT(id) DO UPDATE SET aors = excluded.aors, auths = excluded.auths, transport = excluded.transport, context = excluded.context, caller_id = excluded.caller_id, codecs = excluded.codecs";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 sqlx::query(&format!(
                     "INSERT INTO endpoints (id, aors, auths, transport, context, caller_id, codecs) VALUES (?, ?, ?, ?, ?, ?, ?) {update}"
                 ))
@@ -247,7 +380,7 @@ impl Store {
                 .execute(pool)
                 .await?;
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 sqlx::query(&format!(
                     "INSERT INTO endpoints (id, aors, auths, transport, context, caller_id, codecs) VALUES ($1, $2, $3, $4, $5, $6, $7) {update}"
                 ))
@@ -267,8 +400,8 @@ impl Store {
 
     pub async fn endpoints(&self) -> Result<Vec<Endpoint>, StoreError> {
         const SELECT: &str = "SELECT id, aors, auths, transport, context, caller_id, codecs FROM endpoints ORDER BY id";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows = sqlx::query(SELECT).fetch_all(pool).await?;
                 let mut endpoints = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -284,7 +417,7 @@ impl Store {
                 }
                 Ok(endpoints)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(SELECT).fetch_all(pool).await?;
                 let mut endpoints = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -304,13 +437,14 @@ impl Store {
     }
 
     pub async fn save_cdr(&self, cdr: &Cdr) -> Result<(), StoreError> {
-        let data = serde_json::to_string(cdr)?;
+        let cdr = self.encrypt_cdr(cdr)?;
+        let data = serde_json::to_string(&cdr)?;
         let event_type = enum_text(&cdr.event_type)?;
         let timestamp = unix_nanos(cdr.timestamp);
         let id = cdr.id.to_string();
         let call_id = cdr.call_id.to_string();
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO cdr (id, call_id, event_type, timestamp, data) VALUES (?, ?, ?, ?, ?)")
                     .bind(&id)
                     .bind(&call_id)
@@ -320,7 +454,7 @@ impl Store {
                     .execute(pool)
                     .await?;
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO cdr (id, call_id, event_type, timestamp, data) VALUES ($1, $2, $3, $4, $5)")
                     .bind(&id)
                     .bind(&call_id)
@@ -336,8 +470,8 @@ impl Store {
 
     pub async fn cdrs_for_call(&self, call_id: &Uuid) -> Result<Vec<Cdr>, StoreError> {
         let call_id = call_id.to_string();
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows =
                     sqlx::query("SELECT data FROM cdr WHERE call_id = ? ORDER BY timestamp, id")
                         .bind(&call_id)
@@ -346,11 +480,13 @@ impl Store {
                 let mut cdrs = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let data: String = row.try_get("data")?;
-                    cdrs.push(serde_json::from_str(&data)?);
+                    let mut cdr: Cdr = serde_json::from_str(&data)?;
+                    self.decrypt_cdr(&mut cdr)?;
+                    cdrs.push(cdr);
                 }
                 Ok(cdrs)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows =
                     sqlx::query("SELECT data FROM cdr WHERE call_id = $1 ORDER BY timestamp, id")
                         .bind(&call_id)
@@ -359,7 +495,9 @@ impl Store {
                 let mut cdrs = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let data: String = row.try_get("data")?;
-                    cdrs.push(serde_json::from_str(&data)?);
+                    let mut cdr: Cdr = serde_json::from_str(&data)?;
+                    self.decrypt_cdr(&mut cdr)?;
+                    cdrs.push(cdr);
                 }
                 Ok(cdrs)
             }
@@ -371,14 +509,15 @@ impl Store {
     }
 
     pub async fn save_cel(&self, cel: &CelEvent) -> Result<(), StoreError> {
-        let data = serde_json::to_string(cel)?;
+        let cel = self.encrypt_cel(cel)?;
+        let data = serde_json::to_string(&cel)?;
         let event_type = enum_text(&cel.event_type)?;
         let channel_state = enum_text(&cel.channel_state)?;
         let event_time = unix_nanos(cel.event_time);
         let id = cel.id.to_string();
         let call_id = cel.call_id.to_string();
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO cel (id, call_id, event_time, event_type, channel, channel_state, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -392,7 +531,7 @@ impl Store {
                 .execute(pool)
                 .await?;
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO cel (id, call_id, event_time, event_type, channel, channel_state, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 )
@@ -412,8 +551,8 @@ impl Store {
 
     pub async fn cel_for_call(&self, call_id: &Uuid) -> Result<Vec<CelEvent>, StoreError> {
         let call_id = call_id.to_string();
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows =
                     sqlx::query("SELECT data FROM cel WHERE call_id = ? ORDER BY event_time, id")
                         .bind(&call_id)
@@ -422,11 +561,13 @@ impl Store {
                 let mut events = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let data: String = row.try_get("data")?;
-                    events.push(serde_json::from_str(&data)?);
+                    let mut event: CelEvent = serde_json::from_str(&data)?;
+                    self.decrypt_cel(&mut event)?;
+                    events.push(event);
                 }
                 Ok(events)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows =
                     sqlx::query("SELECT data FROM cel WHERE call_id = $1 ORDER BY event_time, id")
                         .bind(&call_id)
@@ -435,7 +576,9 @@ impl Store {
                 let mut events = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let data: String = row.try_get("data")?;
-                    events.push(serde_json::from_str(&data)?);
+                    let mut event: CelEvent = serde_json::from_str(&data)?;
+                    self.decrypt_cel(&mut event)?;
+                    events.push(event);
                 }
                 Ok(events)
             }
@@ -447,19 +590,20 @@ impl Store {
     }
 
     pub async fn save_recording(&self, recording: &RecordingRecord) -> Result<(), StoreError> {
+        let path = self.encrypt_field("recording.path", &recording.path)?;
         let id = recording.id.to_string();
         let call_id = recording.call_id.to_string();
         let started_at = unix_nanos(recording.started_at);
         let duration = recording.duration_secs.map(u64_to_i64);
         let update = "ON CONFLICT(id) DO UPDATE SET call_id = excluded.call_id, path = excluded.path, mode = excluded.mode, format = excluded.format, started_at = excluded.started_at, duration_secs = excluded.duration_secs";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 sqlx::query(&format!(
                     "INSERT INTO recordings (id, call_id, path, mode, format, started_at, duration_secs) VALUES (?, ?, ?, ?, ?, ?, ?) {update}"
                 ))
                 .bind(&id)
                 .bind(&call_id)
-                .bind(&recording.path)
+                .bind(&path)
                 .bind(&recording.mode)
                 .bind(&recording.format)
                 .bind(started_at)
@@ -467,13 +611,13 @@ impl Store {
                 .execute(pool)
                 .await?;
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 sqlx::query(&format!(
                     "INSERT INTO recordings (id, call_id, path, mode, format, started_at, duration_secs) VALUES ($1, $2, $3, $4, $5, $6, $7) {update}"
                 ))
                 .bind(&id)
                 .bind(&call_id)
-                .bind(&recording.path)
+                .bind(&path)
                 .bind(&recording.mode)
                 .bind(&recording.format)
                 .bind(started_at)
@@ -492,8 +636,8 @@ impl Store {
         let call_id = call_id.to_string();
         const SELECT: &str = "SELECT id, call_id, path, mode, format, started_at, duration_secs FROM recordings WHERE call_id = ? ORDER BY started_at, id";
         const SELECT_PG: &str = "SELECT id, call_id, path, mode, format, started_at, duration_secs FROM recordings WHERE call_id = $1 ORDER BY started_at, id";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows = sqlx::query(SELECT).bind(&call_id).fetch_all(pool).await?;
                 let mut recordings = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -511,9 +655,12 @@ impl Store {
                             .map(i64_to_u64),
                     });
                 }
+                for recording in &mut recordings {
+                    self.decrypt_recording(recording)?;
+                }
                 Ok(recordings)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(SELECT_PG)
                     .bind(&call_id)
                     .fetch_all(pool)
@@ -534,6 +681,9 @@ impl Store {
                             .map(i64_to_u64),
                     });
                 }
+                for recording in &mut recordings {
+                    self.decrypt_recording(recording)?;
+                }
                 Ok(recordings)
             }
         }
@@ -547,12 +697,13 @@ impl Store {
     }
 
     pub async fn save_transcript(&self, transcript: &TranscriptRecord) -> Result<(), StoreError> {
+        let transcript = self.encrypt_transcript(transcript)?;
         let id = transcript.id.to_string();
         let call_id = transcript.call_id.to_string();
         let created_at = unix_nanos(transcript.created_at);
         let confidence = transcript.confidence as f64;
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO transcripts (id, call_id, session_id, source, source_path, text, is_final, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -568,7 +719,7 @@ impl Store {
                 .execute(pool)
                 .await?;
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO transcripts (id, call_id, session_id, source, source_path, text, is_final, confidence, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 )
@@ -595,16 +746,19 @@ impl Store {
         let call_id = call_id.to_string();
         const SELECT: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts WHERE call_id = ? ORDER BY created_at, id";
         const SELECT_PG: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts WHERE call_id = $1 ORDER BY created_at, id";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows = sqlx::query(SELECT).bind(&call_id).fetch_all(pool).await?;
                 let mut transcripts = Vec::with_capacity(rows.len());
                 for row in &rows {
                     transcripts.push(transcript_from_sqlite_row(row)?);
                 }
+                for transcript in &mut transcripts {
+                    self.decrypt_transcript(transcript)?;
+                }
                 Ok(transcripts)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(SELECT_PG)
                     .bind(&call_id)
                     .fetch_all(pool)
@@ -612,6 +766,9 @@ impl Store {
                 let mut transcripts = Vec::with_capacity(rows.len());
                 for row in &rows {
                     transcripts.push(transcript_from_pg_row(row)?);
+                }
+                for transcript in &mut transcripts {
+                    self.decrypt_transcript(transcript)?;
                 }
                 Ok(transcripts)
             }
@@ -632,20 +789,26 @@ impl Store {
         let limit = limit.clamp(1, 500) as i64;
         const SELECT: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts ORDER BY created_at DESC, id DESC LIMIT ?";
         const SELECT_PG: &str = "SELECT id, call_id, session_id, source, source_path, text, is_final, confidence, created_at FROM transcripts ORDER BY created_at DESC, id DESC LIMIT $1";
-        match self {
-            Store::Sqlite(pool) => {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
                 let rows = sqlx::query(SELECT).bind(limit).fetch_all(pool).await?;
                 let mut transcripts = Vec::with_capacity(rows.len());
                 for row in &rows {
                     transcripts.push(transcript_from_sqlite_row(row)?);
                 }
+                for transcript in &mut transcripts {
+                    self.decrypt_transcript(transcript)?;
+                }
                 Ok(transcripts)
             }
-            Store::Postgres(pool) => {
+            StoreBackend::Postgres(pool) => {
                 let rows = sqlx::query(SELECT_PG).bind(limit).fetch_all(pool).await?;
                 let mut transcripts = Vec::with_capacity(rows.len());
                 for row in &rows {
                     transcripts.push(transcript_from_pg_row(row)?);
+                }
+                for transcript in &mut transcripts {
+                    self.decrypt_transcript(transcript)?;
                 }
                 Ok(transcripts)
             }
@@ -896,6 +1059,216 @@ mod tests {
         );
         let recent = store.recent_transcripts(1).await.expect("recent");
         assert_eq!(recent, vec![final_row]);
+    }
+
+    #[tokio::test]
+    async fn encrypts_sensitive_fields_at_rest_and_decrypts_on_read() {
+        use crate::field_crypto::FieldCipher;
+        let cipher = Arc::new(FieldCipher::from_secret("field-test-key").expect("cipher"));
+        let store = memory_store().await.with_cipher(Some(cipher));
+        assert!(store.encrypted());
+        let call_id = call_uuid("call-enc-1");
+        let mut metadata = HashMap::new();
+        metadata.insert("call_ref".to_string(), "call-enc-1".to_string());
+        let start = Cdr {
+            id: Uuid::new_v4(),
+            call_id,
+            linked_id: None,
+            event_type: CdrEventType::Start,
+            timestamp: at(1_700_000_000),
+            from: "alice-secret".to_string(),
+            to: "bob-secret".to_string(),
+            from_name: Some("Alice Secret".to_string()),
+            to_name: Some("Bob Secret".to_string()),
+            direction: CallDirection::Inbound,
+            queue_id: None,
+            agent_id: None,
+            duration_secs: 0,
+            billable_secs: 0,
+            hold_time_secs: 0,
+            talk_time_secs: 0,
+            wrap_up_time_secs: 0,
+            ring_time_secs: 0,
+            wait_time_secs: 0,
+            disconnection_cause: DisconnectCause::NormalClearing,
+            recording_path: Some("recordings/secret-name.wav".to_string()),
+            metadata: metadata.clone(),
+        };
+        store.save_cdr(&start).await.expect("save cdr");
+        let mut extra = HashMap::new();
+        extra.insert("digit".to_string(), "7".to_string());
+        extra.insert("call_ref".to_string(), "call-enc-1".to_string());
+        let event = CelEvent {
+            id: Uuid::new_v4(),
+            call_id,
+            event_time: at(1_700_000_010),
+            event_type: CelEventType::DTMF,
+            channel: "SIP/alice-secret".to_string(),
+            channel_state: ChannelState::Up,
+            application: Some("DTMF".to_string()),
+            application_data: Some("7".to_string()),
+            extra: extra.clone(),
+        };
+        store.save_cel(&event).await.expect("save cel");
+        let recording = RecordingRecord {
+            id: Uuid::new_v4(),
+            call_id,
+            path: "recordings/secret-name.wav".to_string(),
+            mode: "mono".to_string(),
+            format: "wav".to_string(),
+            started_at: at(1_700_000_020),
+            duration_secs: None,
+        };
+        store
+            .save_recording(&recording)
+            .await
+            .expect("save recording");
+        let transcript = TranscriptRecord {
+            id: Uuid::new_v4(),
+            call_id,
+            session_id: Some("session-secret".to_string()),
+            source: "live".to_string(),
+            source_path: Some("recordings/secret-name.wav".to_string()),
+            text: "very secret words".to_string(),
+            is_final: true,
+            confidence: 0.9,
+            created_at: at(1_700_000_030),
+        };
+        store
+            .save_transcript(&transcript)
+            .await
+            .expect("save transcript");
+
+        assert_eq!(
+            store.cdrs_for_call_ref("call-enc-1").await.expect("cdrs"),
+            vec![start.clone()]
+        );
+        assert_eq!(
+            store.cel_for_call_ref("call-enc-1").await.expect("cel"),
+            vec![event]
+        );
+        assert_eq!(
+            store
+                .recordings_for_call_ref("call-enc-1")
+                .await
+                .expect("recordings"),
+            vec![recording]
+        );
+        assert_eq!(
+            store
+                .transcripts_for_call_ref("call-enc-1")
+                .await
+                .expect("transcripts"),
+            vec![transcript.clone()]
+        );
+
+        let StoreBackend::Sqlite(pool) = &store.backend else {
+            panic!("expected sqlite backend");
+        };
+        let cdr_raw: String = sqlx::query_scalar("SELECT data FROM cdr LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("raw cdr");
+        assert!(!cdr_raw.contains("alice-secret"));
+        assert!(!cdr_raw.contains("bob-secret"));
+        assert!(cdr_raw.contains("enc:v1:"));
+        let cel_raw: String = sqlx::query_scalar("SELECT data FROM cel LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("raw cel");
+        assert!(!cel_raw.contains("alice-secret"));
+        assert!(cel_raw.contains("enc:v1:"));
+        let path_raw: String = sqlx::query_scalar("SELECT path FROM recordings LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("raw recording path");
+        assert!(!path_raw.contains("secret-name"));
+        assert!(path_raw.starts_with("enc:v1:"));
+        let text_raw: String = sqlx::query_scalar("SELECT text FROM transcripts LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("raw transcript text");
+        assert!(!text_raw.contains("secret words"));
+        assert!(text_raw.starts_with("enc:v1:"));
+        let source_raw: Option<String> =
+            sqlx::query_scalar("SELECT source_path FROM transcripts LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .expect("raw transcript source path");
+        assert!(source_raw.expect("source path").starts_with("enc:v1:"));
+
+        // Legacy plaintext rows remain readable when a key is configured.
+        let legacy_call = call_uuid("call-legacy");
+        let legacy = Cdr {
+            id: Uuid::new_v4(),
+            call_id: legacy_call,
+            from: "legacy-from".to_string(),
+            to: "legacy-to".to_string(),
+            ..start
+        };
+        let data = serde_json::to_string(&legacy).expect("legacy json");
+        sqlx::query(
+            "INSERT INTO cdr (id, call_id, event_type, timestamp, data) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(legacy.id.to_string())
+        .bind(legacy_call.to_string())
+        .bind("Start")
+        .bind(unix_nanos(legacy.timestamp))
+        .bind(&data)
+        .execute(pool)
+        .await
+        .expect("insert legacy cdr");
+        assert_eq!(
+            store
+                .cdrs_for_call_ref("call-legacy")
+                .await
+                .expect("legacy cdr readable"),
+            vec![legacy]
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_encryption_key_fails_to_read_ciphertext() {
+        use crate::field_crypto::FieldCipher;
+        let dir = std::env::temp_dir().join(format!("rusterisk-store-cipher-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite://{}", dir.join("pbx.db").display());
+        let store = Store::connect(&url)
+            .await
+            .expect("connect")
+            .with_cipher(Some(Arc::new(
+                FieldCipher::from_secret("key-a").expect("cipher"),
+            )));
+        store.migrate().await.expect("migrate");
+        store
+            .save_transcript(&TranscriptRecord {
+                id: Uuid::new_v4(),
+                call_id: call_uuid("call-enc-1"),
+                session_id: None,
+                source: "live".to_string(),
+                source_path: None,
+                text: "hidden".to_string(),
+                is_final: true,
+                confidence: 0.9,
+                created_at: at(1),
+            })
+            .await
+            .expect("save");
+        store.close().await;
+
+        let wrong = Store::connect(&url)
+            .await
+            .expect("reconnect")
+            .with_cipher(Some(Arc::new(
+                FieldCipher::from_secret("key-b").expect("wrong cipher"),
+            )));
+        let error = wrong
+            .transcripts_for_call_ref("call-enc-1")
+            .await
+            .expect_err("wrong key rejected");
+        assert!(matches!(error, StoreError::Crypto(_)), "got {error:?}");
+        wrong.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

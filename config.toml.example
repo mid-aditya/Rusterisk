@@ -81,6 +81,12 @@ advertise_ip = "127.0.0.1"
 # fail2ban_window_secs = 300
 # fail2ban_ban_secs = 600
 
+# Optional AES-256-GCM field encryption key for sensitive persisted fields
+# (CDR caller/callee data/metadata, CEL channel/DTMF/extra, recording paths,
+# transcript text/source_path). Env RUSTERISK_FIELD_ENCRYPTION_KEY overrides it.
+# Keep the key stable: existing ciphertext cannot be read with a different key.
+# field_encryption_key = "change-me-field-key"
+
 [webrtc]
 # Optional str0m WebRTC SFU lifecycle.
 # enabled = false

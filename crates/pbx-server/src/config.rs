@@ -1,6 +1,7 @@
 use std::path::Path;
+use std::sync::Arc;
 
-use pbx_acd::RouteStrategy;
+use pbx_acd::{FieldCipher, RouteStrategy};
 use pbx_core::{Aor, Auth, Endpoint, Identify, Trunk};
 use serde::Deserialize;
 
@@ -230,6 +231,8 @@ pub struct SecurityConfig {
     pub fail2ban_window_secs: u64,
     #[serde(default = "default_fail2ban_ban_secs")]
     pub fail2ban_ban_secs: u64,
+    #[serde(default)]
+    pub field_encryption_key: Option<String>,
 }
 
 impl Default for SecurityConfig {
@@ -241,6 +244,7 @@ impl Default for SecurityConfig {
             fail2ban_max_failures: None,
             fail2ban_window_secs: default_fail2ban_window_secs(),
             fail2ban_ban_secs: default_fail2ban_ban_secs(),
+            field_encryption_key: None,
         }
     }
 }
@@ -559,6 +563,24 @@ impl Config {
         })?;
         Ok(toml::from_str(&text)?)
     }
+
+    pub fn field_cipher(&self) -> anyhow::Result<Option<Arc<FieldCipher>>> {
+        let secret = self
+            .security
+            .field_encryption_key
+            .clone()
+            .or_else(|| std::env::var("RUSTERISK_FIELD_ENCRYPTION_KEY").ok());
+        match secret
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(secret) => {
+                let cipher = FieldCipher::from_secret(&secret)?;
+                Ok(Some(Arc::new(cipher)))
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 impl Default for Config {
@@ -665,6 +687,25 @@ vad_enabled = false
     }
 
     #[test]
+    fn field_encryption_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[security]
+field_encryption_key = "field-secret"
+"#,
+        )
+        .expect("security config parses");
+        assert_eq!(
+            config.security.field_encryption_key.as_deref(),
+            Some("field-secret")
+        );
+        assert!(config.field_cipher().expect("cipher builds").is_some());
+    }
+
+    #[test]
     fn example_config_parses() {
         let text = include_str!("../../../config.toml.example");
         let config: Config = toml::from_str(text).expect("config.toml.example must parse");
@@ -679,6 +720,7 @@ vad_enabled = false
         assert!(config.security.acl.is_empty());
         assert!(config.security.rate_limit_burst.is_none());
         assert!(config.security.fail2ban_max_failures.is_none());
+        assert!(config.security.field_encryption_key.is_none());
         assert!(!config.webrtc.enabled);
         assert_eq!(config.webrtc.bind_ip, "0.0.0.0");
         assert!(!config.turn.enabled);

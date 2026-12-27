@@ -123,9 +123,28 @@ Transcripts:
 | `fail2ban_max_failures` | none | Auth failures before an in-process ban |
 | `fail2ban_window_secs` | `300` | Failure counting window |
 | `fail2ban_ban_secs` | `600` | Ban duration |
+| `field_encryption_key` | none | AES-256-GCM key secret for sensitive persisted fields (`RUSTERISK_FIELD_ENCRYPTION_KEY` overrides) |
 
 Security events are logged as `SECURITY ...` lines (target
 `rusterisk::security`) for external fail2ban filters.
+
+### Sensitive field encryption
+
+When `field_encryption_key` (or `RUSTERISK_FIELD_ENCRYPTION_KEY`) is set, the
+storage layer encrypts sensitive fields before writing and decrypts them on
+read; existing plaintext rows remain readable (backward compatible):
+
+- CDR: `from`, `to`, `from_name`, `to_name`, `recording_path`, and all
+  `metadata` values.
+- CEL: `channel`, `application_data`, and all `extra` values.
+- Recordings: `path`.
+- Transcripts: `text` and `source_path`.
+
+Values are stored as `enc:v1:<base64(nonce||ciphertext+tag)>` using AES-256-GCM
+with a SHA-256-derived key from the configured secret and the field name as
+associated data. The same key is used by `pbx-server transcribe` for offline
+transcripts. Backups contain ciphertext, so restore with the same key; changing
+or losing the key makes encrypted rows unreadable.
 
 ## `[webrtc]` and `[turn]`
 

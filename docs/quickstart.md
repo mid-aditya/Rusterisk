@@ -168,6 +168,9 @@ bridges the caller's media to it.
 - Metrics: open `http://localhost:9090/metrics` (or `GET /metrics` on the
   console with an admin token). Look for `rusterisk_calls_total` and
   `rusterisk_calls_active`.
+- Field encryption: set `[security] field_encryption_key = "..."` (or
+  `RUSTERISK_FIELD_ENCRYPTION_KEY`) to encrypt sensitive CDR/CEL/recording/
+  transcript fields in storage; keep the key stable across restarts/restores.
 - Capture: set `[capture] enabled = true` (and mount `captures/` to a volume)
   to get one `.pcap` per `Call-ID` containing SIP + RTP/RTCP; open it in
   Wireshark (see [operations.md](operations.md)).
