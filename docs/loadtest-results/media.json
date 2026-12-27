@@ -1,0 +1,90 @@
+{
+  "generated_at_unix": 1798369583,
+  "mode": "media",
+  "levels": [
+    {
+      "calls": 100,
+      "succeeded": 100,
+      "failed": 0,
+      "concurrency": 100,
+      "wall_ms": 12.0597,
+      "setup_ms": {
+        "p50": 0.35159999999999997,
+        "p95": 3.1289,
+        "p99": 3.1803,
+        "max": 3.1893
+      },
+      "total_ms": {
+        "p50": 0.4208,
+        "p95": 3.2445999999999997,
+        "p99": 3.3357,
+        "max": 3.3428
+      },
+      "call_throughput_calls_per_sec": 8292.080234168347,
+      "error_samples": []
+    },
+    {
+      "calls": 500,
+      "succeeded": 500,
+      "failed": 0,
+      "concurrency": 500,
+      "wall_ms": 35.9612,
+      "setup_ms": {
+        "p50": 0.2969,
+        "p95": 0.739,
+        "p99": 1.5662,
+        "max": 1.9317
+      },
+      "total_ms": {
+        "p50": 0.3583,
+        "p95": 0.8652,
+        "p99": 1.6301,
+        "max": 2.0461
+      },
+      "call_throughput_calls_per_sec": 13903.874175500261,
+      "error_samples": []
+    },
+    {
+      "calls": 1000,
+      "succeeded": 1000,
+      "failed": 0,
+      "concurrency": 1000,
+      "wall_ms": 77.9867,
+      "setup_ms": {
+        "p50": 0.36479999999999996,
+        "p95": 0.6869000000000001,
+        "p99": 0.8942000000000001,
+        "max": 1.3985
+      },
+      "total_ms": {
+        "p50": 0.4309,
+        "p95": 0.7628,
+        "p99": 0.9951999999999999,
+        "max": 1.4612
+      },
+      "call_throughput_calls_per_sec": 12822.699255129399,
+      "error_samples": []
+    },
+    {
+      "calls": 5000,
+      "succeeded": 5000,
+      "failed": 0,
+      "concurrency": 5000,
+      "wall_ms": 502.50030000000004,
+      "setup_ms": {
+        "p50": 0.4349,
+        "p95": 0.727,
+        "p99": 0.9942,
+        "max": 22.4339
+      },
+      "total_ms": {
+        "p50": 0.5113,
+        "p95": 0.8226,
+        "p99": 1.098,
+        "max": 22.486099999999997
+      },
+      "call_throughput_calls_per_sec": 9950.242815775433,
+      "error_samples": []
+    }
+  ]
+}

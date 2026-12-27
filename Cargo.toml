@@ -9,6 +9,7 @@ members = [
     "crates/pbx-ai-bridge",
     "crates/pbx-api",
     "crates/pbx-fax",
+    "crates/pbx-loadtest",
     "crates/pbx-server",
 ]
 

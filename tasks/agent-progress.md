@@ -392,7 +392,15 @@ Gerbang Epic 7: AI menjawab, bisa diinterupsi, transkrip tersimpan.
 
 ## Epic 8 — Skala/HA
 
-- [ ] **R-801** Load test 100/500/1000/5000 panggilan
+- [x] **R-801** Load test 100/500/1000/5000 panggilan — 2026-12-24
+  - `crates/pbx-loadtest/` (crate baru, workspace member): binary `pbx-loadtest` + lib; arg `--calls 100,500,1000,5000`, `--mode media|signaling`, `--json-out <path>`; tiap level membuat `SipHandler` + registrar baru (satu callee tetap `bob`), menjalankan semua N panggilan konkuren (task per panggilan) dengan alur nyata `SipHandler`: INVITE (opsional SDP offer) → forwarded INVITE → 200 OK (opsional SDP answer → bind `RtpRelay`) → ACK → BYE → 200/forwarded BYE; mode `media` mengikat relay RTP (2 UDP socket per panggilan), mode `signaling` tanpa SDP/relay.
+  - Metrik JSON: `succeeded`, `failed`, `concurrency`, `wall_ms`, `setup_ms`/`total_ms` (p50/p95/p99/max), `call_throughput_calls_per_sec`, `error_samples`; helper `parse_levels`, percentile; tes `crates/pbx-loadtest/tests/load_smoke.rs` (10 panggilan media + 10 signaling, semua sukses) + unit `parses_level_lists_and_percentiles`.
+  - `docs/loadtest.md`: definisi metrik, cara reproduksi (PowerShell/bash), environment tercatat, tabel hasil, limitasi jujur; `scripts/loadtest.ps1` dan `scripts/loadtest.sh`.
+  - Hasil terukur (Windows 11 Pro 10.0.26300, AMD Ryzen 7 4700U, 16 GB RAM, rustc/cargo 1.100.0, release thin-LTO, `generated_at_unix=1798369583`, raw JSON di `docs/loadtest-results/media.json` dan `signaling.json`): mode media 100/500/1000/5000 semuanya sukses 0 failed — wall 12.1/36.0/78.0/502.5 ms, setup p99 3.18/1.57/0.89/0.99 ms, throughput 8,292/13,904/12,823/9,950 calls/sec; mode signaling semua sukses 0 failed — wall 3.3/12.0/23.2/147.0 ms, setup p99 0.71/0.51/0.37/0.51 ms, throughput 30,066/41,741/43,013/34,006 calls/sec.
+  - `README.md` diperbarui (baris status Load testing, link docs, test command, baseline 385).
+  - Catatan jujur: harness in-process terhadap `SipHandler` (bukan SIPp/UDP network nyata), tanpa packet loss/NAT/jitter/digest auth/TLS/endpoint remote; satu callee AOR; tidak mengirim paket media (mode media hanya bind relay/socket/task); storage/webhook/metrics/console/capture tidak diaktifkan; 5000 panggilan media mengikat 10.000 UDP socket in-process sehingga bergantung limit port OS; hasil satu mesin/run dan bukan jaminan kapasitas produksi; belum menguji beban panggilan dengan audio RTP nyata atau beban campuran ACD/AI.
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-loadtest` → 2 passed (1 unit + 1 integration smoke); `.\target\release\pbx-loadtest.exe --calls 100,500,1000,5000 --mode media --json-out docs\loadtest-results\media.json` dan `--mode signaling` keduanya 100/500/1000/5000 sukses 0 failed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **385 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 - [ ] **R-802** Persistensi registrar/dialog + pemulihan restart
 - [ ] **R-803** Multi-node locator/transfer/CDR single-writer
 - [ ] **R-804** Zero-downtime upgrade

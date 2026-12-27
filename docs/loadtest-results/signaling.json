@@ -1,0 +1,90 @@
+{
+  "generated_at_unix": 1798369583,
+  "mode": "signaling",
+  "levels": [
+    {
+      "calls": 100,
+      "succeeded": 100,
+      "failed": 0,
+      "concurrency": 100,
+      "wall_ms": 3.326,
+      "setup_ms": {
+        "p50": 0.0862,
+        "p95": 0.5048,
+        "p99": 0.713,
+        "max": 0.9803
+      },
+      "total_ms": {
+        "p50": 0.1486,
+        "p95": 0.6461,
+        "p99": 0.9197,
+        "max": 1.0299
+      },
+      "call_throughput_calls_per_sec": 30066.145520144317,
+      "error_samples": []
+    },
+    {
+      "calls": 500,
+      "succeeded": 500,
+      "failed": 0,
+      "concurrency": 500,
+      "wall_ms": 11.9786,
+      "setup_ms": {
+        "p50": 0.0877,
+        "p95": 0.2218,
+        "p99": 0.5099,
+        "max": 1.7191999999999998
+      },
+      "total_ms": {
+        "p50": 0.14770000000000003,
+        "p95": 0.3424,
+        "p99": 0.6872,
+        "max": 1.7856
+      },
+      "call_throughput_calls_per_sec": 41741.104970530774,
+      "error_samples": []
+    },
+    {
+      "calls": 1000,
+      "succeeded": 1000,
+      "failed": 0,
+      "concurrency": 1000,
+      "wall_ms": 23.2487,
+      "setup_ms": {
+        "p50": 0.0917,
+        "p95": 0.13779999999999998,
+        "p99": 0.3679,
+        "max": 0.683
+      },
+      "total_ms": {
+        "p50": 0.152,
+        "p95": 0.254,
+        "p99": 0.4793,
+        "max": 0.7736000000000001
+      },
+      "call_throughput_calls_per_sec": 43013.15772494806,
+      "error_samples": []
+    },
+    {
+      "calls": 5000,
+      "succeeded": 5000,
+      "failed": 0,
+      "concurrency": 5000,
+      "wall_ms": 147.0342,
+      "setup_ms": {
+        "p50": 0.125,
+        "p95": 0.1926,
+        "p99": 0.5088,
+        "max": 1.3979000000000001
+      },
+      "total_ms": {
+        "p50": 0.2062,
+        "p95": 0.3458,
+        "p99": 0.704,
+        "max": 1.8719999999999999
+      },
+      "call_throughput_calls_per_sec": 34005.69391338886,
+      "error_samples": []
+    }
+  ]
+}
