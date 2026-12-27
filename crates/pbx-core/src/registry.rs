@@ -55,6 +55,12 @@ impl Registry {
     /// one AOR can hold multiple bindings (parallel forking).
     pub fn register(&self, endpoint: ContactBinding) -> Result<(), CoreError> {
         let _ = self.tx.send(Event::EndpointRegistered(endpoint.clone()));
+        self.restore_registration(endpoint);
+        Ok(())
+    }
+
+    /// Insert a persisted registration during startup without re-publishing an event.
+    pub fn restore_registration(&self, endpoint: ContactBinding) {
         let aor = endpoint.aor.clone();
         let identity = contact_identity(&endpoint.contact);
         let mut bindings = self.endpoints.entry(aor).or_default();
@@ -66,7 +72,6 @@ impl Registry {
         } else {
             bindings.push(endpoint);
         }
-        Ok(())
     }
 
     pub fn unregister(&self, aor: &str) -> Option<ContactBinding> {
@@ -99,6 +104,12 @@ impl Registry {
         if empty {
             self.endpoints.remove(aor);
         }
+        if let Some(contact) = &removed {
+            let _ = self.tx.send(Event::EndpointContactRemoved {
+                aor: aor.to_string(),
+                contact: contact.contact.clone(),
+            });
+        }
         if removed.is_some() && empty {
             let _ = self.tx.send(Event::EndpointUnregistered {
                 aor: aor.to_string(),
@@ -117,11 +128,25 @@ impl Registry {
             .collect();
         for aor in aors {
             let mut empty = false;
+            let mut expired_contacts = Vec::new();
             if let Some(mut bindings) = self.endpoints.get_mut(&aor) {
                 let before = bindings.len();
-                bindings.retain(|ep| !ep.is_expired());
+                bindings.retain(|ep| {
+                    if ep.is_expired() {
+                        expired_contacts.push(ep.contact.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
                 removed += before - bindings.len();
                 empty = bindings.is_empty();
+            }
+            for contact in expired_contacts {
+                let _ = self.tx.send(Event::EndpointContactRemoved {
+                    aor: aor.clone(),
+                    contact,
+                });
             }
             if empty {
                 self.endpoints.remove(&aor);
@@ -134,8 +159,16 @@ impl Registry {
     /// Return all non-expired bindings for an AOR, evicting expired contacts.
     pub fn lookup_all(&self, aor: &str) -> Result<Vec<ContactBinding>, CoreError> {
         let mut empty = false;
+        let mut expired_contacts = Vec::new();
         let result = if let Some(mut bindings) = self.endpoints.get_mut(aor) {
-            bindings.retain(|ep| !ep.is_expired());
+            bindings.retain(|ep| {
+                if ep.is_expired() {
+                    expired_contacts.push(ep.contact.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             if bindings.is_empty() {
                 empty = true;
                 Vec::new()
@@ -146,8 +179,17 @@ impl Registry {
             empty = true;
             Vec::new()
         };
+        for contact in expired_contacts {
+            let _ = self.tx.send(Event::EndpointContactRemoved {
+                aor: aor.to_string(),
+                contact,
+            });
+        }
         if empty {
             self.endpoints.remove(aor);
+            let _ = self.tx.send(Event::EndpointUnregistered {
+                aor: aor.to_string(),
+            });
             return Err(CoreError::EndpointNotFound(aor.to_string()));
         }
         Ok(result)

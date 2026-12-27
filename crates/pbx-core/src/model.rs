@@ -34,7 +34,7 @@ impl Transport {
 }
 
 /// A registered contact binding (device/softphone) under an AOR.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactBinding {
     /// User part registered (e.g. `alice`).
     pub aor: AorId,
@@ -59,7 +59,7 @@ impl ContactBinding {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CallState {
     /// Initial state after INVITE sent (UAC) or received (UAS)
     Trying,
@@ -74,7 +74,7 @@ pub enum CallState {
 }
 
 /// Dialog role per RFC 3261.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DialogRole {
     /// User Agent Client (caller)
     Uac,

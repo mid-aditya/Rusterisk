@@ -6,12 +6,13 @@ use std::time::SystemTime;
 
 use pbx_acd::store::call_uuid;
 use pbx_acd::{
-    CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, DisconnectCause,
-    RecordingRecord, Store, TranscriptRecord,
+    CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, DialogRecord,
+    DisconnectCause, RecordingRecord, Store, TranscriptRecord,
 };
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
 use pbx_core::model::CallState;
+use pbx_core::registry::Registry;
 use pbx_core::Aor;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -46,6 +47,54 @@ impl StorageWriter {
 
     async fn persist(&mut self, event: Event) -> Result<(), pbx_acd::StoreError> {
         match event {
+            Event::EndpointRegistered(binding) => {
+                self.store.save_registration(&binding).await?;
+                debug!(aor = %binding.aor, contact = %binding.contact, "persisted registration");
+            }
+            Event::EndpointContactRemoved { aor, contact } => {
+                self.store.delete_registration(&aor, &contact).await?;
+                debug!(aor = %aor, contact = %contact, "removed persisted registration");
+            }
+            Event::EndpointUnregistered { aor } => {
+                self.store.delete_registrations_for_aor(&aor).await?;
+                debug!(aor = %aor, "removed persisted registrations for AOR");
+            }
+            Event::DialogUpdated {
+                call_id,
+                local_tag,
+                remote_tag,
+                role,
+                state,
+                local_cseq,
+                remote_cseq,
+                target,
+                remote_addr,
+                peer_key,
+                route_target,
+                record_file,
+            } => {
+                let dialog = DialogRecord {
+                    call_id,
+                    local_tag,
+                    remote_tag,
+                    role,
+                    state,
+                    local_cseq,
+                    remote_cseq,
+                    target,
+                    remote_addr,
+                    peer_key,
+                    route_target,
+                    record_file,
+                    updated_at: SystemTime::now(),
+                };
+                self.store.save_dialog(&dialog).await?;
+                debug!(call_id = %dialog.call_id, local_tag = %dialog.local_tag, "persisted dialog leg");
+            }
+            Event::DialogRemoved { call_id, local_tag } => {
+                self.store.delete_dialog(&call_id, &local_tag).await?;
+                debug!(call_id = %call_id, local_tag = %local_tag, "removed persisted dialog leg");
+            }
             Event::CallCreated(session) => {
                 let now = SystemTime::now();
                 let call_id = call_uuid(&session.call_id);
@@ -327,6 +376,25 @@ pub async fn load_endpoints(
     Ok(loaded)
 }
 
+pub async fn load_registrations(
+    store: &Store,
+    registry: &Registry,
+) -> Result<usize, pbx_acd::StoreError> {
+    let registrations = store.load_registrations().await?;
+    let mut loaded = 0;
+    for binding in registrations {
+        if binding.is_expired() {
+            store
+                .delete_registration(&binding.aor, &binding.contact)
+                .await?;
+            continue;
+        }
+        registry.restore_registration(binding);
+        loaded += 1;
+    }
+    Ok(loaded)
+}
+
 pub fn spawn_storage_pump(
     mut writer: StorageWriter,
     mut events: broadcast::Receiver<Event>,
@@ -529,6 +597,118 @@ mod tests {
             .iter()
             .any(|row| row.text == "hello world" && row.is_final));
         assert!(rows.iter().any(|row| row.text == "hel" && !row.is_final));
+    }
+
+    #[tokio::test]
+    async fn persists_registrations_and_dialogs_and_restores_contacts() {
+        use pbx_core::events::Event;
+        use pbx_core::model::{CallState, ContactBinding, DialogRole, Transport};
+
+        let store = memory_store().await;
+        let mut writer = StorageWriter::new(store.clone());
+        let binding = ContactBinding {
+            aor: "bob".to_string(),
+            contact: "<sip:bob@127.0.0.1:6000>".to_string(),
+            transport: Transport::Udp,
+            source: "127.0.0.1:6000".parse().expect("source"),
+            expires: 300,
+            registered_at: SystemTime::now(),
+        };
+        writer
+            .handle_event(Event::EndpointRegistered(binding.clone()))
+            .await;
+        assert_eq!(
+            store.load_registrations().await.expect("registrations"),
+            vec![binding.clone()]
+        );
+        writer
+            .handle_event(Event::EndpointContactRemoved {
+                aor: "bob".to_string(),
+                contact: binding.contact.clone(),
+            })
+            .await;
+        assert!(store
+            .load_registrations()
+            .await
+            .expect("registrations removed")
+            .is_empty());
+        writer
+            .handle_event(Event::EndpointRegistered(binding.clone()))
+            .await;
+        writer
+            .handle_event(Event::EndpointUnregistered {
+                aor: "bob".to_string(),
+            })
+            .await;
+        assert!(store
+            .load_registrations()
+            .await
+            .expect("registrations removed for aor")
+            .is_empty());
+
+        writer
+            .handle_event(Event::DialogUpdated {
+                call_id: "call-persist-dialog".to_string(),
+                local_tag: "local-1".to_string(),
+                remote_tag: Some("remote-1".to_string()),
+                role: DialogRole::Uas,
+                state: CallState::Established,
+                local_cseq: 1,
+                remote_cseq: Some(2),
+                target: Some("sip:bob@127.0.0.1:6000".to_string()),
+                remote_addr: "127.0.0.1:6000".to_string(),
+                peer_key: "call-persist-dialog;local-2".to_string(),
+                route_target: Some("bob".to_string()),
+                record_file: None,
+            })
+            .await;
+        let dialogs = store.dialogs().await.expect("dialogs");
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].call_id, "call-persist-dialog");
+        assert_eq!(dialogs[0].state, CallState::Established);
+        assert_eq!(dialogs[0].role, DialogRole::Uas);
+        writer
+            .handle_event(Event::DialogRemoved {
+                call_id: "call-persist-dialog".to_string(),
+                local_tag: "local-1".to_string(),
+            })
+            .await;
+        assert!(store.dialogs().await.expect("dialogs removed").is_empty());
+
+        let active = ContactBinding {
+            aor: "bob".to_string(),
+            contact: "<sip:bob@127.0.0.1:6000>".to_string(),
+            transport: Transport::Udp,
+            source: "127.0.0.1:6000".parse().expect("source"),
+            expires: 300,
+            registered_at: SystemTime::now(),
+        };
+        let expired = ContactBinding {
+            aor: "bob".to_string(),
+            contact: "<sip:bob@127.0.0.1:6001>".to_string(),
+            source: "127.0.0.1:6001".parse().expect("expired source"),
+            expires: 1,
+            registered_at: SystemTime::now() - std::time::Duration::from_secs(10),
+            ..active.clone()
+        };
+        store.save_registration(&active).await.expect("save active");
+        store
+            .save_registration(&expired)
+            .await
+            .expect("save expired");
+        let registry = Registry::new().0;
+        let loaded = load_registrations(&store, &registry)
+            .await
+            .expect("load registrations");
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            registry.lookup("bob").expect("active contact").source,
+            active.source
+        );
+        assert_eq!(
+            store.load_registrations().await.expect("only active").len(),
+            1
+        );
     }
 
     #[tokio::test]

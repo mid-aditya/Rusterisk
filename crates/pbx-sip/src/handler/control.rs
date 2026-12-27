@@ -67,6 +67,26 @@ fn transfer_offer_sdp(advertise_ip: IpAddr, media_port: u16) -> String {
 }
 
 impl TransferContext {
+    fn emit_dialog(&self, key: &str) {
+        let Some(leg) = self.dialogs.get(key).map(|leg| leg.clone()) else {
+            return;
+        };
+        self.registry.send_event(Event::DialogUpdated {
+            call_id: leg.dialog.call_id.clone(),
+            local_tag: leg.dialog.local_tag.clone(),
+            remote_tag: leg.dialog.remote_tag.clone(),
+            role: leg.dialog.role,
+            state: leg.dialog.state,
+            local_cseq: leg.dialog.local_cseq,
+            remote_cseq: leg.dialog.remote_cseq,
+            target: leg.dialog.target.clone(),
+            remote_addr: leg.remote_addr.to_string(),
+            peer_key: leg.peer_key.clone(),
+            route_target: leg.route_target.clone(),
+            record_file: leg.record_file.clone(),
+        });
+    }
+
     pub(super) fn transfer_invite(
         &self,
         call_id: &str,
@@ -139,10 +159,12 @@ impl TransferContext {
             },
         );
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
-            caller_leg.peer_key = key;
+            caller_leg.peer_key = key.clone();
             caller_leg.local_ai = None;
             caller_leg.ai_session = None;
         }
+        self.emit_dialog(&key);
+        self.emit_dialog(caller_key);
         let bytes = invite.into_bytes();
         outbound
             .send(Outbound {
@@ -414,7 +436,7 @@ impl SipHandler {
         let mut dialog = Dialog::new_uac(call_id.clone(), local_tag.clone(), 1);
         dialog.target = Some(request_uri);
         dialog.local_sdp = Some(offer);
-        self.dialogs.insert(
+        self.insert_dialog(
             key,
             CallLeg {
                 dialog,
@@ -694,6 +716,7 @@ impl SipHandler {
                 current.dialog.remote_sdp = Some(String::from_utf8_lossy(&msg.body).to_string());
             }
         }
+        self.emit_dialog(&key);
         if pending.method.eq_ignore_ascii_case("INVITE") {
             let ack_uri = response_contact_uri(msg).unwrap_or(pending.target_uri);
             let ack = self.build_ack_from_response(msg, &ack_uri);
@@ -729,6 +752,7 @@ impl SipHandler {
                     .dialog
                     .uac_transition(UacEvent::Provisional(status_code));
             }
+            self.emit_dialog(source_key);
             return Some(Vec::new());
         }
         if !(200..300).contains(&status_code) {
@@ -737,10 +761,11 @@ impl SipHandler {
                     .dialog
                     .uac_transition(UacEvent::ErrorResponse(status_code));
             }
-            self.dialogs.remove(source_key);
+            self.remove_dialog(source_key);
             if let Some(mut caller) = self.dialogs.get_mut(&source_leg.peer_key) {
                 caller.peer_key.clear();
             }
+            self.emit_dialog(&source_leg.peer_key);
             debug!(call_id, status = status_code, "AI transfer failed");
             return Some(Vec::new());
         }
@@ -759,6 +784,7 @@ impl SipHandler {
             }
             let _ = leg.dialog.uac_transition(UacEvent::Success);
         }
+        self.emit_dialog(source_key);
         if has_sdp {
             if let Some(answer) = SdpSession::parse(&msg.body) {
                 if let Some(relay) = source_leg.relay.clone() {
@@ -819,6 +845,7 @@ impl SipHandler {
                         .dialog
                         .uac_transition(UacEvent::Provisional(status_code));
                 }
+                self.emit_dialog(source_key);
             }
             return Some(Vec::new());
         }
@@ -831,7 +858,7 @@ impl SipHandler {
                 }
                 self.registry
                     .set_call_state(call_id.to_string(), CallState::Terminated);
-                if let Some((_, removed)) = self.dialogs.remove(source_key) {
+                if let Some((_, removed)) = self.remove_dialog(source_key) {
                     SipHandler::stop_leg_playback(&removed);
                 }
             }
@@ -855,6 +882,7 @@ impl SipHandler {
             }
             let _ = leg.dialog.uac_transition(UacEvent::Success);
         }
+        self.emit_dialog(source_key);
         if has_sdp {
             if let Some(session) = SdpSession::parse(&msg.body) {
                 if let Some(relay) = source_leg.relay.clone() {

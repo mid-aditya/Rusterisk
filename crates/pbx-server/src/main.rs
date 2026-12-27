@@ -40,7 +40,7 @@ mod transcribe;
 mod webhook_bus;
 mod ws_bus;
 
-use storage_bus::{load_endpoints, spawn_storage_pump, StorageWriter};
+use storage_bus::{load_endpoints, load_registrations, spawn_storage_pump, StorageWriter};
 use webhook_bus::{spawn_event_pump, WebhookDispatcher};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -253,14 +253,19 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
 
     let field_cipher = config.field_cipher()?;
+    let mut restored_dialogs = Vec::new();
     let store = match &config.storage.url {
         Some(url) => {
             let store = Arc::new(Store::connect(url).await?.with_cipher(field_cipher.clone()));
             store.migrate().await?;
+            let loaded_registrations = load_registrations(&store, &registry).await?;
+            restored_dialogs = store.dialogs().await?;
             info!(
                 url = %url,
                 backend = ?store.backend(),
                 encrypted = store.encrypted(),
+                registrations = loaded_registrations,
+                dialogs = restored_dialogs.len(),
                 "storage enabled"
             );
             let writer = StorageWriter::new(store.clone());
@@ -422,6 +427,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     if let Some(capture) = &capture {
         handler_builder = handler_builder.with_capture(capture.clone());
     }
+    if !restored_dialogs.is_empty() {
+        handler_builder = handler_builder.with_restored_dialogs(restored_dialogs);
+    }
     if let Some(dialplan) = dialplan {
         handler_builder = handler_builder.with_dialplan(dialplan);
     }
@@ -565,6 +573,20 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 }
             }
             info!(?event, "core event");
+        }
+    });
+
+    // Periodically evict expired registrar contacts (also persisted via storage events).
+    let sweep_registry = registry.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let removed = sweep_registry.sweep_expired();
+            if removed > 0 {
+                info!(removed, "expired registrations swept");
+            }
         }
     });
 

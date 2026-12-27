@@ -176,7 +176,7 @@ bridges the caller's media to it.
   Wireshark (see [operations.md](operations.md)).
 - CDR: the SQLite database lives in the `rusterisk-data` volume at
   `/var/lib/rusterisk/rusterisk.db` (tables `endpoints`, `cdr`, `cel`,
-  `recordings`, `transcripts`). Use `pbx-server backup` (see [operations.md](operations.md))
+  `recordings`, `transcripts`, `registrations`, `dialogs`). Use `pbx-server backup` (see [operations.md](operations.md))
   to snapshot it.
 
 ## Troubleshooting

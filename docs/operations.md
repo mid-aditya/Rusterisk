@@ -76,6 +76,22 @@ Expand-Archive -Path backups\recordings.zip -DestinationPath . -Force
 Verify after restore: start the server, check `/health` and `/ready`, confirm
 registered endpoints and recent CDRs in the database, and place a test call.
 
+## Restart recovery
+
+When `[storage] url` is configured, `pbx-server` persists registrar contacts
+(`registrations`) and SIP dialog leg snapshots (`dialogs`). On startup:
+
+- unexpired contacts are restored into the registrar (expired rows are pruned;
+  a 30 s sweep task also evicts expired contacts at runtime);
+- active dialog legs are restored into `SipHandler`, so an in-dialog BYE after
+  restart is answered with 200 OK and forwarded to the peer, and persisted rows
+  are removed.
+
+Limitations: RTP relays/media, SDP/re-INVITE details, queue/AI/transfer state and
+in-flight call media are not restored; a restarted call cannot resume audio and
+stale dialogs remain if the remote party never sends BYE. PostgreSQL storage
+shares the same SQL path but is untested live here.
+
 ## Packet capture (SIP + RTP)
 
 Enable per-call pcap capture in `config.toml`:

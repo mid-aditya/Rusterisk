@@ -212,11 +212,20 @@ Endpoint fields: `id`, `url`, `events` (empty or `"*"` = all), `secret`
 |---|---|---|
 | `url` | none | `sqlite://...` / `:memory:` / `*.db` or `postgres://...` |
 
-Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`
-and `transcripts`.
+Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`,
+`transcripts`, `registrations` and `dialogs`.
 Stored endpoints are loaded into `EndpointStore` (overriding config IDs and
-registering their AORs). CDR/CEL/recording rows are written from the core event
-bus.
+registering their AORs). CDR/CEL/recording/transcript rows are written from the
+core event bus.
+
+Registrar contacts are persisted in `registrations` on `EndpointRegistered` and
+removed on `EndpointContactRemoved` / `EndpointUnregistered`; at startup
+unexpired contacts are restored into `Registry` and expired rows are pruned
+(a 30-second sweep task also evicts expired contacts at runtime). Active SIP
+dialog legs are persisted in `dialogs` (`DialogUpdated` / `DialogRemoved` events)
+and restored into `SipHandler` at startup, allowing in-dialog BYE after restart
+to be answered/forwarded and cleaned from storage. RTP relays, SDP negotiation
+state, queue/AI/transfer state are not restored.
 
 ## Accounts and trunks
 

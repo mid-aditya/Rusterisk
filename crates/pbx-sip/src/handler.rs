@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use fastrand;
-use pbx_acd::{AcEngine, AgentId, AgentState, QueueId, QueuedCall};
+use pbx_acd::{AcEngine, AgentId, AgentState, DialogRecord, QueueId, QueuedCall};
 use pbx_ai_bridge::{AiBridge, SessionEvent, SessionId};
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
@@ -1116,7 +1116,7 @@ impl SipHandler {
         }
         let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
         uac_dialog.target = fwd.request_uri().map(str::to_owned);
-        self.dialogs.insert(
+        self.insert_dialog(
             new_key.clone(),
             CallLeg {
                 dialog: uac_dialog,
@@ -1138,7 +1138,7 @@ impl SipHandler {
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
             caller_leg.peer_key = new_key;
         }
-        self.dialogs.remove(failed_key);
+        self.remove_dialog(failed_key);
         debug!(call_id = %call_id, target = %target, "trunk failover to next target");
         Some(vec![Outbound {
             bytes: fwd.into_bytes(),
@@ -1902,6 +1902,7 @@ impl SipHandler {
             leg.relay = Some(relay.clone());
             let _ = leg.dialog.uas_transition(UasEvent::SendSuccess);
         }
+        self.emit_dialog(caller_key);
         let audio_payload = session
             .media
             .first()
@@ -2085,14 +2086,114 @@ impl SipHandler {
         }
     }
 
+    fn emit_dialog(&self, key: &str) {
+        let Some(leg) = self.dialogs.get(key).map(|leg| leg.clone()) else {
+            return;
+        };
+        self.registry.send_event(Event::DialogUpdated {
+            call_id: leg.dialog.call_id.clone(),
+            local_tag: leg.dialog.local_tag.clone(),
+            remote_tag: leg.dialog.remote_tag.clone(),
+            role: leg.dialog.role,
+            state: leg.dialog.state,
+            local_cseq: leg.dialog.local_cseq,
+            remote_cseq: leg.dialog.remote_cseq,
+            target: leg.dialog.target.clone(),
+            remote_addr: leg.remote_addr.to_string(),
+            peer_key: leg.peer_key.clone(),
+            route_target: leg.route_target.clone(),
+            record_file: leg.record_file.clone(),
+        });
+    }
+
+    fn insert_dialog(&self, key: String, leg: CallLeg) {
+        self.dialogs.insert(key.clone(), leg);
+        self.emit_dialog(&key);
+    }
+
+    fn remove_dialog(&self, key: &str) -> Option<(String, CallLeg)> {
+        let removed = self.dialogs.remove(key);
+        if let Some((_, leg)) = &removed {
+            self.registry.send_event(Event::DialogRemoved {
+                call_id: leg.dialog.call_id.clone(),
+                local_tag: leg.dialog.local_tag.clone(),
+            });
+        }
+        removed
+    }
+
+    pub fn with_restored_dialogs(mut self, records: Vec<DialogRecord>) -> Self {
+        for record in records {
+            let Ok(remote_addr) = record.remote_addr.parse::<SocketAddr>() else {
+                warn!(
+                    call_id = %record.call_id,
+                    remote_addr = %record.remote_addr,
+                    "skipping restored dialog with invalid remote_addr"
+                );
+                continue;
+            };
+            let mut dialog = match record.role {
+                DialogRole::Uac => Dialog::new_uac(
+                    record.call_id.clone(),
+                    record.local_tag.clone(),
+                    record.local_cseq,
+                ),
+                DialogRole::Uas => Dialog::new_uas(
+                    record.call_id.clone(),
+                    record.remote_tag.clone().unwrap_or_default(),
+                    record.remote_cseq.unwrap_or(0),
+                    record.local_tag.clone(),
+                ),
+            };
+            dialog.remote_tag = record.remote_tag.clone();
+            dialog.state = record.state;
+            dialog.local_cseq = record.local_cseq;
+            dialog.remote_cseq = record.remote_cseq;
+            dialog.target = record.target.clone();
+            let key = dialog_key(&record.call_id, &record.local_tag);
+            self.dialogs.insert(
+                key,
+                CallLeg {
+                    dialog,
+                    remote_addr,
+                    relay: None,
+                    peer_key: record.peer_key,
+                    invite_request: None,
+                    codecs: Vec::new(),
+                    route_target: record.route_target,
+                    local_playback: None,
+                    record_file: record.record_file,
+                    queue: None,
+                    local_ai: None,
+                    ai_session: None,
+                    transfer_pending: false,
+                    playback_handles: empty_playback_handles(),
+                },
+            );
+        }
+        self
+    }
+
     fn transition_uas(&self, key: &str, event: UasEvent) -> Option<CallState> {
-        let mut leg = self.dialogs.get_mut(key)?;
-        leg.dialog.uas_transition(event).ok()
+        let state = {
+            let mut leg = self.dialogs.get_mut(key)?;
+            leg.dialog.uas_transition(event).ok()
+        };
+        if state.is_some() {
+            self.emit_dialog(key);
+        }
+        state
     }
 
     fn transition_uac(&self, key: &str, event: UacEvent) -> Option<CallState> {
-        let mut leg = self.dialogs.get_mut(key)?;
-        leg.dialog.uac_transition(event).ok()
+        let state = {
+            let mut leg = self.dialogs.get_mut(key)?;
+            leg.dialog.uac_transition(event).ok()
+        };
+        if state.is_some() {
+            self.emit_dialog(key);
+        }
+        state
     }
 
     /// Handle one inbound datagram and produce zero or more outbound datagrams.
@@ -2479,7 +2580,7 @@ impl SipHandler {
             uas_dialog.route_set.push(rr.to_string());
         }
 
-        self.dialogs.insert(
+        self.insert_dialog(
             caller_key.clone(),
             CallLeg {
                 dialog: uas_dialog,
@@ -2519,7 +2620,7 @@ impl SipHandler {
                 if route_target != target {
                     rewrite_request_user(&mut fwd, &route_target);
                 }
-                self.dialogs.insert(
+                self.insert_dialog(
                     callee_key.clone(),
                     CallLeg {
                         dialog: uac_dialog,
@@ -2556,7 +2657,7 @@ impl SipHandler {
             let fwd = self.build_trunk_invite(msg, &route_target, trunk, callee_tag, first_target);
             let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
             uac_dialog.target = fwd.request_uri().map(str::to_owned);
-            self.dialogs.insert(
+            self.insert_dialog(
                 callee_key.clone(),
                 CallLeg {
                     dialog: uac_dialog,
@@ -2642,7 +2743,7 @@ impl SipHandler {
         for rr in msg.header_all("Record-Route") {
             uas_dialog.route_set.push(rr.to_string());
         }
-        self.dialogs.insert(
+        self.insert_dialog(
             caller_key.clone(),
             CallLeg {
                 dialog: uas_dialog,
@@ -2828,10 +2929,10 @@ impl SipHandler {
                     addr: other_leg.remote_addr,
                 });
             }
-            self.dialogs.remove(&other_key);
+            self.remove_dialog(&other_key);
         }
 
-        self.dialogs.remove(&target_key);
+        self.remove_dialog(&target_key);
         self.trunk_routes.remove(&replaces_call_id);
         self.trunk_limits.release_call(&replaces_call_id);
 
@@ -2885,7 +2986,7 @@ impl SipHandler {
             uas_dialog.route_set.push(rr.to_string());
         }
 
-        self.dialogs.insert(
+        self.insert_dialog(
             caller_key.clone(),
             CallLeg {
                 dialog: uas_dialog,
@@ -2916,7 +3017,7 @@ impl SipHandler {
 
         let uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
 
-        self.dialogs.insert(
+        self.insert_dialog(
             callee_key.clone(),
             CallLeg {
                 dialog: uac_dialog,
@@ -3116,6 +3217,7 @@ impl SipHandler {
                 }
             }
         };
+        self.emit_dialog(&source_key);
 
         let uas_event = if status_code < 200 {
             UasEvent::SendProvisional(status_code)
@@ -3136,7 +3238,7 @@ impl SipHandler {
             self.trunk_limits.release_call(call_id);
         }
         if !forward_response {
-            self.dialogs.remove(&source_key);
+            self.remove_dialog(&source_key);
             return Vec::new();
         }
 
@@ -3154,7 +3256,7 @@ impl SipHandler {
                         }
                     }
                 }
-                self.dialogs.remove(other_key);
+                self.remove_dialog(other_key);
             }
         }
         if (200..300).contains(&status_code) {
@@ -3268,12 +3370,12 @@ impl SipHandler {
                 }
                 self.registry
                     .set_call_state(call_id.to_string(), CallState::Terminated);
-                if let Some((_, removed)) = self.dialogs.remove(&source_key) {
+                if let Some((_, removed)) = self.remove_dialog(&source_key) {
                     Self::stop_leg_playback(&removed);
                     self.stop_leg_ai(&removed);
                 }
                 if !peer_key.is_empty() {
-                    if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
+                    if let Some((_, removed)) = self.remove_dialog(&peer_key) {
                         Self::stop_leg_playback(&removed);
                         self.stop_leg_ai(&removed);
                     }
@@ -3322,7 +3424,7 @@ impl SipHandler {
                                 }
                             }
                         }
-                        self.dialogs.remove(&callee_key);
+                        self.remove_dialog(&callee_key);
                     }
                     if let Some(info) = &source_leg.queue {
                         self.release_queue_call(info, true);
@@ -3330,12 +3432,12 @@ impl SipHandler {
                     let _ = self.transition_uas(&source_key, UasEvent::SendErrorResponse(487));
                     self.registry
                         .set_call_state(call_id.to_string(), CallState::Terminated);
-                    if let Some((_, removed)) = self.dialogs.remove(&source_key) {
+                    if let Some((_, removed)) = self.remove_dialog(&source_key) {
                         Self::stop_leg_playback(&removed);
                         self.stop_leg_ai(&removed);
                     }
                     if !peer_key.is_empty() {
-                        if let Some((_, removed)) = self.dialogs.remove(&peer_key) {
+                        if let Some((_, removed)) = self.remove_dialog(&peer_key) {
                             Self::stop_leg_playback(&removed);
                             self.stop_leg_ai(&removed);
                         }
@@ -3506,7 +3608,7 @@ impl SipHandler {
 
         let new_leg_key = dialog_key(&new_call_id, &our_tag);
         let from_user = leg.dialog.remote_tag.as_deref().unwrap_or("unknown");
-        self.dialogs.insert(
+        self.insert_dialog(
             new_leg_key.clone(),
             CallLeg {
                 dialog: uac_dialog,

@@ -24,7 +24,8 @@ pub use moh::{MohConfig, MusicOnHold};
 pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
 pub use router::{RouteStrategy, Router, RoutingRule};
 pub use store::{
-    call_uuid, sqlite_file_path, Backend, RecordingRecord, Store, StoreError, TranscriptRecord,
+    call_uuid, sqlite_file_path, Backend, DialogRecord, RecordingRecord, Store, StoreError,
+    TranscriptRecord,
 };
 
 use dashmap::DashMap;

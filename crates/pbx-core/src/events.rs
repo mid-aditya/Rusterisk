@@ -1,5 +1,5 @@
 use crate::model::{
-    CallId, CallSession, CallState, ContactBinding, Subscription, SubscriptionState,
+    CallId, CallSession, CallState, ContactBinding, DialogRole, Subscription, SubscriptionState,
 };
 
 /// Events emitted on the core event bus. Sent best-effort; a missing subscriber
@@ -9,6 +9,10 @@ pub enum Event {
     EndpointRegistered(ContactBinding),
     EndpointUnregistered {
         aor: String,
+    },
+    EndpointContactRemoved {
+        aor: String,
+        contact: String,
     },
     CallCreated(CallSession),
     CallStateChanged {
@@ -50,5 +54,25 @@ pub enum Event {
     AiInterrupted {
         call_id: CallId,
         session_id: String,
+    },
+    /// Dialog state/topology snapshot for registrar/dialog persistence.
+    DialogUpdated {
+        call_id: CallId,
+        local_tag: String,
+        remote_tag: Option<String>,
+        role: DialogRole,
+        state: CallState,
+        local_cseq: u32,
+        remote_cseq: Option<u32>,
+        target: Option<String>,
+        remote_addr: String,
+        peer_key: String,
+        route_target: Option<String>,
+        record_file: Option<String>,
+    },
+    /// Dialog removed (call ended / leg torn down).
+    DialogRemoved {
+        call_id: CallId,
+        local_tag: String,
     },
 }

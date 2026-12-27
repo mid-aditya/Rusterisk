@@ -5,7 +5,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pbx_core::{Endpoint, Transport};
+use pbx_core::model::{CallState, DialogRole};
+use pbx_core::{ContactBinding, Endpoint, Transport};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -133,6 +134,32 @@ const SCHEMA: &[&str] = &[
         created_at BIGINT NOT NULL\
     )",
     "CREATE INDEX IF NOT EXISTS idx_transcripts_call_id ON transcripts(call_id)",
+    "CREATE TABLE IF NOT EXISTS registrations (\
+        aor TEXT NOT NULL,\
+        contact TEXT NOT NULL,\
+        transport TEXT NOT NULL,\
+        source TEXT NOT NULL,\
+        expires BIGINT NOT NULL,\
+        registered_at BIGINT NOT NULL,\
+        PRIMARY KEY (aor, contact)\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_registrations_aor ON registrations(aor)",
+    "CREATE TABLE IF NOT EXISTS dialogs (\
+        call_id TEXT NOT NULL,\
+        local_tag TEXT NOT NULL,\
+        remote_tag TEXT,\
+        role TEXT NOT NULL,\
+        state TEXT NOT NULL,\
+        local_cseq BIGINT NOT NULL,\
+        remote_cseq BIGINT,\
+        target TEXT,\
+        remote_addr TEXT NOT NULL,\
+        peer_key TEXT NOT NULL,\
+        route_target TEXT,\
+        record_file TEXT,\
+        updated_at BIGINT NOT NULL,\
+        PRIMARY KEY (call_id, local_tag)\
+    )",
 ];
 
 /// Recording metadata stored for a call recording file.
@@ -159,6 +186,24 @@ pub struct TranscriptRecord {
     pub is_final: bool,
     pub confidence: f32,
     pub created_at: SystemTime,
+}
+
+/// Persisted SIP dialog leg snapshot for restart recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogRecord {
+    pub call_id: String,
+    pub local_tag: String,
+    pub remote_tag: Option<String>,
+    pub role: DialogRole,
+    pub state: CallState,
+    pub local_cseq: u32,
+    pub remote_cseq: Option<u32>,
+    pub target: Option<String>,
+    pub remote_addr: String,
+    pub peer_key: String,
+    pub route_target: Option<String>,
+    pub record_file: Option<String>,
+    pub updated_at: SystemTime,
 }
 
 /// Deterministic UUID key for a SIP Call-ID string.
@@ -814,6 +859,312 @@ impl Store {
             }
         }
     }
+
+    pub async fn save_registration(&self, binding: &ContactBinding) -> Result<(), StoreError> {
+        let transport = enum_text(&binding.transport)?;
+        let source = binding.source.to_string();
+        let expires = binding.expires as i64;
+        let registered_at = unix_nanos(binding.registered_at);
+        let update = "ON CONFLICT(aor, contact) DO UPDATE SET transport = excluded.transport, source = excluded.source, expires = excluded.expires, registered_at = excluded.registered_at";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO registrations (aor, contact, transport, source, expires, registered_at) VALUES (?, ?, ?, ?, ?, ?) {update}"
+                ))
+                .bind(&binding.aor)
+                .bind(&binding.contact)
+                .bind(&transport)
+                .bind(&source)
+                .bind(expires)
+                .bind(registered_at)
+                .execute(pool)
+                .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO registrations (aor, contact, transport, source, expires, registered_at) VALUES ($1, $2, $3, $4, $5, $6) {update}"
+                ))
+                .bind(&binding.aor)
+                .bind(&binding.contact)
+                .bind(&transport)
+                .bind(&source)
+                .bind(expires)
+                .bind(registered_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_registration(&self, aor: &str, contact: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM registrations WHERE aor = ? AND contact = ?")
+                    .bind(aor)
+                    .bind(contact)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM registrations WHERE aor = $1 AND contact = $2")
+                    .bind(aor)
+                    .bind(contact)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_registrations_for_aor(&self, aor: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM registrations WHERE aor = ?")
+                    .bind(aor)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM registrations WHERE aor = $1")
+                    .bind(aor)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn load_registrations(&self) -> Result<Vec<ContactBinding>, StoreError> {
+        const SELECT: &str = "SELECT aor, contact, transport, source, expires, registered_at FROM registrations ORDER BY aor, contact";
+        let mut registrations = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    registrations.push(registration_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    registrations.push(registration_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(registrations)
+    }
+
+    pub async fn save_dialog(&self, dialog: &DialogRecord) -> Result<(), StoreError> {
+        let role = enum_text(&dialog.role)?;
+        let state = enum_text(&dialog.state)?;
+        let local_cseq = dialog.local_cseq as i64;
+        let remote_cseq = dialog.remote_cseq.map(|value| value as i64);
+        let updated_at = unix_nanos(dialog.updated_at);
+        let update = "ON CONFLICT(call_id, local_tag) DO UPDATE SET remote_tag = excluded.remote_tag, role = excluded.role, state = excluded.state, local_cseq = excluded.local_cseq, remote_cseq = excluded.remote_cseq, target = excluded.target, remote_addr = excluded.remote_addr, peer_key = excluded.peer_key, route_target = excluded.route_target, record_file = excluded.record_file, updated_at = excluded.updated_at";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO dialogs (call_id, local_tag, remote_tag, role, state, local_cseq, remote_cseq, target, remote_addr, peer_key, route_target, record_file, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) {update}"
+                ))
+                .bind(&dialog.call_id)
+                .bind(&dialog.local_tag)
+                .bind(dialog.remote_tag.as_deref())
+                .bind(&role)
+                .bind(&state)
+                .bind(local_cseq)
+                .bind(remote_cseq)
+                .bind(dialog.target.as_deref())
+                .bind(&dialog.remote_addr)
+                .bind(&dialog.peer_key)
+                .bind(dialog.route_target.as_deref())
+                .bind(dialog.record_file.as_deref())
+                .bind(updated_at)
+                .execute(pool)
+                .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO dialogs (call_id, local_tag, remote_tag, role, state, local_cseq, remote_cseq, target, remote_addr, peer_key, route_target, record_file, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) {update}"
+                ))
+                .bind(&dialog.call_id)
+                .bind(&dialog.local_tag)
+                .bind(dialog.remote_tag.as_deref())
+                .bind(&role)
+                .bind(&state)
+                .bind(local_cseq)
+                .bind(remote_cseq)
+                .bind(dialog.target.as_deref())
+                .bind(&dialog.remote_addr)
+                .bind(&dialog.peer_key)
+                .bind(dialog.route_target.as_deref())
+                .bind(dialog.record_file.as_deref())
+                .bind(updated_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_dialog(&self, call_id: &str, local_tag: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM dialogs WHERE call_id = ? AND local_tag = ?")
+                    .bind(call_id)
+                    .bind(local_tag)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM dialogs WHERE call_id = $1 AND local_tag = $2")
+                    .bind(call_id)
+                    .bind(local_tag)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn dialogs(&self) -> Result<Vec<DialogRecord>, StoreError> {
+        const SELECT: &str = "SELECT call_id, local_tag, remote_tag, role, state, local_cseq, remote_cseq, target, remote_addr, peer_key, route_target, record_file, updated_at FROM dialogs ORDER BY updated_at, call_id, local_tag";
+        let mut dialogs = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    dialogs.push(dialog_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    dialogs.push(dialog_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(dialogs)
+    }
+}
+
+fn registration_from_sqlite_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<ContactBinding, StoreError> {
+    use sqlx::Row;
+    registration_from_parts(
+        row.try_get("aor")?,
+        row.try_get("contact")?,
+        row.try_get("transport")?,
+        row.try_get("source")?,
+        row.try_get("expires")?,
+        row.try_get("registered_at")?,
+    )
+}
+
+fn registration_from_pg_row(row: &sqlx::postgres::PgRow) -> Result<ContactBinding, StoreError> {
+    use sqlx::Row;
+    registration_from_parts(
+        row.try_get("aor")?,
+        row.try_get("contact")?,
+        row.try_get("transport")?,
+        row.try_get("source")?,
+        row.try_get("expires")?,
+        row.try_get("registered_at")?,
+    )
+}
+
+fn registration_from_parts(
+    aor: String,
+    contact: String,
+    transport: String,
+    source: String,
+    expires: i64,
+    registered_at: i64,
+) -> Result<ContactBinding, StoreError> {
+    let transport = parse_enum::<Transport>(&transport)?;
+    let source = source
+        .parse()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    Ok(ContactBinding {
+        aor,
+        contact,
+        transport,
+        source,
+        expires: i64_to_u64(expires) as u32,
+        registered_at: from_unix_nanos(registered_at),
+    })
+}
+
+fn dialog_from_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<DialogRecord, StoreError> {
+    use sqlx::Row;
+    dialog_from_parts(
+        row.try_get("call_id")?,
+        row.try_get("local_tag")?,
+        row.try_get("remote_tag")?,
+        row.try_get("role")?,
+        row.try_get("state")?,
+        row.try_get("local_cseq")?,
+        row.try_get("remote_cseq")?,
+        row.try_get("target")?,
+        row.try_get("remote_addr")?,
+        row.try_get("peer_key")?,
+        row.try_get("route_target")?,
+        row.try_get("record_file")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+fn dialog_from_pg_row(row: &sqlx::postgres::PgRow) -> Result<DialogRecord, StoreError> {
+    use sqlx::Row;
+    dialog_from_parts(
+        row.try_get("call_id")?,
+        row.try_get("local_tag")?,
+        row.try_get("remote_tag")?,
+        row.try_get("role")?,
+        row.try_get("state")?,
+        row.try_get("local_cseq")?,
+        row.try_get("remote_cseq")?,
+        row.try_get("target")?,
+        row.try_get("remote_addr")?,
+        row.try_get("peer_key")?,
+        row.try_get("route_target")?,
+        row.try_get("record_file")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dialog_from_parts(
+    call_id: String,
+    local_tag: String,
+    remote_tag: Option<String>,
+    role: String,
+    state: String,
+    local_cseq: i64,
+    remote_cseq: Option<i64>,
+    target: Option<String>,
+    remote_addr: String,
+    peer_key: String,
+    route_target: Option<String>,
+    record_file: Option<String>,
+    updated_at: i64,
+) -> Result<DialogRecord, StoreError> {
+    Ok(DialogRecord {
+        call_id,
+        local_tag,
+        remote_tag,
+        role: parse_enum::<DialogRole>(&role)?,
+        state: parse_enum::<CallState>(&state)?,
+        local_cseq: i64_to_u64(local_cseq) as u32,
+        remote_cseq: remote_cseq.map(|value| i64_to_u64(value) as u32),
+        target,
+        remote_addr,
+        peer_key,
+        route_target,
+        record_file,
+        updated_at: from_unix_nanos(updated_at),
+    })
 }
 
 fn transcript_from_sqlite_row(
@@ -1059,6 +1410,101 @@ mod tests {
         );
         let recent = store.recent_transcripts(1).await.expect("recent");
         assert_eq!(recent, vec![final_row]);
+    }
+
+    #[tokio::test]
+    async fn registrations_and_dialogs_roundtrip_and_delete() {
+        let store = memory_store().await;
+        let binding = ContactBinding {
+            aor: "bob".to_string(),
+            contact: "<sip:bob@127.0.0.1:6000>".to_string(),
+            transport: Transport::Udp,
+            source: "127.0.0.1:6000".parse().expect("source"),
+            expires: 300,
+            registered_at: at(1_700_000_100),
+        };
+        store
+            .save_registration(&binding)
+            .await
+            .expect("save registration");
+        assert_eq!(
+            store
+                .load_registrations()
+                .await
+                .expect("load registrations"),
+            vec![binding.clone()]
+        );
+        let mut updated = binding.clone();
+        updated.expires = 120;
+        updated.registered_at = at(1_700_000_200);
+        store
+            .save_registration(&updated)
+            .await
+            .expect("update registration");
+        assert_eq!(
+            store.load_registrations().await.expect("load updated"),
+            vec![updated.clone()]
+        );
+        store
+            .delete_registration("bob", "<sip:bob@127.0.0.1:6000>")
+            .await
+            .expect("delete registration");
+        assert!(store
+            .load_registrations()
+            .await
+            .expect("empty registrations")
+            .is_empty());
+        store
+            .save_registration(&binding)
+            .await
+            .expect("re-save registration");
+        store
+            .delete_registrations_for_aor("bob")
+            .await
+            .expect("delete aor registrations");
+        assert!(store
+            .load_registrations()
+            .await
+            .expect("empty after aor delete")
+            .is_empty());
+
+        let dialog = DialogRecord {
+            call_id: "call-dialog-1".to_string(),
+            local_tag: "local-1".to_string(),
+            remote_tag: Some("remote-1".to_string()),
+            role: DialogRole::Uas,
+            state: CallState::Established,
+            local_cseq: 2,
+            remote_cseq: Some(3),
+            target: Some("sip:bob@127.0.0.1:6000".to_string()),
+            remote_addr: "127.0.0.1:6000".to_string(),
+            peer_key: "call-dialog-1;local-2".to_string(),
+            route_target: Some("bob".to_string()),
+            record_file: Some("recordings/call.wav".to_string()),
+            updated_at: at(1_700_000_300),
+        };
+        store.save_dialog(&dialog).await.expect("save dialog");
+        assert_eq!(
+            store.dialogs().await.expect("dialogs"),
+            vec![dialog.clone()]
+        );
+        let mut updated_dialog = dialog.clone();
+        updated_dialog.state = CallState::Terminated;
+        updated_dialog.peer_key.clear();
+        updated_dialog.updated_at = at(1_700_000_400);
+        store
+            .save_dialog(&updated_dialog)
+            .await
+            .expect("update dialog");
+        assert_eq!(
+            store.dialogs().await.expect("updated dialogs"),
+            vec![updated_dialog]
+        );
+        store
+            .delete_dialog("call-dialog-1", "local-1")
+            .await
+            .expect("delete dialog");
+        assert!(store.dialogs().await.expect("empty dialogs").is_empty());
     }
 
     #[tokio::test]
