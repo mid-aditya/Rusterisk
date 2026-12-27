@@ -68,6 +68,30 @@ Writers are flushed per packet and closed when the call reaches the Terminated
 state; late packets append to the same file. Capture files are not included in
 `pbx-server backup`; archive the capture directory separately if needed.
 
+## `[cluster]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Enable cluster membership/locator/transfer coordination (requires `[storage] url`) |
+| `node_id` | `node-1` | Unique node identifier |
+| `address` | `127.0.0.1:5060` | Signaling address advertised in the `cluster_nodes` table |
+| `role` | `active` | Free-form role label (`active` / `standby`) |
+| `heartbeat_secs` | `5` | Node heartbeat interval |
+| `node_timeout_secs` | `15` | Age after which a node row is considered inactive |
+| `lease_ttl_secs` | `10` | CDR single-writer lease TTL (renewed at half TTL) |
+| `cdr_single_writer` | `true` | Gate CDR writes to the holder of the `cdr-writer` lease |
+
+With cluster enabled, `pbx-server` upserts its node row, sends heartbeats, tries
+to acquire/renew the `cdr-writer` lease, and `StorageWriter` updates
+`cluster_locations` for endpoint registrations and call dialogs. `Store` exposes
+`save_registration`/`cluster_*` methods for nodes, locations, transfer requests
+(`pending` → `accepted` → `completed`, moving the `call` locator on accept) and
+leases (`acquire_cluster_lease`/`cluster_lease_holder`/`release_cluster_lease`).
+When `cdr_single_writer` is active, only the lease holder writes `cdr` rows;
+other nodes still persist CEL/registrations/dialogs. Nodes should be run
+active/passive because live SIP dialogs and RTP media are not transferred
+between nodes.
+
 ## `[ai]`
 
 | Key | Default | Description |
@@ -213,7 +237,8 @@ Endpoint fields: `id`, `url`, `events` (empty or `"*"` = all), `secret`
 | `url` | none | `sqlite://...` / `:memory:` / `*.db` or `postgres://...` |
 
 Startup runs idempotent migrations for `endpoints`, `cdr`, `cel`, `recordings`,
-`transcripts`, `registrations` and `dialogs`.
+`transcripts`, `registrations`, `dialogs`, `cluster_nodes`, `cluster_locations`,
+`cluster_transfers` and `cluster_leases`.
 Stored endpoints are loaded into `EndpointStore` (overriding config IDs and
 registering their AORs). CDR/CEL/recording/transcript rows are written from the
 core event bus.

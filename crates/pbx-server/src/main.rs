@@ -32,6 +32,7 @@ use pbx_sip::{
 mod backup;
 mod capture_bus;
 mod cli;
+mod cluster;
 mod config;
 mod logging;
 mod observability;
@@ -253,7 +254,11 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
 
     let field_cipher = config.field_cipher()?;
+    if config.cluster.enabled && config.storage.url.is_none() {
+        return Err(anyhow::anyhow!("cluster.enabled requires [storage] url").into());
+    }
     let mut restored_dialogs = Vec::new();
+    let mut cluster_runtime: Option<Arc<cluster::ClusterRuntime>> = None;
     let store = match &config.storage.url {
         Some(url) => {
             let store = Arc::new(Store::connect(url).await?.with_cipher(field_cipher.clone()));
@@ -268,13 +273,29 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 dialogs = restored_dialogs.len(),
                 "storage enabled"
             );
-            let writer = StorageWriter::new(store.clone());
+            if config.cluster.enabled {
+                let runtime = cluster::start(store.clone(), &config.cluster).await?;
+                info!(
+                    node_id = %config.cluster.node_id,
+                    role = %config.cluster.role,
+                    cdr_writer = runtime.is_cdr_writer(),
+                    "cluster runtime started"
+                );
+                cluster_runtime = Some(runtime);
+            }
+            let mut writer = StorageWriter::new(store.clone());
+            if let Some(runtime) = cluster_runtime.as_ref() {
+                writer = writer
+                    .with_cluster_node(config.cluster.node_id.clone())
+                    .with_cdr_writer(runtime.cdr_writer_flag());
+            }
             let storage_events = registry.subscribe();
             spawn_storage_pump(writer, storage_events);
             Some(store)
         }
         None => None,
     };
+    let _cluster_runtime = cluster_runtime;
 
     let metrics_exporter = if config.metrics.enabled {
         let exporter = Arc::new(MetricsExporter::new(ApiMetricsConfig {

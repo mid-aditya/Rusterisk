@@ -1,13 +1,14 @@
 //! Writes endpoint call lifecycle events into the configured SQLite/PostgreSQL store.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use pbx_acd::store::call_uuid;
 use pbx_acd::{
-    CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, DialogRecord,
-    DisconnectCause, RecordingRecord, Store, TranscriptRecord,
+    CallDirection, Cdr, CdrEventType, CelEvent, CelEventType, ChannelState, ClusterLocation,
+    DialogRecord, DisconnectCause, RecordingRecord, Store, TranscriptRecord,
 };
 use pbx_core::accounts::EndpointStore;
 use pbx_core::events::Event;
@@ -29,6 +30,8 @@ struct CallTrace {
 pub struct StorageWriter {
     store: Arc<Store>,
     calls: HashMap<String, CallTrace>,
+    node_id: Option<String>,
+    cdr_writer: Option<Arc<AtomicBool>>,
 }
 
 impl StorageWriter {
@@ -36,7 +39,25 @@ impl StorageWriter {
         Self {
             store,
             calls: HashMap::new(),
+            node_id: None,
+            cdr_writer: None,
         }
+    }
+
+    pub fn with_cluster_node(mut self, node_id: String) -> Self {
+        self.node_id = Some(node_id);
+        self
+    }
+
+    pub fn with_cdr_writer(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cdr_writer = Some(flag);
+        self
+    }
+
+    fn can_write_cdr(&self) -> bool {
+        self.cdr_writer
+            .as_ref()
+            .map_or(true, |flag| flag.load(Ordering::Relaxed))
     }
 
     pub async fn handle_event(&mut self, event: Event) {
@@ -49,14 +70,53 @@ impl StorageWriter {
         match event {
             Event::EndpointRegistered(binding) => {
                 self.store.save_registration(&binding).await?;
+                if let Some(node_id) = &self.node_id {
+                    self.store
+                        .set_cluster_location(&ClusterLocation {
+                            kind: "endpoint".to_string(),
+                            key: binding.aor.clone(),
+                            node_id: node_id.clone(),
+                            detail: binding.contact.clone(),
+                            updated_at: SystemTime::now(),
+                        })
+                        .await?;
+                }
                 debug!(aor = %binding.aor, contact = %binding.contact, "persisted registration");
             }
             Event::EndpointContactRemoved { aor, contact } => {
                 self.store.delete_registration(&aor, &contact).await?;
+                if let Some(node_id) = &self.node_id {
+                    let remaining = self
+                        .store
+                        .load_registrations()
+                        .await?
+                        .into_iter()
+                        .find(|binding| binding.aor == aor);
+                    if let Some(binding) = remaining {
+                        self.store
+                            .set_cluster_location(&ClusterLocation {
+                                kind: "endpoint".to_string(),
+                                key: aor.clone(),
+                                node_id: node_id.clone(),
+                                detail: binding.contact,
+                                updated_at: SystemTime::now(),
+                            })
+                            .await?;
+                    } else {
+                        self.store
+                            .delete_cluster_location_for_node("endpoint", &aor, node_id)
+                            .await?;
+                    }
+                }
                 debug!(aor = %aor, contact = %contact, "removed persisted registration");
             }
             Event::EndpointUnregistered { aor } => {
                 self.store.delete_registrations_for_aor(&aor).await?;
+                if let Some(node_id) = &self.node_id {
+                    self.store
+                        .delete_cluster_location_for_node("endpoint", &aor, node_id)
+                        .await?;
+                }
                 debug!(aor = %aor, "removed persisted registrations for AOR");
             }
             Event::DialogUpdated {
@@ -89,10 +149,28 @@ impl StorageWriter {
                     updated_at: SystemTime::now(),
                 };
                 self.store.save_dialog(&dialog).await?;
+                if let Some(node_id) = &self.node_id {
+                    self.store
+                        .set_cluster_location(&ClusterLocation {
+                            kind: "call".to_string(),
+                            key: dialog.call_id.clone(),
+                            node_id: node_id.clone(),
+                            detail: dialog.local_tag.clone(),
+                            updated_at: SystemTime::now(),
+                        })
+                        .await?;
+                }
                 debug!(call_id = %dialog.call_id, local_tag = %dialog.local_tag, "persisted dialog leg");
             }
             Event::DialogRemoved { call_id, local_tag } => {
                 self.store.delete_dialog(&call_id, &local_tag).await?;
+                if let Some(node_id) = &self.node_id {
+                    if self.store.dialog_count_for_call(&call_id).await? == 0 {
+                        self.store
+                            .delete_cluster_location_for_node("call", &call_id, node_id)
+                            .await?;
+                    }
+                }
                 debug!(call_id = %call_id, local_tag = %local_tag, "removed persisted dialog leg");
             }
             Event::CallCreated(session) => {
@@ -118,7 +196,11 @@ impl StorageWriter {
                     0,
                     DisconnectCause::Unknown,
                 );
-                self.store.save_cdr(&cdr).await?;
+                if self.can_write_cdr() {
+                    self.store.save_cdr(&cdr).await?;
+                } else {
+                    debug!(call_ref = %session.call_id, "CDR writer lease held by another node; skipping start CDR");
+                }
                 let cel = build_cel(
                     call_id,
                     now,
@@ -179,7 +261,11 @@ impl StorageWriter {
                             0,
                             DisconnectCause::NormalClearing,
                         );
-                        self.store.save_cdr(&cdr).await?;
+                        if self.can_write_cdr() {
+                            self.store.save_cdr(&cdr).await?;
+                        } else {
+                            debug!(call_ref = %call_id, "CDR writer lease held by another node; skipping answer CDR");
+                        }
                     }
                     CallState::Terminated => {
                         let trace = self.calls.remove(&call_id);
@@ -212,7 +298,11 @@ impl StorageWriter {
                             talk_secs,
                             DisconnectCause::NormalClearing,
                         );
-                        self.store.save_cdr(&cdr).await?;
+                        if self.can_write_cdr() {
+                            self.store.save_cdr(&cdr).await?;
+                        } else {
+                            debug!(call_ref = %call_id, "CDR writer lease held by another node; skipping end CDR");
+                        }
                     }
                     _ => {}
                 }
@@ -708,6 +798,140 @@ mod tests {
         assert_eq!(
             store.load_registrations().await.expect("only active").len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_locator_updates_and_cdr_writer_gate() {
+        use pbx_core::events::Event;
+        use pbx_core::model::{CallState, ContactBinding, DialogRole, Transport};
+        use std::sync::atomic::AtomicBool;
+
+        let store = memory_store().await;
+        let writer_flag = Arc::new(AtomicBool::new(false));
+        let mut writer = StorageWriter::new(store.clone())
+            .with_cluster_node("node-a".to_string())
+            .with_cdr_writer(writer_flag.clone());
+
+        let binding = ContactBinding {
+            aor: "bob".to_string(),
+            contact: "<sip:bob@127.0.0.1:6000>".to_string(),
+            transport: Transport::Udp,
+            source: "127.0.0.1:6000".parse().expect("source"),
+            expires: 300,
+            registered_at: SystemTime::now(),
+        };
+        writer
+            .handle_event(Event::EndpointRegistered(binding.clone()))
+            .await;
+        let endpoint_location = store
+            .cluster_location("endpoint", "bob")
+            .await
+            .expect("endpoint location")
+            .expect("location exists");
+        assert_eq!(endpoint_location.node_id, "node-a");
+        assert_eq!(endpoint_location.detail, binding.contact);
+
+        writer
+            .handle_event(Event::DialogUpdated {
+                call_id: "call-cluster-locator".to_string(),
+                local_tag: "local-1".to_string(),
+                remote_tag: None,
+                role: DialogRole::Uas,
+                state: CallState::Established,
+                local_cseq: 1,
+                remote_cseq: Some(2),
+                target: None,
+                remote_addr: "127.0.0.1:5700".to_string(),
+                peer_key: String::new(),
+                route_target: None,
+                record_file: None,
+            })
+            .await;
+        let call_location = store
+            .cluster_location("call", "call-cluster-locator")
+            .await
+            .expect("call location")
+            .expect("call location exists");
+        assert_eq!(call_location.node_id, "node-a");
+        assert_eq!(call_location.detail, "local-1");
+        writer
+            .handle_event(Event::DialogRemoved {
+                call_id: "call-cluster-locator".to_string(),
+                local_tag: "local-1".to_string(),
+            })
+            .await;
+        assert!(store
+            .cluster_location("call", "call-cluster-locator")
+            .await
+            .expect("call location removed")
+            .is_none());
+
+        // Follower (no CDR lease) writes CEL but skips CDR rows.
+        writer
+            .handle_event(Event::CallCreated(CallSession::new(
+                "call-follower".to_string(),
+                "alice".to_string(),
+                "bob".to_string(),
+            )))
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-follower".to_string(),
+                state: CallState::Established,
+            })
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-follower".to_string(),
+                state: CallState::Terminated,
+            })
+            .await;
+        assert!(
+            store
+                .cdrs_for_call_ref("call-follower")
+                .await
+                .expect("cdrs")
+                .is_empty(),
+            "follower does not write CDR rows without the lease"
+        );
+        assert!(
+            store
+                .cel_for_call_ref("call-follower")
+                .await
+                .expect("cel")
+                .len()
+                >= 3
+        );
+
+        writer_flag.store(true, Ordering::Relaxed);
+        writer
+            .handle_event(Event::CallCreated(CallSession::new(
+                "call-leader".to_string(),
+                "alice".to_string(),
+                "bob".to_string(),
+            )))
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-leader".to_string(),
+                state: CallState::Established,
+            })
+            .await;
+        writer
+            .handle_event(Event::CallStateChanged {
+                call_id: "call-leader".to_string(),
+                state: CallState::Terminated,
+            })
+            .await;
+        assert_eq!(
+            store
+                .cdrs_for_call_ref("call-leader")
+                .await
+                .expect("leader cdrs")
+                .len(),
+            3,
+            "lease holder writes start/answer/end CDRs"
         );
     }
 

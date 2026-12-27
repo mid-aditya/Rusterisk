@@ -34,6 +34,8 @@ pub struct Config {
     pub ai: AiConfig,
     #[serde(default)]
     pub capture: CaptureConfig,
+    #[serde(default)]
+    pub cluster: ClusterConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -159,6 +161,69 @@ impl Default for AiConfig {
             greeting: None,
             listen: default_ai_listen(),
             vad_enabled: default_ai_vad_enabled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClusterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cluster_node_id")]
+    pub node_id: String,
+    #[serde(default = "default_cluster_address")]
+    pub address: String,
+    #[serde(default = "default_cluster_role")]
+    pub role: String,
+    #[serde(default = "default_cluster_heartbeat_secs")]
+    pub heartbeat_secs: u64,
+    #[serde(default = "default_cluster_node_timeout_secs")]
+    pub node_timeout_secs: u64,
+    #[serde(default = "default_cluster_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    #[serde(default = "default_cluster_cdr_single_writer")]
+    pub cdr_single_writer: bool,
+}
+
+fn default_cluster_node_id() -> String {
+    "node-1".to_string()
+}
+
+fn default_cluster_address() -> String {
+    "127.0.0.1:5060".to_string()
+}
+
+fn default_cluster_role() -> String {
+    "active".to_string()
+}
+
+fn default_cluster_heartbeat_secs() -> u64 {
+    5
+}
+
+fn default_cluster_node_timeout_secs() -> u64 {
+    15
+}
+
+fn default_cluster_lease_ttl_secs() -> u64 {
+    10
+}
+
+fn default_cluster_cdr_single_writer() -> bool {
+    true
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: default_cluster_node_id(),
+            address: default_cluster_address(),
+            role: default_cluster_role(),
+            heartbeat_secs: default_cluster_heartbeat_secs(),
+            node_timeout_secs: default_cluster_node_timeout_secs(),
+            lease_ttl_secs: default_cluster_lease_ttl_secs(),
+            cdr_single_writer: default_cluster_cdr_single_writer(),
         }
     }
 }
@@ -612,6 +677,7 @@ impl Default for Config {
             metrics: MetricsServerConfig::default(),
             ai: AiConfig::default(),
             capture: CaptureConfig::default(),
+            cluster: ClusterConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -626,6 +692,35 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn cluster_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[cluster]
+enabled = true
+node_id = "node-b"
+address = "10.0.0.2:5060"
+role = "standby"
+heartbeat_secs = 2
+node_timeout_secs = 8
+lease_ttl_secs = 6
+cdr_single_writer = false
+"#,
+        )
+        .expect("cluster config parses");
+        assert!(config.cluster.enabled);
+        assert_eq!(config.cluster.node_id, "node-b");
+        assert_eq!(config.cluster.address, "10.0.0.2:5060");
+        assert_eq!(config.cluster.role, "standby");
+        assert_eq!(config.cluster.heartbeat_secs, 2);
+        assert_eq!(config.cluster.node_timeout_secs, 8);
+        assert_eq!(config.cluster.lease_ttl_secs, 6);
+        assert!(!config.cluster.cdr_single_writer);
+    }
 
     #[test]
     fn capture_config_parses() {
@@ -757,6 +852,14 @@ field_encryption_key = "field-secret"
         assert_eq!(config.capture.dir, "captures");
         assert!(config.capture.include_sip);
         assert!(config.capture.include_rtp);
+        assert!(!config.cluster.enabled);
+        assert_eq!(config.cluster.node_id, "node-1");
+        assert_eq!(config.cluster.address, "127.0.0.1:5060");
+        assert_eq!(config.cluster.role, "active");
+        assert_eq!(config.cluster.heartbeat_secs, 5);
+        assert_eq!(config.cluster.node_timeout_secs, 15);
+        assert_eq!(config.cluster.lease_ttl_secs, 10);
+        assert!(config.cluster.cdr_single_writer);
         assert!(config.metrics.bind_addr.is_none());
         assert!(!config.metrics.enable_otel);
         assert!(config.metrics.otel_endpoint.is_none());

@@ -47,6 +47,19 @@ advertise_ip = "127.0.0.1"
 # include_sip = true
 # include_rtp = true
 
+[cluster]
+# Multi-node coordination backed by [storage] url (required when enabled):
+# node heartbeats, endpoint/call locator rows, transfer handoff requests and a
+# CDR single-writer lease. RTP/SIP call state is not migrated between nodes.
+# enabled = false
+# node_id = "node-1" # unique per node
+# address = "127.0.0.1:5060" # reachable signaling address advertised to peers
+# role = "active" # active | standby
+# heartbeat_secs = 5
+# node_timeout_secs = 15
+# lease_ttl_secs = 10
+# cdr_single_writer = true # only lease holder writes CDR rows while enabled
+
 [ai]
 # Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
 # caller audio tap into STT, barge-in (caller speech stops TTS), server-side

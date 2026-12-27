@@ -17,6 +17,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::cdr::{Cdr, CelEvent};
+use crate::cluster::{ClusterLocation, ClusterNode, ClusterTransfer};
 use crate::field_crypto::{FieldCipher, FieldCryptoError};
 
 /// Storage backend selected from the configured URL.
@@ -144,6 +145,36 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (aor, contact)\
     )",
     "CREATE INDEX IF NOT EXISTS idx_registrations_aor ON registrations(aor)",
+    "CREATE TABLE IF NOT EXISTS cluster_nodes (\
+        node_id TEXT PRIMARY KEY,\
+        address TEXT NOT NULL,\
+        role TEXT NOT NULL,\
+        last_seen BIGINT NOT NULL\
+    )",
+    "CREATE TABLE IF NOT EXISTS cluster_locations (\
+        kind TEXT NOT NULL,\
+        key TEXT NOT NULL,\
+        node_id TEXT NOT NULL,\
+        detail TEXT NOT NULL,\
+        updated_at BIGINT NOT NULL,\
+        PRIMARY KEY (kind, key)\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_cluster_locations_node ON cluster_locations(node_id)",
+    "CREATE TABLE IF NOT EXISTS cluster_transfers (\
+        id TEXT PRIMARY KEY,\
+        call_id TEXT NOT NULL,\
+        from_node TEXT NOT NULL,\
+        to_node TEXT NOT NULL,\
+        status TEXT NOT NULL,\
+        created_at BIGINT NOT NULL,\
+        updated_at BIGINT NOT NULL\
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_cluster_transfers_call ON cluster_transfers(call_id)",
+    "CREATE TABLE IF NOT EXISTS cluster_leases (\
+        name TEXT PRIMARY KEY,\
+        holder TEXT NOT NULL,\
+        expires_at BIGINT NOT NULL\
+    )",
     "CREATE TABLE IF NOT EXISTS dialogs (\
         call_id TEXT NOT NULL,\
         local_tag TEXT NOT NULL,\
@@ -1046,6 +1077,619 @@ impl Store {
         }
         Ok(dialogs)
     }
+
+    pub async fn upsert_cluster_node(&self, node: &ClusterNode) -> Result<(), StoreError> {
+        let last_seen = unix_nanos(node.last_seen);
+        let update = "ON CONFLICT(node_id) DO UPDATE SET address = excluded.address, role = excluded.role, last_seen = excluded.last_seen";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO cluster_nodes (node_id, address, role, last_seen) VALUES (?, ?, ?, ?) {update}"
+                ))
+                .bind(&node.node_id)
+                .bind(&node.address)
+                .bind(&node.role)
+                .bind(last_seen)
+                .execute(pool)
+                .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO cluster_nodes (node_id, address, role, last_seen) VALUES ($1, $2, $3, $4) {update}"
+                ))
+                .bind(&node.node_id)
+                .bind(&node.address)
+                .bind(&node.role)
+                .bind(last_seen)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn cluster_nodes(&self) -> Result<Vec<ClusterNode>, StoreError> {
+        const SELECT: &str =
+            "SELECT node_id, address, role, last_seen FROM cluster_nodes ORDER BY node_id";
+        let mut nodes = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    nodes.push(cluster_node_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    nodes.push(cluster_node_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    pub async fn remove_cluster_node(&self, node_id: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM cluster_nodes WHERE node_id = ?")
+                    .bind(node_id)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM cluster_nodes WHERE node_id = $1")
+                    .bind(node_id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn set_cluster_location(&self, location: &ClusterLocation) -> Result<(), StoreError> {
+        let updated_at = unix_nanos(location.updated_at);
+        let update = "ON CONFLICT(kind, key) DO UPDATE SET node_id = excluded.node_id, detail = excluded.detail, updated_at = excluded.updated_at";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO cluster_locations (kind, key, node_id, detail, updated_at) VALUES (?, ?, ?, ?, ?) {update}"
+                ))
+                .bind(&location.kind)
+                .bind(&location.key)
+                .bind(&location.node_id)
+                .bind(&location.detail)
+                .bind(updated_at)
+                .execute(pool)
+                .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(&format!(
+                    "INSERT INTO cluster_locations (kind, key, node_id, detail, updated_at) VALUES ($1, $2, $3, $4, $5) {update}"
+                ))
+                .bind(&location.kind)
+                .bind(&location.key)
+                .bind(&location.node_id)
+                .bind(&location.detail)
+                .bind(updated_at)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_cluster_location(&self, kind: &str, key: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM cluster_locations WHERE kind = ? AND key = ?")
+                    .bind(kind)
+                    .bind(key)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM cluster_locations WHERE kind = $1 AND key = $2")
+                    .bind(kind)
+                    .bind(key)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_cluster_location_for_node(
+        &self,
+        kind: &str,
+        key: &str,
+        node_id: &str,
+    ) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query(
+                    "DELETE FROM cluster_locations WHERE kind = ? AND key = ? AND node_id = ?",
+                )
+                .bind(kind)
+                .bind(key)
+                .bind(node_id)
+                .execute(pool)
+                .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query(
+                    "DELETE FROM cluster_locations WHERE kind = $1 AND key = $2 AND node_id = $3",
+                )
+                .bind(kind)
+                .bind(key)
+                .bind(node_id)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn cluster_location(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<ClusterLocation>, StoreError> {
+        const SELECT: &str = "SELECT kind, key, node_id, detail, updated_at FROM cluster_locations WHERE kind = ? AND key = ?";
+        const SELECT_PG: &str = "SELECT kind, key, node_id, detail, updated_at FROM cluster_locations WHERE kind = $1 AND key = $2";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                if let Some(row) = sqlx::query(SELECT)
+                    .bind(kind)
+                    .bind(key)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return Ok(Some(cluster_location_from_sqlite_row(&row)?));
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                if let Some(row) = sqlx::query(SELECT_PG)
+                    .bind(kind)
+                    .bind(key)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return Ok(Some(cluster_location_from_pg_row(&row)?));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn cluster_locations(&self) -> Result<Vec<ClusterLocation>, StoreError> {
+        const SELECT: &str = "SELECT kind, key, node_id, detail, updated_at FROM cluster_locations ORDER BY kind, key";
+        let mut locations = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    locations.push(cluster_location_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    locations.push(cluster_location_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(locations)
+    }
+
+    pub async fn create_cluster_transfer(
+        &self,
+        call_id: &str,
+        from_node: &str,
+        to_node: &str,
+    ) -> Result<ClusterTransfer, StoreError> {
+        if let Some(existing) = self
+            .pending_cluster_transfers(to_node)
+            .await?
+            .into_iter()
+            .find(|transfer| transfer.call_id == call_id)
+        {
+            return Ok(existing);
+        }
+        let now = SystemTime::now();
+        let transfer = ClusterTransfer {
+            id: Uuid::new_v4(),
+            call_id: call_id.to_string(),
+            from_node: from_node.to_string(),
+            to_node: to_node.to_string(),
+            status: "pending".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let id = transfer.id.to_string();
+        let created_at = unix_nanos(transfer.created_at);
+        let updated_at = unix_nanos(transfer.updated_at);
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("INSERT INTO cluster_transfers (id, call_id, from_node, to_node, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                    .bind(&id)
+                    .bind(&transfer.call_id)
+                    .bind(&transfer.from_node)
+                    .bind(&transfer.to_node)
+                    .bind(&transfer.status)
+                    .bind(created_at)
+                    .bind(updated_at)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("INSERT INTO cluster_transfers (id, call_id, from_node, to_node, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(&id)
+                    .bind(&transfer.call_id)
+                    .bind(&transfer.from_node)
+                    .bind(&transfer.to_node)
+                    .bind(&transfer.status)
+                    .bind(created_at)
+                    .bind(updated_at)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(transfer)
+    }
+
+    pub async fn cluster_transfers(&self) -> Result<Vec<ClusterTransfer>, StoreError> {
+        const SELECT: &str = "SELECT id, call_id, from_node, to_node, status, created_at, updated_at FROM cluster_transfers ORDER BY created_at, id";
+        let mut transfers = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    transfers.push(cluster_transfer_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT).fetch_all(pool).await?;
+                for row in &rows {
+                    transfers.push(cluster_transfer_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(transfers)
+    }
+
+    pub async fn pending_cluster_transfers(
+        &self,
+        to_node: &str,
+    ) -> Result<Vec<ClusterTransfer>, StoreError> {
+        const SELECT: &str = "SELECT id, call_id, from_node, to_node, status, created_at, updated_at FROM cluster_transfers WHERE to_node = ? AND status = 'pending' ORDER BY created_at, id";
+        const SELECT_PG: &str = "SELECT id, call_id, from_node, to_node, status, created_at, updated_at FROM cluster_transfers WHERE to_node = $1 AND status = 'pending' ORDER BY created_at, id";
+        let mut transfers = Vec::new();
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let rows = sqlx::query(SELECT).bind(to_node).fetch_all(pool).await?;
+                for row in &rows {
+                    transfers.push(cluster_transfer_from_sqlite_row(row)?);
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                let rows = sqlx::query(SELECT_PG).bind(to_node).fetch_all(pool).await?;
+                for row in &rows {
+                    transfers.push(cluster_transfer_from_pg_row(row)?);
+                }
+            }
+        }
+        Ok(transfers)
+    }
+
+    pub async fn accept_cluster_transfer(
+        &self,
+        id: &Uuid,
+        node_id: &str,
+    ) -> Result<bool, StoreError> {
+        let id_text = id.to_string();
+        let now = SystemTime::now();
+        let updated_at = unix_nanos(now);
+        let call_id = {
+            let existing = self
+                .cluster_transfers()
+                .await?
+                .into_iter()
+                .find(|transfer| transfer.id == *id);
+            let Some(existing) = existing else {
+                return Ok(false);
+            };
+            if existing.status != "pending" || existing.to_node != node_id {
+                return Ok(false);
+            }
+            existing.call_id
+        };
+        let affected = match &self.backend {
+            StoreBackend::Sqlite(pool) => sqlx::query(
+                "UPDATE cluster_transfers SET status = 'accepted', updated_at = ? WHERE id = ? AND to_node = ? AND status = 'pending'",
+            )
+            .bind(updated_at)
+            .bind(&id_text)
+            .bind(node_id)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+            StoreBackend::Postgres(pool) => sqlx::query(
+                "UPDATE cluster_transfers SET status = 'accepted', updated_at = $1 WHERE id = $2 AND to_node = $3 AND status = 'pending'",
+            )
+            .bind(updated_at)
+            .bind(&id_text)
+            .bind(node_id)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        };
+        if affected == 0 {
+            return Ok(false);
+        }
+        self.set_cluster_location(&ClusterLocation {
+            kind: "call".to_string(),
+            key: call_id,
+            node_id: node_id.to_string(),
+            detail: format!("transfer:{id}"),
+            updated_at: now,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    pub async fn complete_cluster_transfer(&self, id: &Uuid) -> Result<bool, StoreError> {
+        let id_text = id.to_string();
+        let updated_at = unix_nanos(SystemTime::now());
+        let affected = match &self.backend {
+            StoreBackend::Sqlite(pool) => sqlx::query(
+                "UPDATE cluster_transfers SET status = 'completed', updated_at = ? WHERE id = ? AND status = 'accepted'",
+            )
+            .bind(updated_at)
+            .bind(&id_text)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+            StoreBackend::Postgres(pool) => sqlx::query(
+                "UPDATE cluster_transfers SET status = 'completed', updated_at = $1 WHERE id = $2 AND status = 'accepted'",
+            )
+            .bind(updated_at)
+            .bind(&id_text)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        };
+        Ok(affected == 1)
+    }
+
+    pub async fn acquire_cluster_lease(
+        &self,
+        name: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<bool, StoreError> {
+        let now = SystemTime::now();
+        let now_nanos = unix_nanos(now);
+        let expires_at = now_nanos.saturating_add(ttl.as_nanos().min(i64::MAX as u128) as i64);
+        let affected = match &self.backend {
+            StoreBackend::Sqlite(pool) => sqlx::query(
+                "INSERT INTO cluster_leases (name, holder, expires_at) VALUES (?, ?, ?) \
+                 ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at \
+                 WHERE cluster_leases.expires_at <= ? OR cluster_leases.holder = excluded.holder",
+            )
+            .bind(name)
+            .bind(holder)
+            .bind(expires_at)
+            .bind(now_nanos)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+            StoreBackend::Postgres(pool) => sqlx::query(
+                "INSERT INTO cluster_leases (name, holder, expires_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at \
+                 WHERE cluster_leases.expires_at <= $4 OR cluster_leases.holder = excluded.holder",
+            )
+            .bind(name)
+            .bind(holder)
+            .bind(expires_at)
+            .bind(now_nanos)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        };
+        Ok(affected == 1)
+    }
+
+    pub async fn cluster_lease_holder(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let now = unix_nanos(SystemTime::now());
+        const SELECT: &str = "SELECT holder FROM cluster_leases WHERE name = ? AND expires_at > ?";
+        const SELECT_PG: &str =
+            "SELECT holder FROM cluster_leases WHERE name = $1 AND expires_at > $2";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                if let Some(row) = sqlx::query(SELECT)
+                    .bind(name)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return Ok(Some(row.try_get("holder")?));
+                }
+            }
+            StoreBackend::Postgres(pool) => {
+                if let Some(row) = sqlx::query(SELECT_PG)
+                    .bind(name)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
+                {
+                    return Ok(Some(row.try_get("holder")?));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn release_cluster_lease(&self, name: &str, holder: &str) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                sqlx::query("DELETE FROM cluster_leases WHERE name = ? AND holder = ?")
+                    .bind(name)
+                    .bind(holder)
+                    .execute(pool)
+                    .await?;
+            }
+            StoreBackend::Postgres(pool) => {
+                sqlx::query("DELETE FROM cluster_leases WHERE name = $1 AND holder = $2")
+                    .bind(name)
+                    .bind(holder)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn dialog_count_for_call(&self, call_id: &str) -> Result<i64, StoreError> {
+        const SELECT: &str = "SELECT COUNT(*) AS count FROM dialogs WHERE call_id = ?";
+        const SELECT_PG: &str = "SELECT COUNT(*) AS count FROM dialogs WHERE call_id = $1";
+        match &self.backend {
+            StoreBackend::Sqlite(pool) => {
+                let row = sqlx::query(SELECT).bind(call_id).fetch_one(pool).await?;
+                Ok(row.try_get("count")?)
+            }
+            StoreBackend::Postgres(pool) => {
+                let row = sqlx::query(SELECT_PG).bind(call_id).fetch_one(pool).await?;
+                Ok(row.try_get("count")?)
+            }
+        }
+    }
+}
+
+fn cluster_node_from_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<ClusterNode, StoreError> {
+    use sqlx::Row;
+    cluster_node_from_parts(
+        row.try_get("node_id")?,
+        row.try_get("address")?,
+        row.try_get("role")?,
+        row.try_get("last_seen")?,
+    )
+}
+
+fn cluster_node_from_pg_row(row: &sqlx::postgres::PgRow) -> Result<ClusterNode, StoreError> {
+    use sqlx::Row;
+    cluster_node_from_parts(
+        row.try_get("node_id")?,
+        row.try_get("address")?,
+        row.try_get("role")?,
+        row.try_get("last_seen")?,
+    )
+}
+
+fn cluster_node_from_parts(
+    node_id: String,
+    address: String,
+    role: String,
+    last_seen: i64,
+) -> Result<ClusterNode, StoreError> {
+    Ok(ClusterNode {
+        node_id,
+        address,
+        role,
+        last_seen: from_unix_nanos(last_seen),
+    })
+}
+
+fn cluster_location_from_sqlite_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<ClusterLocation, StoreError> {
+    use sqlx::Row;
+    cluster_location_from_parts(
+        row.try_get("kind")?,
+        row.try_get("key")?,
+        row.try_get("node_id")?,
+        row.try_get("detail")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+fn cluster_location_from_pg_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ClusterLocation, StoreError> {
+    use sqlx::Row;
+    cluster_location_from_parts(
+        row.try_get("kind")?,
+        row.try_get("key")?,
+        row.try_get("node_id")?,
+        row.try_get("detail")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+fn cluster_location_from_parts(
+    kind: String,
+    key: String,
+    node_id: String,
+    detail: String,
+    updated_at: i64,
+) -> Result<ClusterLocation, StoreError> {
+    Ok(ClusterLocation {
+        kind,
+        key,
+        node_id,
+        detail,
+        updated_at: from_unix_nanos(updated_at),
+    })
+}
+
+fn cluster_transfer_from_sqlite_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<ClusterTransfer, StoreError> {
+    use sqlx::Row;
+    cluster_transfer_from_parts(
+        row.try_get("id")?,
+        row.try_get("call_id")?,
+        row.try_get("from_node")?,
+        row.try_get("to_node")?,
+        row.try_get("status")?,
+        row.try_get("created_at")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+fn cluster_transfer_from_pg_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ClusterTransfer, StoreError> {
+    use sqlx::Row;
+    cluster_transfer_from_parts(
+        row.try_get("id")?,
+        row.try_get("call_id")?,
+        row.try_get("from_node")?,
+        row.try_get("to_node")?,
+        row.try_get("status")?,
+        row.try_get("created_at")?,
+        row.try_get("updated_at")?,
+    )
+}
+
+fn cluster_transfer_from_parts(
+    id: String,
+    call_id: String,
+    from_node: String,
+    to_node: String,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+) -> Result<ClusterTransfer, StoreError> {
+    Ok(ClusterTransfer {
+        id: Uuid::parse_str(&id).map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        call_id,
+        from_node,
+        to_node,
+        status,
+        created_at: from_unix_nanos(created_at),
+        updated_at: from_unix_nanos(updated_at),
+    })
 }
 
 fn registration_from_sqlite_row(
@@ -1715,6 +2359,183 @@ mod tests {
         assert!(matches!(error, StoreError::Crypto(_)), "got {error:?}");
         wrong.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cluster_nodes_locations_transfers_and_leases() {
+        use crate::cluster::{ClusterLocation, ClusterNode, CDR_WRITER_LEASE};
+        let store = memory_store().await;
+        let node_a = ClusterNode {
+            node_id: "node-a".to_string(),
+            address: "10.0.0.1:5060".to_string(),
+            role: "active".to_string(),
+            last_seen: at(100),
+        };
+        let node_b = ClusterNode {
+            node_id: "node-b".to_string(),
+            address: "10.0.0.2:5060".to_string(),
+            role: "standby".to_string(),
+            last_seen: at(100),
+        };
+        store.upsert_cluster_node(&node_a).await.expect("node-a");
+        store.upsert_cluster_node(&node_b).await.expect("node-b");
+        assert_eq!(
+            store.cluster_nodes().await.expect("nodes"),
+            vec![node_a.clone(), node_b.clone()]
+        );
+        assert!(node_a.is_active(at(110), Duration::from_secs(15)));
+        assert!(!node_a.is_active(at(130), Duration::from_secs(15)));
+        store
+            .remove_cluster_node("node-b")
+            .await
+            .expect("remove node");
+        assert_eq!(store.cluster_nodes().await.expect("nodes").len(), 1);
+
+        let location = ClusterLocation {
+            kind: "endpoint".to_string(),
+            key: "bob".to_string(),
+            node_id: "node-a".to_string(),
+            detail: "<sip:bob@10.0.0.1:6000>".to_string(),
+            updated_at: at(101),
+        };
+        store
+            .set_cluster_location(&location)
+            .await
+            .expect("set location");
+        assert_eq!(
+            store
+                .cluster_location("endpoint", "bob")
+                .await
+                .expect("location"),
+            Some(location.clone())
+        );
+        assert_eq!(
+            store.cluster_locations().await.expect("locations"),
+            vec![location]
+        );
+        store
+            .delete_cluster_location_for_node("endpoint", "bob", "node-b")
+            .await
+            .expect("wrong node delete");
+        assert!(store
+            .cluster_location("endpoint", "bob")
+            .await
+            .expect("still present")
+            .is_some());
+        store
+            .delete_cluster_location_for_node("endpoint", "bob", "node-a")
+            .await
+            .expect("delete location");
+        assert!(store
+            .cluster_location("endpoint", "bob")
+            .await
+            .expect("deleted")
+            .is_none());
+
+        let call_location = ClusterLocation {
+            kind: "call".to_string(),
+            key: "call-cluster-1".to_string(),
+            node_id: "node-a".to_string(),
+            detail: "local-1".to_string(),
+            updated_at: at(102),
+        };
+        store
+            .set_cluster_location(&call_location)
+            .await
+            .expect("set call location");
+        let transfer = store
+            .create_cluster_transfer("call-cluster-1", "node-a", "node-b")
+            .await
+            .expect("create transfer");
+        assert_eq!(transfer.status, "pending");
+        assert_eq!(transfer.from_node, "node-a");
+        assert_eq!(transfer.to_node, "node-b");
+        assert_eq!(
+            store
+                .pending_cluster_transfers("node-b")
+                .await
+                .expect("pending"),
+            vec![transfer.clone()]
+        );
+        let duplicate = store
+            .create_cluster_transfer("call-cluster-1", "node-a", "node-b")
+            .await
+            .expect("idempotent pending transfer");
+        assert_eq!(duplicate.id, transfer.id);
+        assert!(!store
+            .accept_cluster_transfer(&transfer.id, "node-a")
+            .await
+            .expect("wrong node cannot accept"));
+        assert!(store
+            .accept_cluster_transfer(&transfer.id, "node-b")
+            .await
+            .expect("accept transfer"));
+        assert_eq!(
+            store
+                .cluster_location("call", "call-cluster-1")
+                .await
+                .expect("call location")
+                .expect("exists")
+                .node_id,
+            "node-b"
+        );
+        assert!(store
+            .pending_cluster_transfers("node-b")
+            .await
+            .expect("pending after accept")
+            .is_empty());
+        assert!(store
+            .complete_cluster_transfer(&transfer.id)
+            .await
+            .expect("complete transfer"));
+        assert_eq!(
+            store.cluster_transfers().await.expect("transfers")[0].status,
+            "completed"
+        );
+
+        let lease_ttl = Duration::from_millis(80);
+        assert!(store
+            .acquire_cluster_lease(CDR_WRITER_LEASE, "node-a", lease_ttl)
+            .await
+            .expect("acquire lease"));
+        assert_eq!(
+            store
+                .cluster_lease_holder(CDR_WRITER_LEASE)
+                .await
+                .expect("lease holder")
+                .as_deref(),
+            Some("node-a")
+        );
+        assert!(store
+            .acquire_cluster_lease(CDR_WRITER_LEASE, "node-a", lease_ttl)
+            .await
+            .expect("same holder renews"));
+        assert!(!store
+            .acquire_cluster_lease(CDR_WRITER_LEASE, "node-b", lease_ttl)
+            .await
+            .expect("other holder refused"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store
+            .acquire_cluster_lease(CDR_WRITER_LEASE, "node-b", lease_ttl)
+            .await
+            .expect("expired lease takeover"));
+        assert_eq!(
+            store
+                .cluster_lease_holder(CDR_WRITER_LEASE)
+                .await
+                .expect("new holder")
+                .as_deref(),
+            Some("node-b")
+        );
+        store
+            .release_cluster_lease(CDR_WRITER_LEASE, "node-b")
+            .await
+            .expect("release lease");
+        assert!(store
+            .cluster_lease_holder(CDR_WRITER_LEASE)
+            .await
+            .expect("released")
+            .is_none());
     }
 
     #[test]

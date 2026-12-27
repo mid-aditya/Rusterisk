@@ -76,6 +76,22 @@ Expand-Archive -Path backups\recordings.zip -DestinationPath . -Force
 Verify after restore: start the server, check `/health` and `/ready`, confirm
 registered endpoints and recent CDRs in the database, and place a test call.
 
+## Multi-node coordination
+
+Enable `[cluster]` with a shared `[storage] url` (SQLite file or PostgreSQL).
+Each node upserts `cluster_nodes` (node_id, address, role, last_seen) every
+`heartbeat_secs`; `node_timeout_secs` defines when a heartbeat is stale. Endpoint
+and call locator rows live in `cluster_locations` (updated by `StorageWriter`
+from registration/dialog events for the node's `node_id`). Call handoff uses
+`cluster_transfers` (`pending` → `accepted` → `completed`; accepting moves the
+`call` locator to the target node). A shared `cdr-writer` lease in
+`cluster_leases` elects one CDR single-writer: with `cdr_single_writer = true`,
+nodes without the lease still write CEL/registrations/dialogs but skip CDR rows.
+
+This is coordination metadata, not a full SIP cluster: live dialogs/RTP media,
+cross-node INVITE routing and call handoff execution are not migrated; run
+nodes active/passive and expect a short CDR gap during lease failover.
+
 ## Restart recovery
 
 When `[storage] url` is configured, `pbx-server` persists registrar contacts

@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod cdr;
+pub mod cluster;
 pub mod field_crypto;
 pub mod moh;
 pub mod queue;
@@ -19,6 +20,7 @@ pub use cdr::{
     CallDirection, Cdr, CdrBatch, CdrEventType, CelEvent, CelEventType, ChannelState,
     DisconnectCause,
 };
+pub use cluster::{ClusterLocation, ClusterNode, ClusterTransfer, CDR_WRITER_LEASE};
 pub use field_crypto::{FieldCipher, FieldCryptoError};
 pub use moh::{MohConfig, MusicOnHold};
 pub use queue::{CallQueue, QueueConfig, QueueEvent, QueueId, QueuedCall};
