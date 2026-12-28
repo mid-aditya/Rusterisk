@@ -60,6 +60,14 @@ advertise_ip = "127.0.0.1"
 # lease_ttl_secs = 10
 # cdr_single_writer = true # only lease holder writes CDR rows while enabled
 
+[upgrade]
+# Graceful drain used by zero-downtime upgrades and graceful shutdown. On
+# SIGINT/SIGTERM or POST /api/v1/admin/drain, new initial INVITEs and control
+# originates are rejected (503 + Retry-After), /ready returns 503, the cluster
+# node is marked "draining", and in-progress calls keep running until they end
+# or this timeout elapses (the CDR single-writer lease is released on exit).
+# drain_timeout_secs = 60
+
 [ai]
 # Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
 # caller audio tap into STT, barge-in (caller speech stops TTS), server-side

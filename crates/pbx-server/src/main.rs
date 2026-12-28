@@ -25,8 +25,8 @@ use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::{SfuEvent, WebRtcSfu};
 use pbx_media::CaptureManager;
 use pbx_sip::{
-    DialplanOptions, InboundMessage, Outbound, SecurityPolicy, SipHandler, TransactionLayer,
-    TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
+    DialplanOptions, DrainController, InboundMessage, Outbound, SecurityPolicy, SipHandler,
+    TransactionLayer, TransportHub, TransportHubConfig, WebhookRouter, WebhookRouterConfig,
 };
 
 mod backup;
@@ -34,6 +34,7 @@ mod capture_bus;
 mod cli;
 mod cluster;
 mod config;
+mod drain;
 mod logging;
 mod observability;
 mod storage_bus;
@@ -295,7 +296,6 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         None => None,
     };
-    let _cluster_runtime = cluster_runtime;
 
     let metrics_exporter = if config.metrics.enabled {
         let exporter = Arc::new(MetricsExporter::new(ApiMetricsConfig {
@@ -437,9 +437,11 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         None => None,
     };
+    let drain = DrainController::new();
     let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
         .with_accounts(accounts)
         .with_security(security)
+        .with_drain(drain.clone())
         .with_dialplan_options(DialplanOptions {
             default_context: config.dialplan.default_context.clone(),
             sound_dir: config.dialplan.sound_dir.as_ref().map(PathBuf::from),
@@ -568,6 +570,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         if let Some(store) = store.as_ref() {
             ws = ws.with_store(store.clone());
         }
+        ws = ws.with_drain(drain.clone());
         ws_bus::spawn_ws_event_pump(ws.event_sender(), registry.subscribe());
         info!(
             bind = %config.ws.bind_addr,
@@ -612,15 +615,57 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     });
 
     let mut transactions = TransactionLayer::new();
+    let drain_timeout_secs = config.upgrade.drain_timeout_secs.max(1);
+    let mut drain_tracker = drain::DrainTracker::new(Duration::from_secs(drain_timeout_secs));
+    let mut drain_tick = tokio::time::interval(Duration::from_millis(200));
+    drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         let timer_deadline = transactions
             .next_deadline()
             .map(tokio::time::Instant::from_std);
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("graceful shutdown");
-                break;
+            _ = &mut shutdown, if !drain.is_draining() => {
+                if drain.trigger() {
+                    info!(
+                        drain_timeout_secs,
+                        active_calls = handler.active_calls(),
+                        "shutdown signal received: draining active calls"
+                    );
+                }
+            }
+            _ = drain_tick.tick() => {
+                if drain.is_draining() {
+                    if !drain_tracker.is_started() {
+                        drain_tracker.start(std::time::Instant::now());
+                        if let Some(runtime) = cluster_runtime.as_ref() {
+                            runtime.begin_drain().await;
+                        }
+                        info!(
+                            drain_timeout_secs,
+                            active_calls = handler.active_calls(),
+                            "drain started: rejecting new INVITEs until active calls finish"
+                        );
+                    }
+                    match drain_tracker.check(std::time::Instant::now(), handler.active_calls()) {
+                        drain::DrainStatus::Draining { remaining } => {
+                            debug!(remaining, "drain waiting for active calls");
+                        }
+                        drain::DrainStatus::Complete => {
+                            info!("drain complete: no active calls remain");
+                            break;
+                        }
+                        drain::DrainStatus::TimedOut { remaining } => {
+                            warn!(
+                                remaining,
+                                "drain timeout reached; exiting with active calls still present"
+                            );
+                            break;
+                        }
+                    }
+                }
             }
             _ = async move {
                 match timer_deadline {
@@ -679,8 +724,33 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
     }
 
+    if let Some(runtime) = cluster_runtime.as_ref() {
+        runtime.release().await;
+    }
     telemetry.shutdown();
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn send_captured(

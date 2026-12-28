@@ -34,7 +34,8 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | Method | Path | Permission | Notes |
 |---|---|---|---|
 | GET | `/` | public | Embedded console HTML |
-| GET | `/health`, `/ready` | public | Liveness/readiness JSON |
+| GET | `/health`, `/ready` | public | Liveness/readiness JSON (`/ready` returns `503 {"status":"draining"}` while draining) |
+| POST | `/api/v1/admin/drain` | `config:write` | Start graceful drain: reject new INVITEs/originates (503), keep active calls, exit when drained. `503` when drain control is not wired |
 | POST | `/api/v1/auth/login` | public | JWT login |
 | GET | `/api/v1/auth/me` | authenticated | Current claims |
 | GET | `/api/v1/calls` | `calls:read` | Placeholder list |

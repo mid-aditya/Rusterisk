@@ -51,6 +51,8 @@ pub enum CallControlError {
     RelayBind(String),
     #[error("no outbound transport available")]
     NoOutbound,
+    #[error("server is draining for upgrade")]
+    Draining,
 }
 
 fn transfer_offer_sdp(advertise_ip: IpAddr, media_port: u16) -> String {
@@ -395,6 +397,9 @@ impl SipHandler {
         from: &str,
         to: &str,
     ) -> Result<OriginateOutcome, CallControlError> {
+        if self.is_draining() {
+            return Err(CallControlError::Draining);
+        }
         let target = self
             .registry
             .lookup(to)

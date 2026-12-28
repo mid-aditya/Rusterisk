@@ -14,6 +14,7 @@ use tracing::{debug, error, info};
 
 use pbx_acd::Store;
 use pbx_media::webrtc::WebRtcSfu;
+use pbx_sip::DrainController;
 
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
@@ -74,6 +75,7 @@ pub(crate) struct WsState {
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) store: Option<Arc<Store>>,
+    pub(crate) drain: Option<DrainController>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -93,6 +95,7 @@ impl WsServer {
                 webrtc: None,
                 metrics: None,
                 store: None,
+                drain: None,
                 event_tx,
             },
         }
@@ -121,6 +124,11 @@ impl WsServer {
 
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.state.store = Some(store);
+        self
+    }
+
+    pub fn with_drain(mut self, drain: DrainController) -> Self {
+        self.state.drain = Some(drain);
         self
     }
 

@@ -32,6 +32,7 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use crate::digest;
+use crate::drain::DrainController;
 use crate::message::{
     cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     StartLine, DEFAULT_EXPIRES,
@@ -593,6 +594,7 @@ pub struct SipHandler {
     ai_default_listen: bool,
     outbound_tx: Option<mpsc::UnboundedSender<Outbound>>,
     capture: Option<Arc<CaptureManager>>,
+    drain: DrainController,
 }
 
 impl SipHandler {
@@ -624,7 +626,34 @@ impl SipHandler {
             ai_default_listen: true,
             outbound_tx: None,
             capture: None,
+            drain: DrainController::new(),
         }
+    }
+
+    pub fn with_drain(mut self, drain: DrainController) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    pub fn drain_controller(&self) -> DrainController {
+        self.drain.clone()
+    }
+
+    pub fn begin_drain(&self) {
+        self.drain.trigger();
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain.is_draining()
+    }
+
+    /// Number of distinct calls that still have dialog legs in the handler.
+    pub fn active_calls(&self) -> usize {
+        let mut calls = std::collections::HashSet::new();
+        for entry in self.dialogs.iter() {
+            calls.insert(entry.value().dialog.call_id.clone());
+        }
+        calls.len()
     }
 
     pub fn with_outbound_tx(mut self, tx: mpsc::UnboundedSender<Outbound>) -> Self {
@@ -1364,6 +1393,11 @@ impl SipHandler {
         transport: Transport,
     ) -> Vec<Outbound> {
         let parsed = parse_message(bytes);
+        if let Ok(msg) = &parsed {
+            if let Some(out) = self.drain_rejection(msg, peer) {
+                return apply_nat_to_responses(out);
+            }
+        }
         let precheck = match &parsed {
             Ok(msg) => self.precheck_webhook(msg, peer, transport).await,
             Err(_) => WebhookPrecheck::NotApplicable,
@@ -2008,6 +2042,31 @@ impl SipHandler {
         None
     }
 
+    fn invite_is_in_dialog(&self, msg: &SipMessage) -> bool {
+        msg.header("Call-ID").is_some_and(|call_id| {
+            let from_tag = msg.header("From").and_then(extract_tag);
+            let to_tag = msg.header("To").and_then(extract_tag);
+            self.resolve_leg_key(call_id, from_tag.as_deref(), to_tag.as_deref())
+                .is_some()
+        })
+    }
+
+    fn drain_rejection(&self, msg: &SipMessage, peer: SocketAddr) -> Option<Vec<Outbound>> {
+        if !self.is_draining() || msg.method() != Some(&Method::Invite) {
+            return None;
+        }
+        if self.invite_is_in_dialog(msg) {
+            return None;
+        }
+        let mut resp = response_to(msg, 503, "Service Unavailable");
+        resp.set_header("Server", "Rusterisk/0.1");
+        resp.set_header("Retry-After", "1");
+        Some(vec![Outbound {
+            bytes: resp.into_bytes(),
+            addr: peer,
+        }])
+    }
+
     fn is_looped_request(&self, msg: &SipMessage) -> bool {
         let own = self.bind_addr.to_string();
         msg.header_all("Via").iter().any(|via| via.contains(&own))
@@ -2275,6 +2334,9 @@ impl SipHandler {
                 return out;
             }
         }
+        if let Some(out) = self.drain_rejection(&msg, peer) {
+            return out;
+        }
         if self.is_looped_request(&msg) {
             if *method == Method::Ack {
                 return Vec::new();
@@ -2303,13 +2365,7 @@ impl SipHandler {
                 }]
             }
             Method::Invite => {
-                let in_dialog = msg.header("Call-ID").is_some_and(|call_id| {
-                    let from_tag = msg.header("From").and_then(extract_tag);
-                    let to_tag = msg.header("To").and_then(extract_tag);
-                    self.resolve_leg_key(call_id, from_tag.as_deref(), to_tag.as_deref())
-                        .is_some()
-                });
-                if in_dialog {
+                if self.invite_is_in_dialog(&msg) {
                     self.handle_in_dialog_request(&msg, peer)
                 } else {
                     self.handle_invite(&msg, peer, transport)

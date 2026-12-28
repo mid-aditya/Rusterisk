@@ -36,6 +36,8 @@ pub struct Config {
     pub capture: CaptureConfig,
     #[serde(default)]
     pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub upgrade: UpgradeConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -224,6 +226,24 @@ impl Default for ClusterConfig {
             node_timeout_secs: default_cluster_node_timeout_secs(),
             lease_ttl_secs: default_cluster_lease_ttl_secs(),
             cdr_single_writer: default_cluster_cdr_single_writer(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpgradeConfig {
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+}
+
+fn default_drain_timeout_secs() -> u64 {
+    60
+}
+
+impl Default for UpgradeConfig {
+    fn default() -> Self {
+        Self {
+            drain_timeout_secs: default_drain_timeout_secs(),
         }
     }
 }
@@ -678,6 +698,7 @@ impl Default for Config {
             ai: AiConfig::default(),
             capture: CaptureConfig::default(),
             cluster: ClusterConfig::default(),
+            upgrade: UpgradeConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -692,6 +713,30 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn upgrade_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[upgrade]
+drain_timeout_secs = 45
+"#,
+        )
+        .expect("upgrade config parses");
+        assert_eq!(config.upgrade.drain_timeout_secs, 45);
+
+        let default_config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+"#,
+        )
+        .expect("default config parses");
+        assert_eq!(default_config.upgrade.drain_timeout_secs, 60);
+    }
 
     #[test]
     fn cluster_config_parses() {
@@ -860,6 +905,7 @@ field_encryption_key = "field-secret"
         assert_eq!(config.cluster.node_timeout_secs, 15);
         assert_eq!(config.cluster.lease_ttl_secs, 10);
         assert!(config.cluster.cdr_single_writer);
+        assert_eq!(config.upgrade.drain_timeout_secs, 60);
         assert!(config.metrics.bind_addr.is_none());
         assert!(!config.metrics.enable_otel);
         assert!(config.metrics.otel_endpoint.is_none());

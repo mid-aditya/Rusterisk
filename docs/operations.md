@@ -146,12 +146,51 @@ is real and ready for a real provider.
 
 ## Upgrade
 
+### Zero-downtime rolling upgrade (cluster with shared storage)
+
+Requires `[cluster] enabled = true` and a shared `[storage] url` (SQLite file
+on shared storage or PostgreSQL) plus a front router/DNS/SIP proxy that sends
+new calls to the current active node.
+
 1. Take a backup (above).
-2. Stop the old server (`Ctrl+C` triggers graceful shutdown; containers receive
-   `SIGINT` via `STOPSIGNAL SIGINT`).
-3. Replace the binary or pull the new image (`ghcr.io/<repo>:<tag>`).
-4. Start the server; migrations run automatically at startup.
-5. Verify `/health`, `/ready`, `/metrics`, console login, and one test call.
+2. Start the replacement node (`node-b`) with the new binary and a different
+   `[cluster] node_id`, `[cluster] address` and SIP/console bind addresses;
+   it restores registrations/dialogs from storage (R-802). It takes the
+   `cdr-writer` lease as soon as the old node releases it.
+3. Point new traffic (router/DNS/proxy) at `node-b`.
+4. Drain `node-a`:
+   - `POST /api/v1/admin/drain` with an admin token / API key (`config:write`), or
+   - `Ctrl+C` / `SIGTERM` on the old process.
+5. `node-a` then: returns `503 {"status":"draining"}` from `/ready`, rejects
+   new initial INVITEs and control originates with `503` + `Retry-After`,
+   marks `cluster_nodes.role = "draining"`, keeps REGISTER/OPTIONS and all
+   in-dialog requests working until its active dialogs finish (bounded by
+   `[upgrade] drain_timeout_secs`), then exits and releases the `cdr-writer`
+   lease immediately.
+6. Stop `node-a` (it exits by itself after drain), verify `/health`, `/ready`,
+   `/metrics`, console login, and one test call on `node-b`.
+
+### Graceful single-node upgrade
+
+1. Take a backup (above).
+2. Trigger drain: `POST /api/v1/admin/drain` or `Ctrl+C` (`SIGTERM` on Linux;
+   containers receive `SIGINT` via `STOPSIGNAL SIGINT`).
+3. The server rejects new calls with `503` while existing calls finish, then
+   exits (`[upgrade] drain_timeout_secs`, default 60 s).
+4. Replace the binary or pull the new image (`ghcr.io/<repo>:<tag>`).
+5. Start the server; migrations run automatically at startup and persisted
+   registrations/dialogs are restored.
+6. Verify `/health`, `/ready`, `/metrics`, console login, and one test call.
+
+Limitations: a single node cannot accept new calls while the old process still
+owns the SIP port, so single-node upgrades have a short handover window (no
+dropped in-progress calls, but no new calls during handover). Live RTP media,
+SDP state and queue/AI/transfer sessions are not migrated between nodes; calls
+that outlive the drain timeout exit with their dialogs persisted so the next
+process can still answer in-dialog BYE. The HTTP drain endpoint requires
+`[ws] enabled`; `Ctrl+C`/`SIGTERM` drains work without it. Cluster node
+marking, `/ready` reporting and immediate CDR lease release apply when
+`[cluster] enabled` and `[ws] enabled` respectively.
 
 ## Observability
 

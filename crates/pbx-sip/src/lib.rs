@@ -2,6 +2,7 @@
 //! and a registrar/B2BUA-lite handler wired to `pbx-core`.
 
 pub mod digest;
+pub mod drain;
 pub mod dtmf;
 pub mod error;
 pub mod handler;
@@ -14,6 +15,7 @@ pub mod transaction;
 pub mod transport;
 pub mod trunk;
 
+pub use drain::DrainController;
 pub use error::SipError;
 pub use handler::{CallControlError, DialplanOptions, OriginateOutcome, Outbound, SipHandler};
 pub use message::{

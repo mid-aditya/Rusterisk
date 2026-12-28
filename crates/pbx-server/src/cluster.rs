@@ -12,6 +12,9 @@ use crate::config::ClusterConfig;
 
 pub struct ClusterRuntime {
     node_id: String,
+    address: String,
+    store: Arc<Store>,
+    draining: Arc<AtomicBool>,
     is_cdr_writer: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -27,6 +30,43 @@ impl ClusterRuntime {
 
     pub fn cdr_writer_flag(&self) -> Arc<AtomicBool> {
         self.is_cdr_writer.clone()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Mark this node as draining in the cluster table so the replacement node
+    /// can be promoted while existing calls finish here.
+    pub async fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Relaxed);
+        let node = ClusterNode {
+            node_id: self.node_id.clone(),
+            address: self.address.clone(),
+            role: "draining".to_string(),
+            last_seen: SystemTime::now(),
+        };
+        if let Err(error) = self.store.upsert_cluster_node(&node).await {
+            warn!(%error, node_id = %self.node_id, "failed to mark cluster node draining");
+        } else {
+            info!(node_id = %self.node_id, "cluster node marked draining");
+        }
+    }
+
+    /// Stop cluster background tasks and hand the CDR single-writer lease to
+    /// another node immediately (instead of waiting for the TTL to expire).
+    pub async fn release(&self) {
+        self.abort();
+        let was_writer = self.is_cdr_writer.swap(false, Ordering::Relaxed);
+        if let Err(error) = self
+            .store
+            .release_cluster_lease(CDR_WRITER_LEASE, &self.node_id)
+            .await
+        {
+            warn!(%error, node_id = %self.node_id, "failed to release CDR lease");
+        } else if was_writer {
+            info!(node_id = %self.node_id, "released CDR single-writer lease");
+        }
     }
 
     pub fn abort(&self) {
@@ -67,21 +107,28 @@ pub async fn start(
     );
 
     let mut handles = Vec::new();
+    let draining = Arc::new(AtomicBool::new(false));
     {
         let store = store.clone();
         let node_id = node_id.clone();
         let address = config.address.clone();
         let role = config.role.clone();
+        let draining = draining.clone();
         let interval_secs = config.heartbeat_secs.max(1);
         handles.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
             interval.tick().await;
             loop {
                 interval.tick().await;
+                let role = if draining.load(Ordering::Relaxed) {
+                    "draining".to_string()
+                } else {
+                    role.clone()
+                };
                 let node = ClusterNode {
                     node_id: node_id.clone(),
                     address: address.clone(),
-                    role: role.clone(),
+                    role,
                     last_seen: SystemTime::now(),
                 };
                 if let Err(error) = store.upsert_cluster_node(&node).await {
@@ -126,6 +173,9 @@ pub async fn start(
 
     Ok(Arc::new(ClusterRuntime {
         node_id,
+        address: config.address.clone(),
+        store,
+        draining,
         is_cdr_writer,
         handles,
     }))
@@ -198,5 +248,39 @@ mod tests {
         first.abort();
         second.abort();
         let _ = Duration::from_millis(1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_marks_node_and_releases_cdr_lease() {
+        let store = memory_store().await;
+        let config = ClusterConfig {
+            enabled: true,
+            node_id: "node-a".to_string(),
+            address: "127.0.0.1:5060".to_string(),
+            cdr_single_writer: true,
+            lease_ttl_secs: 2,
+            heartbeat_secs: 1,
+            ..ClusterConfig::default()
+        };
+        let runtime = start(store.clone(), &config).await.expect("node start");
+        assert!(runtime.is_cdr_writer());
+        assert!(!runtime.is_draining());
+
+        runtime.begin_drain().await;
+        assert!(runtime.is_draining());
+        let nodes = store.cluster_nodes().await.expect("nodes");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].role, "draining");
+
+        runtime.release().await;
+        assert!(!runtime.is_cdr_writer());
+        assert_eq!(
+            store
+                .cluster_lease_holder(CDR_WRITER_LEASE)
+                .await
+                .expect("holder"),
+            None,
+            "lease is released immediately so the replacement node can take over"
+        );
     }
 }

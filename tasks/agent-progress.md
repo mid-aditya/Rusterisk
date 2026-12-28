@@ -1,7 +1,7 @@
 # Rusterisk Agent Progress
 
 Sumber kebenaran progress task R-001 s.d. R-1207.
-Update terakhir: 2026-12-24
+Update terakhir: 2026-12-28
 
 ## Catatan Lingkungan Tes (Windows)
 
@@ -421,7 +421,20 @@ Gerbang Epic 7: AI menjawab, bisa diinterupsi, transkrip tersimpan.
   - Catatan jujur: ini koordinasi metadata via shared DB, belum SIP proxy/inter-node INVITE routing; transfer hanya protokol DB (pending/accepted/completed + pindah locator `call`) tanpa eksekusi handoff SIP/RTP; dialog hidup, media RTP, queue/AI/transfer state tidak dimigrasi; follower CDR di-skip (tidak dibuffer) saat node lain pegang lease sehingga ada gap CDR saat failover; `node_timeout_secs` baru dipakai via `ClusterNode::is_active`, node/locator basi belum dibersihkan otomatis; belum ada endpoint API/CLI untuk inspeksi/pemicu transfer; jalur PostgreSQL belum diuji live; cluster runtime belum diuji dengan dua proses server nyata (baru unit/in-memory).
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-acd --lib` → 29 passed; `cargo test -p pbx-server --bin pbx-server cluster` → 3 passed (config + runtime + storage gate); `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **392 passed, 0 failed, 0 ignored**.
   - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
-- [ ] **R-804** Zero-downtime upgrade
+- [x] **R-804** Zero-downtime upgrade — 2026-12-28
+  - `crates/pbx-sip/src/drain.rs` (baru) + `lib.rs`: `DrainController` (`trigger` idempoten, `is_draining`, `wait` async via `Notify`) sebagai sinyal drain bersama handler/console/server loop; export di lib; 3 unit test.
+  - `crates/pbx-sip/src/handler.rs` + `handler/control.rs`: `SipHandler::with_drain`/`drain_controller`/`begin_drain`/`is_draining`/`active_calls`; selama drain INVITE awal ditolak `503 Service Unavailable` + `Retry-After: 1` sebelum webhook precheck dan di dispatcher (in-dialog INVITE tetap dirutekan), REGISTER/OPTIONS/permintaan in-dialog tetap jalan; `control_originate` → `CallControlError::Draining`; helper `invite_is_in_dialog` dipakai ulang.
+  - `crates/pbx-api/src/ws.rs` + `console.rs`: `WsServer::with_drain` + `WsState.drain`; `GET /ready` mengembalikan `503 {"status":"draining"}` saat drain; route baru `POST /api/v1/admin/drain` (permission `config:write`, balas `{"draining":true,"newly_triggered":...}`, `503` bila controller tidak dipasang); metric path `"/api/v1/admin/drain"` dinormalisasi.
+  - `crates/pbx-server/src/drain.rs` (baru): `DrainTracker` (state machine `Draining { remaining }`/`Complete`/`TimedOut { remaining }`); 2 unit test.
+  - `crates/pbx-server/src/config.rs`: section `[upgrade]` `drain_timeout_secs` (default 60) + test `upgrade_config_parses`; `config.toml.example` ditambah `[upgrade]`.
+  - `crates/pbx-server/src/cluster.rs`: `ClusterRuntime` menyimpan `store`/`address`/flag `draining`; `begin_drain()` set flag + upsert node `role="draining"`; heartbeat memakai role `draining` bila flag aktif; `release()` abort task + release lease `cdr-writer` langsung (tanpa tunggu TTL); test `drain_marks_node_and_releases_cdr_lease`.
+  - `crates/pbx-server/src/main.rs`: `DrainController` dipasang ke `SipHandler::with_drain` dan `WsServer::with_drain`; `shutdown_signal()` (`ctrl_c` + `SIGTERM` di Unix) hanya men-trigger drain; tick 200 ms menjalankan `DrainTracker`, `cluster.begin_drain().await`, log drain mulai/selesai/timeout, keluar saat `active_calls()==0` atau `drain_timeout_secs`, lalu `cluster.release().await` sebelum `telemetry.shutdown()`.
+  - `crates/pbx-sip/tests/drain_mode.rs` (baru, 4): INVITE awal saat drain → 503 + Retry-After tanpa forward; panggilan established + REGISTER + OPTIONS tetap jalan, BYE diteruskan lalu `active_calls()==0`; `control_originate` → `CallControlError::Draining`; `DrainController` bersama men-switch handler dan membangunkan waiter.
+  - `crates/pbx-api/tests/drain_ready.rs` (baru, 2): `/ready` 200→503 `draining`, viewer 403, admin JWT + API key trigger (idempoten), `/health` tetap 200; tanpa controller → 503.
+  - `docs/configuration.md` (section `[upgrade]` + catatan cluster drain), `docs/api.md` (`/ready` + `POST /api/v1/admin/drain`), `docs/operations.md` (rolling upgrade cluster + single-node graceful upgrade + limitasi), `README.md` (baris status, daftar tes, baseline 402).
+  - Catatan jujur: ini drain + rolling handover lewat cluster/shared storage, belum migrasi SIP socket/panggilan/RTP media antar node; upgrade single-node masih punya window singkat (port SIP dipegang proses lama sampai exit) dan panggilan yang melewati timeout keluar dengan dialog terpersist (proses baru masih menjawab BYE via R-802, audio tidak); drain via HTTP butuh `[ws] enabled`, sinyal `Ctrl+C`/`SIGTERM` tidak; `/ready` hanya ada di console listener; tidak ada redirect/retry otomatis ke node pengganti (operator/front router memindahkan trafik); state queue/AI/transfer tidak dimigrasi; klaim "zero-downtime" hanya valid untuk setup cluster dengan front router; belum diuji dengan dua proses server nyata (baru unit/integration per komponen).
+  - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-sip --lib drain` → 3 passed; `cargo test -p pbx-sip --test drain_mode` → 4 passed; `cargo test -p pbx-api --test drain_ready` → 2 passed; `cargo test -p pbx-server --bin pbx-server` → 49 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) → **402 passed, 0 failed, 0 ignored**.
+  - Catatan jujur (lingkungan): `cargo clippy` lokal masih tidak bisa dijalankan (artefak target dir campuran toolchain); menunggu CI `windows-latest`.
 
 Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
 

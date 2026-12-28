@@ -31,6 +31,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/cdrs", get(list_cdrs))
         .route("/api/v1/cel", get(list_cel))
         .route("/api/v1/transcripts", get(list_transcripts))
+        .route("/api/v1/admin/drain", post(drain_now))
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -50,8 +51,35 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "healthy" }))
 }
 
-async fn ready() -> impl IntoResponse {
-    Json(json!({ "status": "ready" }))
+async fn ready(State(state): State<WsState>) -> Response {
+    let draining = state
+        .drain
+        .as_ref()
+        .is_some_and(|drain| drain.is_draining());
+    if draining {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "draining" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "status": "ready" })).into_response()
+}
+
+async fn drain_now(State(state): State<WsState>) -> Response {
+    let Some(drain) = state.drain.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "drain control is not configured" })),
+        )
+            .into_response();
+    };
+    let newly_triggered = drain.trigger();
+    Json(json!({
+        "draining": true,
+        "newly_triggered": newly_triggered,
+    }))
+    .into_response()
 }
 
 fn is_public(path: &str) -> bool {
@@ -95,6 +123,9 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     }
     if path == "/api/v1/auth/me" {
         return None;
+    }
+    if path == "/api/v1/admin/drain" {
+        return Some("config:write");
     }
     if path.starts_with("/api/v1/calls") {
         return Some(if write { "calls:write" } else { "calls:read" });
@@ -168,6 +199,7 @@ fn metric_path(path: &str) -> &'static str {
         "/ws" => "/ws",
         "/api/v1/auth/login" => "/api/v1/auth/login",
         "/api/v1/auth/me" => "/api/v1/auth/me",
+        "/api/v1/admin/drain" => "/api/v1/admin/drain",
         "/api/v1/webrtc/offer" => "/api/v1/webrtc/offer",
         _ if path.starts_with("/api/v1/webrtc/") => "/api/v1/webrtc/:peer_id",
         _ if path.starts_with("/api/v1/calls") => "/api/v1/calls",

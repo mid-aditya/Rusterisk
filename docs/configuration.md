@@ -92,6 +92,24 @@ other nodes still persist CEL/registrations/dialogs. Nodes should be run
 active/passive because live SIP dialogs and RTP media are not transferred
 between nodes.
 
+During a graceful drain the node row `role` is set to `draining` (kept on by
+heartbeats) and the `cdr-writer` lease is released immediately at exit so the
+replacement node does not have to wait for the lease TTL.
+
+## `[upgrade]`
+
+| Key | Default | Description |
+|---|---|---|
+| `drain_timeout_secs` | `60` | Maximum time to wait for active calls to finish during a drain |
+
+A drain starts on `Ctrl+C`/`SIGTERM` or `POST /api/v1/admin/drain`
+(`config:write`, see `docs/api.md`). While draining: new initial INVITEs and
+control `originate` calls are rejected with `503` + `Retry-After`, `/ready`
+returns `503 {"status":"draining"}`, REGISTER/OPTIONS and in-dialog requests
+(BYE/ACK/re-INVITE/INFO/...) continue normally, and the process exits as soon
+as no dialog legs remain or the timeout elapses. In cluster mode the node is
+marked `draining` and the CDR lease is released on exit.
+
 ## `[ai]`
 
 | Key | Default | Description |
