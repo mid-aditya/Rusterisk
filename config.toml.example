@@ -68,6 +68,22 @@ advertise_ip = "127.0.0.1"
 # or this timeout elapses (the CDR single-writer lease is released on exit).
 # drain_timeout_secs = 60
 
+[license]
+# Offline-signed licensing (Ed25519). No license activates a trial counted from
+# the first server start (persisted in state_path); after trial or license
+# expiry the server keeps running during grace_days with a warning. When
+# enforce = true, new initial INVITEs and control originates are rejected once
+# the trial/license is past grace (403) or the concurrent-call limit is hit
+# (503). Features/limits come from the signed claims. Verify/activate tokens
+# with `pbx-server license verify|status|activate` (see docs/operations.md).
+# public_key = "hex-encoded 32-byte Ed25519 vendor public key"
+# token = "RSK1.<payload>.<signature>" # inline token (overrides file)
+# file = "license.token" # token file written by `license activate`
+# trial_days = 30 # 0 disables the trial without a license
+# grace_days = 7 # extra days after trial or license expiry
+# enforce = true
+# state_path = "license-state.json" # records first trial start
+
 [ai]
 # Optional AI voice agent (`AI(...)` dialplan application): TTS greeting playback,
 # caller audio tap into STT, barge-in (caller speech stops TTS), server-side

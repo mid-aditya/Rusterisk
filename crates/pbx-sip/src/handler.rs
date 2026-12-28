@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
 use fastrand;
@@ -22,6 +22,7 @@ use pbx_core::model::{
 use pbx_core::registry::Registry;
 use pbx_core::Trunk;
 use pbx_dialplan::{CallFlow, Dialplan, DialplanAction, DialplanEngine};
+use pbx_license::{LicenseBlock, LicenseManager};
 use pbx_media::playback::{AudioClip, Playlist};
 use pbx_media::recording::{Direction, RecordingMode};
 use pbx_media::sdp::{CodecFormat, SdpSession};
@@ -595,6 +596,7 @@ pub struct SipHandler {
     outbound_tx: Option<mpsc::UnboundedSender<Outbound>>,
     capture: Option<Arc<CaptureManager>>,
     drain: DrainController,
+    license: Option<Arc<LicenseManager>>,
 }
 
 impl SipHandler {
@@ -627,7 +629,13 @@ impl SipHandler {
             outbound_tx: None,
             capture: None,
             drain: DrainController::new(),
+            license: None,
         }
+    }
+
+    pub fn with_license(mut self, license: Arc<LicenseManager>) -> Self {
+        self.license = Some(license);
+        self
     }
 
     pub fn with_drain(mut self, drain: DrainController) -> Self {
@@ -2051,6 +2059,35 @@ impl SipHandler {
         })
     }
 
+    fn license_rejection(&self, msg: &SipMessage, peer: SocketAddr) -> Option<Vec<Outbound>> {
+        let license = self.license.as_ref()?;
+        match license.check_new_call(SystemTime::now(), self.active_calls()) {
+            Ok(_) => None,
+            Err(LicenseBlock::Expired(reason)) => {
+                warn!(%reason, "new call rejected: license is not valid");
+                let mut resp = response_to(msg, 403, "Forbidden");
+                resp.set_header("Server", "Rusterisk/0.1");
+                Some(vec![Outbound {
+                    bytes: resp.into_bytes(),
+                    addr: peer,
+                }])
+            }
+            Err(LicenseBlock::LimitExceeded { limit, active }) => {
+                warn!(
+                    limit,
+                    active, "new call rejected: license concurrent call limit reached"
+                );
+                let mut resp = response_to(msg, 503, "Service Unavailable");
+                resp.set_header("Server", "Rusterisk/0.1");
+                resp.set_header("Retry-After", "1");
+                Some(vec![Outbound {
+                    bytes: resp.into_bytes(),
+                    addr: peer,
+                }])
+            }
+        }
+    }
+
     fn drain_rejection(&self, msg: &SipMessage, peer: SocketAddr) -> Option<Vec<Outbound>> {
         if !self.is_draining() || msg.method() != Some(&Method::Invite) {
             return None;
@@ -2502,6 +2539,9 @@ impl SipHandler {
         let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
         if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
             return challenge;
+        }
+        if let Some(out) = self.license_rejection(msg, peer) {
+            return out;
         }
 
         // Check for Replaces header (RFC 3891) - call pickup

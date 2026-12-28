@@ -32,6 +32,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/cel", get(list_cel))
         .route("/api/v1/transcripts", get(list_transcripts))
         .route("/api/v1/admin/drain", post(drain_now))
+        .route("/api/v1/license", get(get_license))
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -64,6 +65,25 @@ async fn ready(State(state): State<WsState>) -> Response {
             .into_response();
     }
     Json(json!({ "status": "ready" })).into_response()
+}
+
+async fn get_license(State(state): State<WsState>) -> Response {
+    let Some(license) = state.license.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "license management is not configured" })),
+        )
+            .into_response();
+    };
+    let evaluation = license.evaluation(std::time::SystemTime::now());
+    match serde_json::to_value(&evaluation) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn drain_now(State(state): State<WsState>) -> Response {
@@ -126,6 +146,9 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     }
     if path == "/api/v1/admin/drain" {
         return Some("config:write");
+    }
+    if path == "/api/v1/license" {
+        return Some("config:read");
     }
     if path.starts_with("/api/v1/calls") {
         return Some(if write { "calls:write" } else { "calls:read" });
@@ -200,6 +223,7 @@ fn metric_path(path: &str) -> &'static str {
         "/api/v1/auth/login" => "/api/v1/auth/login",
         "/api/v1/auth/me" => "/api/v1/auth/me",
         "/api/v1/admin/drain" => "/api/v1/admin/drain",
+        "/api/v1/license" => "/api/v1/license",
         "/api/v1/webrtc/offer" => "/api/v1/webrtc/offer",
         _ if path.starts_with("/api/v1/webrtc/") => "/api/v1/webrtc/:peer_id",
         _ if path.starts_with("/api/v1/calls") => "/api/v1/calls",

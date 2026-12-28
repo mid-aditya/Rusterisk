@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, error, info};
 
 use pbx_acd::Store;
+use pbx_license::LicenseManager;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::DrainController;
 
@@ -76,6 +77,7 @@ pub(crate) struct WsState {
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) store: Option<Arc<Store>>,
     pub(crate) drain: Option<DrainController>,
+    pub(crate) license: Option<Arc<LicenseManager>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -96,6 +98,7 @@ impl WsServer {
                 metrics: None,
                 store: None,
                 drain: None,
+                license: None,
                 event_tx,
             },
         }
@@ -129,6 +132,11 @@ impl WsServer {
 
     pub fn with_drain(mut self, drain: DrainController) -> Self {
         self.state.drain = Some(drain);
+        self
+    }
+
+    pub fn with_license(mut self, license: Arc<LicenseManager>) -> Self {
+        self.state.license = Some(license);
         self
     }
 

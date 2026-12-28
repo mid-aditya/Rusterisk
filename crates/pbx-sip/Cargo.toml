@@ -16,6 +16,7 @@ hex = { workspace = true }
 pbx-acd = { path = "../pbx-acd" }
 pbx-ai-bridge = { path = "../pbx-ai-bridge" }
 pbx-core = { path = "../pbx-core" }
+pbx-license = { path = "../pbx-license" }
 pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }
 uuid = { workspace = true }

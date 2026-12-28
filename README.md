@@ -50,6 +50,8 @@ crates/
 ├── pbx-ai-bridge/          # bidirectional PCM audio tap for STT/TTS & voice AI agents
 ├── pbx-api/                # REST + WebSocket + gRPC + webhook control plane
 ├── pbx-fax/                # T.38 UDPTL + T.30 state machine, PDF/TIFF output
+├── pbx-license/            # offline Ed25519-signed licenses, trial/grace evaluation
+├── pbx-loadtest/           # in-process 100/500/1000/5000-call load harness
 └── pbx-server/             # main binary: TOML/env config, graceful shutdown, metrics
 ```
 
@@ -83,6 +85,7 @@ Source of truth: the current repo contents, not the target roadmap.
 | Docker & release packaging | 🟡 Partial | `Dockerfile` multi-stage builds `pbx-server` with `--locked` + BuildKit cargo cache mounts and runs on `debian:bookworm-slim` as non-root `rusterisk` (ports 5060/udp-tcp, 5061/tcp, 8080/8443/tcp, 8081/tcp, 9090/tcp, 3478/udp, 20000-20100/udp, `STOPSIGNAL SIGINT`); `.github/workflows/release.yml` builds Linux (`.tar.gz`) and Windows (`.zip`) archives with `.sha256` checksums, attaches them to the GitHub release on `v*` tags and pushes a GHCR image; `scripts/package-release.ps1` / `scripts/package-release.sh` produce the same archives locally; `pbx-server --version`/`--help` supported; Docker build and the release workflow have not been executed in this environment (no Docker daemon / remote Actions) |
 | Multi-node cluster coordination (locator/transfer/CDR single-writer) | 🟡 Partial | `[cluster] enabled` requires `[storage] url`; tables `cluster_nodes`, `cluster_locations`, `cluster_transfers`, `cluster_leases`; `pbx-server::cluster::start` upserts node heartbeat (`heartbeat_secs`, `node_timeout_secs`), grants an exclusive renewable `cdr-writer` lease (`lease_ttl_secs`, renewed at half TTL) to one node, and `StorageWriter` uses `with_cluster_node`/`with_cdr_writer` to publish endpoint/dialog locator rows and to gate CDR writes (lease holder only; other nodes still write CEL/registrations/dialogs); `Store` implements node/location upsert+lookup+delete, transfer protocol (`pending -> accepted -> completed`, accept moves `call` locator), and atomic lease acquire/holder/release with expiry takeover; tests cover store protocol/leases, heartbeat+single-writer election, locator updates and CDR gate; limitations: no SIP proxy/inter-node INVITE routing, no live dialog/RTP media migration or automatic call handoff execution, active-passive only; follower CDRs are skipped (not buffered) while another node holds the lease, so a short CDR gap occurs on failover; stale node rows/locations are not auto-pruned (`node_timeout_secs` only via `ClusterNode::is_active`), PostgreSQL path untested live |
 | Zero-downtime upgrade (graceful drain) | 🟡 Partial | `[upgrade] drain_timeout_secs` (default 60); `Ctrl+C`/`SIGTERM` (Unix) or `POST /api/v1/admin/drain` (RBAC `config:write`) triggers drain: `SipHandler` rejects new initial INVITEs with `503` + `Retry-After` and control `originate` with `CallControlError::Draining`, while REGISTER/OPTIONS and in-dialog requests (BYE/ACK/re-INVITE/...) continue; `/ready` returns `503 {"status":"draining"}`; the server loop waits until `active_calls()` reaches zero or the timeout elapses, marks `cluster_nodes.role = "draining"`, and releases the `cdr-writer` lease immediately on exit; rolling upgrade (new node starts, traffic moves, old node drains) is documented in `docs/operations.md`; single-node upgrades still have a short handover window because the old process holds the SIP port, and live RTP/dialog media state is not migrated |
+| Licensing platform (offline signed, trial/grace) | 🟡 Partial | `pbx-license` crate: Ed25519-signed claims token `RSK1.<base64url(json)>.<base64url(sig)>` with offline keygen/sign/verify (seed/public key hex, tamper/wrong-key rejection); `LicenseManager` evaluates `licensed`/`trial`/`grace`/`expired`/`invalid` with `trial_days` (default 30, 0 disables), `grace_days` (default 7), `not_before`/`expires_at` (perpetual when omitted), and first trial start persisted in `[license] state_path`; `[license]` config (`public_key`, inline `token` or `file`, `enforce`) loads at startup into `SipHandler::with_license` (new initial INVITE → `403` for expired/invalid, `503` + `Retry-After: 1` when `limits.max_concurrent_calls` is reached; control `originate` → `CallControlError::License`; existing dialogs/REGISTER keep working) and console `GET /api/v1/license` (RBAC `config:read`); CLI `pbx-server license keygen|sign|verify|status|activate`; limitations: `features`/`max_endpoints`/`max_tenants` are reported but not enforced yet, no revocation/online activation/rotation tooling, trial state is a plain local file, and the vendor private key is managed externally |
 | Registrar & dialog persistence / restart recovery | 🟡 Partial | `[storage] url` persists `registrations` (on `EndpointRegistered`, `EndpointContactRemoved`, `EndpointUnregistered`) and `dialogs` (`Event::DialogUpdated` / `DialogRemoved` emitted by `SipHandler` insert/remove/state/peer-key updates and `TransferContext`); startup migrates both tables, restores unexpired contacts into `Registry::restore_registration` (expired rows deleted), loads dialog legs into `SipHandler::with_restored_dialogs`, and a 30 s background task runs `Registry::sweep_expired` (persisting removals); `pbx-sip` restart test shows a call established before "restart" can receive BYE after handler rebuild, answer 200 OK + forward BYE to restored peer, and clear persisted dialogs; limitations: RTP relays/media, SDP/re-INVITE state, queue/AI/transfer metadata and active call media are not restored, stale dialog rows remain if peer never sends BYE, persistence is best-effort via the bounded broadcast event bus (lagged storage subscriber can drop updates), and PostgreSQL path is untested live |
 | Sensitive field encryption | 🟡 Partial | `[security] field_encryption_key` (or `RUSTERISK_FIELD_ENCRYPTION_KEY`) builds a `FieldCipher` (`pbx-acd::field_crypto`, AES-256-GCM with SHA-256-derived key, random 12-byte nonce, field name as AAD, format `enc:v1:<base64(nonce||ciphertext+tag)>`); `Store::with_cipher` encrypts CDR (`from`, `to`, `from_name`, `to_name`, `recording_path`, metadata values), CEL (`channel`, `application_data`, extra values), recording `path`, and transcript `text`/`source_path` on write and transparently decrypts on read; legacy plaintext values pass through, wrong field/key or tampered ciphertext fails with `StoreError::Crypto`; `pbx-server main` and offline `transcribe` both attach the cipher; config secrets, file contents/recordings audio, endpoints, SIP passwords, and capture pcap files remain unencrypted, key rotation/re-encryption and KMS/HSM are not implemented, and the PostgreSQL path is untested live |
 | Load testing (100/500/1000/5000 calls) | 🟡 Partial | `pbx-loadtest` binary (`crates/pbx-loadtest`) drives the real `SipHandler` through concurrent INVITE/200/ACK/BYE calls (all N tasks at once per level) in `media` mode (SDP offer/answer + real `RtpRelay` bind, 2 UDP sockets per call) or `signaling` mode (no SDP/relay), reports setup/total latency p50/p95/p99/max, wall time, throughput and error samples as JSON; reproduced on Windows 11 / Ryzen 7 4700U / rustc 1.100.0 with 100/500/1000/5000 calls all succeeded (media 5000: 502.5 ms wall, setup p99 0.99 ms, 9,950 calls/sec; signaling 5000: 147.0 ms, p99 0.51 ms, 34,006 calls/sec; raw JSON in `docs/loadtest-results/`, reproduction scripts `scripts/loadtest.ps1`/`.sh`, analysis `docs/loadtest.md`); limitations: in-process only (no UDP packet loss/NAT/digest/TLS/external endpoints), one static callee AOR, no media packet flow, storage/webhooks/metrics/capture disabled, results are host-specific and not a production capacity guarantee |
@@ -361,6 +364,10 @@ cargo test -p pbx-sip --test drain_mode         # graceful drain: 503 new INVITE
 cargo test -p pbx-api --test drain_ready        # /ready 503 while draining and POST /api/v1/admin/drain RBAC
 cargo test -p pbx-server --bin pbx-server cluster # cluster protocol, heartbeat/lease election, locator + CDR gate, drain release
 cargo test -p pbx-server --bin pbx-server drain # drain tracker state machine
+cargo test -p pbx-license                      # Ed25519 license sign/verify, trial/grace/expiry, state files
+cargo test -p pbx-sip --test license_enforcement # 403 expired, 503 call limit + recovery, invalid token blocks originate
+cargo test -p pbx-api --test license_status   # GET /api/v1/license RBAC, licensed/trial payloads, 503 unconfigured
+cargo test -p pbx-server --bin pbx-server license # [license] config, token activation, trial state persistence
 cargo test -p pbx-sip --test sip_handler_scenarios
 cargo test -p pbx-sip --test anti_hijack
 cargo test -p pbx-sip --test security_policy
@@ -396,7 +403,7 @@ cargo check --workspace                        # verify the whole workspace
 ```
 
 Current verified baseline: `cargo test --workspace --no-fail-fast` reports
-**402 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
+**426 passed, 0 failed, 0 ignored**. Digest auth (MD5/SHA-256) is wired into
 the handler via `SipHandler::with_accounts(EndpointStore)`, ACL/rate-limit/
 fail2ban via `SipHandler::with_security(SecurityPolicy)`, trunk routing/
 caller ID/failover/CPS+concurrency limits via `[[trunk]]` server config,
@@ -424,13 +431,16 @@ against the live SFU), observability (`[logging]` text/JSON output,
 plus optional OTLP trace spans), and graceful drain for upgrades
 (`[upgrade] drain_timeout_secs`, `SipHandler` rejects new INVITEs/originates
 while existing calls finish, `/ready` 503 + `POST /api/v1/admin/drain`, cluster
-node marked `draining`, CDR lease released on exit); suites live in
+node marked `draining`, CDR lease released on exit), and offline-signed
+licensing (`pbx-license`: Ed25519 tokens, trial/grace evaluation, call-admission
+enforcement, `pbx-server license keygen|sign|verify|status|activate`, console
+`GET /api/v1/license`); suites live in
 `crates/pbx-sip/tests/` (`digest_auth.rs`,
 `anti_hijack.rs`, `security_policy.rs`, `trunk_routing.rs`, `transport_tls.rs`,
 `ws_transport.rs`, `nat_traversal.rs`, `srtp_sdes.rs`, `sdp_multiline.rs`,
 `codec_negotiation.rs`, `dtmf_bridge.rs`, `dialplan_routing.rs`,
-`routing_webhook.rs`, `acd_queue.rs`, `drain_mode.rs`),
-`crates/pbx-api/tests/ws_control.rs` / `drain_ready.rs`,
+`routing_webhook.rs`, `acd_queue.rs`, `drain_mode.rs`, `license_enforcement.rs`),
+`crates/pbx-api/tests/ws_control.rs` / `drain_ready.rs` / `license_status.rs`,
 `crates/pbx-media/tests/codec_relay.rs` / `dtmf_relay.rs` / `jitter_relay.rs` /
 `playback_relay.rs` / `recording_relay.rs` / `conference_bridge.rs`, and all 20
 permanent SIP handler scenarios are active green.

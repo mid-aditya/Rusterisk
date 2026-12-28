@@ -25,6 +25,7 @@ pbx-acd = { path = "../pbx-acd" }
 pbx-ai-bridge = { path = "../pbx-ai-bridge" }
 pbx-core = { path = "../pbx-core" }
 pbx-dialplan = { path = "../pbx-dialplan" }
+pbx-license = { path = "../pbx-license" }
 pbx-media = { path = "../pbx-media" }
 pbx-sip = { path = "../pbx-sip" }
 pbx-api = { path = "../pbx-api" }

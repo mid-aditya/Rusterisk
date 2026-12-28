@@ -44,6 +44,7 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | GET | `/api/v1/agents` | `agents:read` | Placeholder list |
 | GET | `/api/v1/cdrs`, `/api/v1/cel` | `cdrs:read` | Placeholder lists |
 | GET | `/api/v1/transcripts` | `transcripts:read` | Stored live+offline transcripts; query `call_id` (call ref or UUID), `final_only=true`, `limit` (1-500) |
+| GET | `/api/v1/license` | `config:read` | Current license evaluation JSON (`status`, `edition`, `customer`, `license_id`, `features`, `limits`, `expires_at`, `grace_ends_at`, `days_remaining`, `enforce`, `message`); `503` when license management is not configured |
 | GET/PUT | `/api/v1/config` | `config:read` / `config:write` | Placeholder |
 | GET/POST | `/api/v1/webhooks` | `webhooks:read` / `webhooks:write` | Placeholder |
 | GET | `/metrics` | `metrics:read` | Prometheus text exposition |

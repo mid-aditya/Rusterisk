@@ -192,6 +192,71 @@ process can still answer in-dialog BYE. The HTTP drain endpoint requires
 marking, `/ready` reporting and immediate CDR lease release apply when
 `[cluster] enabled` and `[ws] enabled` respectively.
 
+## Licensing (offline signed tokens)
+
+Licenses are Ed25519-signed JSON claims verified locally with the vendor public
+key in `[license] public_key`; no network call is ever made. Token format:
+`RSK1.<base64url(payload)>.<base64url(signature)>` where the signature covers
+`RSK1.<base64url(payload)>`. Claims carry `license_id`, `customer`, `edition`,
+`issued_at`, optional `not_before`/`expires_at` (omit `expires_at` for
+perpetual), `features` and `limits` (`max_concurrent_calls`, `max_endpoints`,
+`max_tenants`).
+
+### Vendor workflow (keep the private key offline)
+
+```powershell
+# 1. Generate an Ed25519 vendor keypair (private_key = 32-byte seed hex)
+.\pbx-server.exe license keygen --out vendor-key.json
+
+# 2. Sign a license (or set $env:RUSTERISK_LICENSE_PRIVATE_KEY instead of --key)
+.\pbx-server.exe license sign --key <private_key_hex> --customer "Acme Corp" `
+  --edition pro --days 365 --features ai,call_recording --max-calls 100 `
+  --out acme.license
+```
+
+### Customer workflow
+
+```powershell
+# config.toml: [license] public_key = "<public_key_hex>", file = "license.token"
+
+# Verify a token before installing (offline; reads public_key from config or --public-key)
+.\pbx-server.exe license verify --config config.toml --file acme.license
+
+# Install the token at [license] file (or --out) after signature verification
+.\pbx-server.exe license activate --config config.toml --file acme.license
+
+# Show the current evaluation without starting the server (read-only)
+.\pbx-server.exe license status --config config.toml
+```
+
+The console exposes the same evaluation at `GET /api/v1/license`
+(permission `config:read`).
+
+### Trial, grace and enforcement
+
+- Without a token, the first server start records the trial start in
+  `[license] state_path` (default `license-state.json`). State is `trial` for
+  `trial_days` (default 30; `0` disables trial), then `grace` for `grace_days`
+  (default 7), then `expired`.
+- With a valid token, `licensed` until `expires_at` (or forever when omitted /
+  perpetual), then `grace` for `grace_days`, then `expired`. A bad signature,
+  wrong `public_key`, malformed token or `not_before` in the future reports
+  `invalid`.
+- With `enforce = true`, new initial INVITEs and control `originate` calls are
+  rejected `403` for `expired`/`invalid` and `503` + `Retry-After: 1` when
+  `limits.max_concurrent_calls` is reached. Existing dialogs, REGISTER/OPTIONS
+  and in-dialog requests keep working, and the server keeps running so an
+  operator can activate a new token.
+- Startup logs the evaluation (status, edition, customer, license ID, days
+  remaining, token source) and warns on grace/expired/invalid status.
+
+Limitations: enforcement covers only new call admission and the concurrent-call
+limit; `features`/`max_endpoints`/`max_tenants` are reported but not enforced
+(they are for upcoming Commerce/Wholesale tasks), token revocation/online
+activation and license rotation tooling are not implemented, the private key
+must be managed by the vendor, and trial state is a plain file so a determined
+operator can reset it locally.
+
 ## Observability
 
 - Logs: `[logging] format = "json"` emits structured JSON lines with `level`

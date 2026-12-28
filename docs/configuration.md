@@ -110,6 +110,27 @@ returns `503 {"status":"draining"}`, REGISTER/OPTIONS and in-dialog requests
 as no dialog legs remain or the timeout elapses. In cluster mode the node is
 marked `draining` and the CDR lease is released on exit.
 
+## `[license]`
+
+| Key | Default | Description |
+|---|---|---|
+| `public_key` | none | Hex-encoded 32-byte Ed25519 vendor public key used to verify offline tokens |
+| `token` | none | Inline signed token `RSK1.<payload>.<signature>` (takes precedence over `file`) |
+| `file` | none | Path to a token file (written by `pbx-server license activate`) |
+| `trial_days` | `30` | Trial duration counted from the first start when no license is installed (`0` disables trial) |
+| `grace_days` | `7` | Extra days allowed after trial or license expiry (status `grace`, enforced calls still allowed) |
+| `enforce` | `true` | Enforce expiry/invalid license and signed `limits.max_concurrent_calls` on new calls |
+| `state_path` | `license-state.json` | File recording the first trial start time |
+
+Evaluation statuses: `licensed` (valid signed claims), `trial` (no license, within
+`trial_days` of the recorded start), `grace` (trial or license expiry within
+`grace_days`), `expired` (past grace), `invalid` (malformed/bad signature/wrong
+key/`not_before` in the future). With `enforce = true`, new initial INVITEs and
+control originates are rejected `403` for `expired`/`invalid` and `503` +
+`Retry-After: 1` when `limits.max_concurrent_calls` is reached; existing
+dialogs, REGISTER/OPTIONS and in-dialog requests keep working. Installation,
+signing and verification are offline (see `docs/operations.md`).
+
 ## `[ai]`
 
 | Key | Default | Description |

@@ -38,6 +38,8 @@ pub struct Config {
     pub cluster: ClusterConfig,
     #[serde(default)]
     pub upgrade: UpgradeConfig,
+    #[serde(default)]
+    pub license: LicenseConfig,
     #[serde(default, rename = "auth")]
     pub auths: Vec<Auth>,
     #[serde(default, rename = "endpoint")]
@@ -244,6 +246,50 @@ impl Default for UpgradeConfig {
     fn default() -> Self {
         Self {
             drain_timeout_secs: default_drain_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LicenseConfig {
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default = "default_license_trial_days")]
+    pub trial_days: u64,
+    #[serde(default = "default_license_grace_days")]
+    pub grace_days: u64,
+    #[serde(default = "default_true")]
+    pub enforce: bool,
+    #[serde(default = "default_license_state_path")]
+    pub state_path: String,
+}
+
+fn default_license_trial_days() -> u64 {
+    30
+}
+
+fn default_license_grace_days() -> u64 {
+    7
+}
+
+fn default_license_state_path() -> String {
+    "license-state.json".to_string()
+}
+
+impl Default for LicenseConfig {
+    fn default() -> Self {
+        Self {
+            public_key: None,
+            token: None,
+            file: None,
+            trial_days: default_license_trial_days(),
+            grace_days: default_license_grace_days(),
+            enforce: true,
+            state_path: default_license_state_path(),
         }
     }
 }
@@ -699,6 +745,7 @@ impl Default for Config {
             capture: CaptureConfig::default(),
             cluster: ClusterConfig::default(),
             upgrade: UpgradeConfig::default(),
+            license: LicenseConfig::default(),
             auths: Vec::new(),
             endpoints: Vec::new(),
             aors: Vec::new(),
@@ -736,6 +783,49 @@ bind = "0.0.0.0:5060"
         )
         .expect("default config parses");
         assert_eq!(default_config.upgrade.drain_timeout_secs, 60);
+    }
+
+    #[test]
+    fn license_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[license]
+public_key = "00ff"
+token = "RSK1.payload.signature"
+trial_days = 14
+grace_days = 3
+enforce = false
+state_path = "state/license.json"
+"#,
+        )
+        .expect("license config parses");
+        assert_eq!(config.license.public_key.as_deref(), Some("00ff"));
+        assert_eq!(
+            config.license.token.as_deref(),
+            Some("RSK1.payload.signature")
+        );
+        assert_eq!(config.license.trial_days, 14);
+        assert_eq!(config.license.grace_days, 3);
+        assert!(!config.license.enforce);
+        assert_eq!(config.license.state_path, "state/license.json");
+
+        let default_config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+"#,
+        )
+        .expect("default config parses");
+        assert_eq!(default_config.license.trial_days, 30);
+        assert_eq!(default_config.license.grace_days, 7);
+        assert!(default_config.license.enforce);
+        assert_eq!(default_config.license.state_path, "license-state.json");
+        assert!(default_config.license.public_key.is_none());
+        assert!(default_config.license.token.is_none());
+        assert!(default_config.license.file.is_none());
     }
 
     #[test]
@@ -906,6 +996,10 @@ field_encryption_key = "field-secret"
         assert_eq!(config.cluster.lease_ttl_secs, 10);
         assert!(config.cluster.cdr_single_writer);
         assert_eq!(config.upgrade.drain_timeout_secs, 60);
+        assert_eq!(config.license.trial_days, 30);
+        assert_eq!(config.license.grace_days, 7);
+        assert!(config.license.enforce);
+        assert!(config.license.public_key.is_none());
         assert!(config.metrics.bind_addr.is_none());
         assert!(!config.metrics.enable_otel);
         assert!(config.metrics.otel_endpoint.is_none());

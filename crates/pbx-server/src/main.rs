@@ -21,6 +21,7 @@ use pbx_api::{
 use pbx_core::registry::Registry;
 use pbx_core::EndpointStore;
 use pbx_dialplan::Parser;
+use pbx_license::LicenseStatus;
 use pbx_media::turn::TurnServer;
 use pbx_media::webrtc::{SfuEvent, WebRtcSfu};
 use pbx_media::CaptureManager;
@@ -35,6 +36,7 @@ mod cli;
 mod cluster;
 mod config;
 mod drain;
+mod license;
 mod logging;
 mod observability;
 mod storage_bus;
@@ -79,6 +81,69 @@ fn main() -> Result<(), BoxError> {
         } => {
             let runtime = tokio::runtime::Runtime::new()?;
             return runtime.block_on(run_transcribe(config.as_deref(), &file, call_id.as_deref()));
+        }
+        cli::Command::LicenseKeygen { out } => {
+            return run_license_keygen(out.as_deref());
+        }
+        cli::Command::LicenseSign {
+            key,
+            customer,
+            edition,
+            license_id,
+            days,
+            expires_at,
+            perpetual,
+            not_before,
+            features,
+            max_calls,
+            max_endpoints,
+            max_tenants,
+            out,
+        } => {
+            return run_license_sign(
+                key.as_deref(),
+                &customer,
+                edition.as_deref(),
+                license_id.as_deref(),
+                days,
+                expires_at,
+                perpetual,
+                not_before,
+                &features,
+                max_calls,
+                max_endpoints,
+                max_tenants,
+                out.as_deref(),
+            );
+        }
+        cli::Command::LicenseVerify {
+            config,
+            token,
+            file,
+            public_key,
+        } => {
+            return run_license_verify(
+                config.as_deref(),
+                token.as_deref(),
+                file.as_deref(),
+                public_key.as_deref(),
+            );
+        }
+        cli::Command::LicenseStatus { config } => {
+            return run_license_status(config.as_deref());
+        }
+        cli::Command::LicenseActivate {
+            config,
+            file,
+            public_key,
+            out,
+        } => {
+            return run_license_activate(
+                config.as_deref(),
+                &file,
+                public_key.as_deref(),
+                out.as_deref(),
+            );
         }
         cli::Command::Run => {}
     }
@@ -147,7 +212,186 @@ async fn run_transcribe(
     Ok(())
 }
 
+fn run_license_keygen(out: Option<&str>) -> Result<(), BoxError> {
+    let keypair = pbx_license::LicenseKeypair::generate()?;
+    let payload = serde_json::json!({
+        "private_key": keypair.seed_hex(),
+        "public_key": keypair.public_key_hex(),
+    });
+    let text = serde_json::to_string_pretty(&payload)?;
+    match out {
+        Some(path) => {
+            std::fs::write(path, format!("{text}\n"))?;
+            println!("license keypair written to {path}");
+        }
+        None => println!("{text}"),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_license_sign(
+    key: Option<&str>,
+    customer: &str,
+    edition: Option<&str>,
+    license_id: Option<&str>,
+    days: Option<i64>,
+    expires_at: Option<i64>,
+    perpetual: bool,
+    not_before: Option<i64>,
+    features: &[String],
+    max_calls: Option<u32>,
+    max_endpoints: Option<u32>,
+    max_tenants: Option<u32>,
+    out: Option<&str>,
+) -> Result<(), BoxError> {
+    let key_hex = key
+        .map(str::to_string)
+        .or_else(|| std::env::var("RUSTERISK_LICENSE_PRIVATE_KEY").ok())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("license sign requires --key <hex> or RUSTERISK_LICENSE_PRIVATE_KEY")
+        })?;
+    let keypair = pbx_license::LicenseKeypair::from_seed_hex(&key_hex)?;
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let expires_at = if perpetual {
+        None
+    } else if let Some(expires_at) = expires_at {
+        Some(expires_at)
+    } else {
+        Some(issued_at + days.unwrap_or(0) * 86_400)
+    };
+    let mut claims = pbx_license::LicenseClaims::new(
+        license_id
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        customer,
+        issued_at,
+        expires_at,
+    );
+    claims.edition = edition.unwrap_or("standard").to_string();
+    claims.not_before = not_before;
+    claims.features = features.to_vec();
+    claims.limits = pbx_license::LicenseLimits {
+        max_concurrent_calls: max_calls,
+        max_endpoints,
+        max_tenants,
+    };
+    let token = keypair.sign(&claims)?;
+    match out {
+        Some(path) => {
+            pbx_license::save_token_file(std::path::Path::new(path), &token)?;
+            println!(
+                "signed license {} for {} ({}) written to {}",
+                claims.license_id, claims.customer, claims.edition, path
+            );
+        }
+        None => println!("{token}"),
+    }
+    Ok(())
+}
+
+fn run_license_verify(
+    config_arg: Option<&str>,
+    token_arg: Option<&str>,
+    file_arg: Option<&str>,
+    public_key_arg: Option<&str>,
+) -> Result<(), BoxError> {
+    let config = match config_arg {
+        Some(path) => Some(config::Config::load_from(std::path::Path::new(path))?),
+        None => None,
+    };
+    let default_license = config::LicenseConfig::default();
+    let license_config = config
+        .as_ref()
+        .map(|config| &config.license)
+        .unwrap_or(&default_license);
+    let public_key_hex = license::resolve_public_key(public_key_arg, license_config)?;
+    let token = if let Some(token) = token_arg.map(str::trim).filter(|token| !token.is_empty()) {
+        token.to_string()
+    } else if let Some(file) = file_arg.map(str::trim).filter(|file| !file.is_empty()) {
+        pbx_license::load_token_file(std::path::Path::new(file))?
+    } else {
+        license::resolve_token(license_config)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "license verify requires --token, --file or a configured [license] token/file"
+            )
+        })?
+    };
+    let claims = license::verify_token_with_public_key(&token, &public_key_hex)?;
+    println!("{}", serde_json::to_string_pretty(&claims)?);
+    Ok(())
+}
+
+fn run_license_status(config_arg: Option<&str>) -> Result<(), BoxError> {
+    let (_path, config) = load_cli_config(config_arg)?;
+    let manager =
+        license::evaluate_without_recording(&config.license, std::time::SystemTime::now())?;
+    let evaluation = manager.evaluation(std::time::SystemTime::now());
+    println!("{}", serde_json::to_string_pretty(&evaluation)?);
+    Ok(())
+}
+
+fn run_license_activate(
+    config_arg: Option<&str>,
+    file: &str,
+    public_key_arg: Option<&str>,
+    out_arg: Option<&str>,
+) -> Result<(), BoxError> {
+    let (_path, config) = load_cli_config(config_arg)?;
+    let public_key_hex = license::resolve_public_key(public_key_arg, &config.license)?;
+    let destination = license::default_destination(&config.license, out_arg).ok_or_else(|| {
+        anyhow::anyhow!("no destination: set [license] file in config or pass --out <path>")
+    })?;
+    let claims = license::activate(std::path::Path::new(file), &public_key_hex, &destination)?;
+    println!(
+        "activated license {} for {} (edition {}, expires_at {:?}) at {}",
+        claims.license_id,
+        claims.customer,
+        claims.edition,
+        claims.expires_at,
+        destination.display()
+    );
+    Ok(())
+}
+
 async fn run(config: config::Config) -> Result<(), BoxError> {
+    let loaded_license = license::load(&config.license)?;
+    let license_manager = loaded_license.manager.clone();
+    let license_evaluation = license_manager.evaluation(std::time::SystemTime::now());
+    info!(
+        status = ?license_evaluation.status,
+        edition = %license_evaluation.edition,
+        customer = ?license_evaluation.customer,
+        license_id = ?license_evaluation.license_id,
+        days_remaining = ?license_evaluation.days_remaining,
+        grace_ends_at = ?license_evaluation.grace_ends_at,
+        features = ?license_evaluation.features,
+        enforce = license_evaluation.enforce,
+        token_source = loaded_license.token_source,
+        trial_started_at = ?loaded_license.trial_started_at,
+        "license evaluated"
+    );
+    if license_evaluation.enforce
+        && matches!(
+            license_evaluation.status,
+            LicenseStatus::Expired | LicenseStatus::Invalid
+        )
+    {
+        warn!(
+            message = ?license_evaluation.message,
+            "license is not valid: new calls and originates will be rejected until a valid license is activated"
+        );
+    } else if matches!(license_evaluation.status, LicenseStatus::Grace) {
+        warn!(
+            message = ?license_evaluation.message,
+            days_remaining = ?license_evaluation.days_remaining,
+            "license grace period active"
+        );
+    }
+
     let udp_bind: std::net::SocketAddr = config.sip.bind.parse()?;
     let tcp_bind = config
         .sip
@@ -442,6 +686,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         .with_accounts(accounts)
         .with_security(security)
         .with_drain(drain.clone())
+        .with_license(license_manager.clone())
         .with_dialplan_options(DialplanOptions {
             default_context: config.dialplan.default_context.clone(),
             sound_dir: config.dialplan.sound_dir.as_ref().map(PathBuf::from),
@@ -571,6 +816,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
             ws = ws.with_store(store.clone());
         }
         ws = ws.with_drain(drain.clone());
+        ws = ws.with_license(license_manager.clone());
         ws_bus::spawn_ws_event_pump(ws.event_sender(), registry.subscribe());
         info!(
             bind = %config.ws.bind_addr,

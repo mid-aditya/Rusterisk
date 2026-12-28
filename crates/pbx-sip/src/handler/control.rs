@@ -53,6 +53,8 @@ pub enum CallControlError {
     NoOutbound,
     #[error("server is draining for upgrade")]
     Draining,
+    #[error("license restriction: {0}")]
+    License(String),
 }
 
 fn transfer_offer_sdp(advertise_ip: IpAddr, media_port: u16) -> String {
@@ -399,6 +401,13 @@ impl SipHandler {
     ) -> Result<OriginateOutcome, CallControlError> {
         if self.is_draining() {
             return Err(CallControlError::Draining);
+        }
+        if let Some(license) = self.license.as_ref() {
+            if let Err(block) =
+                license.check_new_call(std::time::SystemTime::now(), self.active_calls())
+            {
+                return Err(CallControlError::License(block.to_string()));
+            }
         }
         let target = self
             .registry
