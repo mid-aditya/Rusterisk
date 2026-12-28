@@ -518,6 +518,8 @@ pub struct VoicemailConfig {
     pub email_subject: Option<String>,
     #[serde(default)]
     pub email_body: Option<String>,
+    #[serde(default)]
+    pub branding: Option<pbx_voicemail::BrandingConfig>,
     #[serde(default, rename = "mailbox")]
     pub mailboxes: Vec<VoicemailMailboxConfig>,
 }
@@ -564,6 +566,7 @@ impl Default for VoicemailConfig {
             smtp_from: default_voicemail_smtp_from(),
             email_subject: None,
             email_body: None,
+            branding: None,
             mailboxes: Vec::new(),
         }
     }

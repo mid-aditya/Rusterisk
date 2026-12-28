@@ -304,6 +304,15 @@ retry queue, transcription runs per saved message after the call ends, DTMF is
 accepted only through SIP INFO (not RFC 4733 telephone-events or in-band
 tones), and MWI subscriptions are in-memory only (lost on restart).
 
+## Branded voicemail email (DKIM and SPF)
+
+1. Provision a dedicated 2048-bit or stronger RSA DKIM key in PKCS#1 PEM format. Install the private key with restricted service-account permissions. Set `[voicemail].smtp_from` and `[voicemail.branding]`; only the public key goes into DNS.
+2. Publish a DKIM TXT record at `<selector>._domainkey.<From-domain>`. Set `v=DKIM1; k=rsa; p=<base64 DER public key>`. For OpenSSL, derive the DNS value with `openssl rsa -in voicemail-dkim.pem -pubout -outform DER | openssl base64 -A`. Do not put the PEM, private key, or line breaks inside `p=`. If your DNS provider requires splitting a long value, use multiple strings in the same TXT record.
+3. Publish one SPF TXT record on the actual SMTP envelope sender domain. Authorize the relay's public egress IPs or use the relay provider's SPF `include`. For example, `v=spf1 ip4:192.0.2.20 -all` illustrates the syntax only: replace the documentation address and include all legitimate senders. Merge with an existing SPF policy; a second SPF record causes permanent evaluation errors. Do not use `+all` or authorize the PBX's private address. If the relay rewrites `MAIL FROM`, configure and verify its custom envelope domain instead.
+4. Send a voicemail to a real test mailbox. Inspect `Authentication-Results` for `dkim=pass` with the expected `header.d` and `spf=pass` with the expected `smtp.mailfrom`. Keep the relay from rewriting signed headers or modifying the MIME body after signing. Rusterisk does not publish DNS records or report SPF/DKIM success on behalf of a recipient.
+
+The application sends to the trusted local relay over loopback. Configure the relay to handle external TLS, retries, and bounces. To rotate a key, publish a new selector first, then update the configured selector/key and restart the server. Leave the old public record in place while messages signed with the old key can still be in transit.
+
 ## Observability
 
 - Logs: `[logging] format = "json"` emits structured JSON lines with `level`

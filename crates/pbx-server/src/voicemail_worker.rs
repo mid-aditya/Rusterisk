@@ -248,6 +248,7 @@ mod tests {
                 password: None,
                 from: "voicemail@example.test".to_string(),
                 timeout_secs: 5,
+                branding: None,
             },
             template: EmailTemplate::default(),
             acd_store: Some(acd_store.clone()),

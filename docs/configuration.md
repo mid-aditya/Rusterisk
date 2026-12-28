@@ -251,9 +251,10 @@ The server retains the latest 32 publishes and restores. A rollback creates a ne
 | `smtp_port` | `25` | SMTP server port |
 | `smtp_username` | none | Optional SMTP username (AUTH PLAIN when set) |
 | `smtp_password` | none | Optional SMTP password |
-| `smtp_from` | `voicemail@localhost` | Envelope/header sender address |
+| `smtp_from` | `voicemail@localhost` | Visible From address; also the default envelope sender |
 | `email_subject` | built-in template | Optional subject template; placeholders `{mailbox}`, `{caller}`, `{received_at}`, `{duration_ms}`, `{transcript}`, `{message_id}` |
 | `email_body` | built-in template | Optional body template with the same placeholders |
+| `[voicemail.branding]` | none | Signed voicemail mail: `from_name`, `dkim_selector`, `dkim_key_path`, optional `reply_to` and `envelope_from` |
 | `[[voicemail.mailbox]]` | — | Mailbox entries with `id`, `name`, optional `email`; synced into the store at startup (existing greetings are preserved) |
 
 Mailbox ids are 1-64 characters of `[A-Za-z0-9._-]` without `..` because they
@@ -264,6 +265,8 @@ beep, records caller audio, and saves on DTMF `1`/`#` via SIP INFO or hangup
 emailed to the mailbox owner when `email` is present, and announced via RFC
 3842 `message-summary` NOTIFY. SMTP is plain TCP with optional AUTH PLAIN; see
 `docs/operations.md` for details and limitations.
+
+With branding enabled, use a literal loopback `smtp_host` (`127.0.0.1` or `::1`) for a trusted relay and set `smtp_from` to an address in your sending domain. `envelope_from`, if set, must use the exact same domain as `smtp_from`. Rusterisk uses that domain as DKIM `d=` and signs the formatted message before SMTP delivery. Supply a 2048–4096-bit RSA private key in PKCS#1 PEM format (`BEGIN RSA PRIVATE KEY`) readable only by the service. Restart after changing the key or selector. See [mail DNS setup](operations.md#branded-voicemail-email-dkim-and-spf) for the public DNS records.
 
 ## `[router]`
 

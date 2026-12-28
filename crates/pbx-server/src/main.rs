@@ -828,6 +828,19 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         if let Some(body) = &config.voicemail.email_body {
             template.body = body.clone();
         }
+        let branding = config
+            .voicemail
+            .branding
+            .as_ref()
+            .map(|branding| {
+                pbx_voicemail::EmailBranding::load(
+                    branding,
+                    &config.voicemail.smtp_host,
+                    &config.voicemail.smtp_from,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         let delivery = voicemail_worker::DeliveryConfig {
             stt: pbx_voicemail::SttSettings {
                 provider: config.ai.stt_provider.clone(),
@@ -843,6 +856,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 password: config.voicemail.smtp_password.clone(),
                 from: config.voicemail.smtp_from.clone(),
                 timeout_secs: 10,
+                branding,
             },
             template,
             acd_store: store.clone(),

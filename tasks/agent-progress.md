@@ -477,6 +477,8 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Implementasi awal: inventaris per MAC di `[provisioning]`, satu profil SIP untuk Yealink T-series, Fanvil X-series, Grandstream XML, atau Cisco MPP. Pengambilan profil memakai HTTP Basic per perangkat melalui proxy HTTPS; bind backend wajib loopback. API inventaris memakai `config:read` dan tidak memuat kredensial. Belum ada discovery DHCP atau UI pengelolaan.
   - Validasi: tes provisioning `pbx-api` lolos dan `cargo check --offline -p pbx-server` selesai. Tes parsing konfigurasi server mencapai tahap build tetapi timeout sebelum hasil keluar. Impor profil dan registrasi pada ponsel fisik belum diuji.
 - [ ] **R-906** Branded mail DKIM/SPF
+  - `[voicemail.branding]` menambah nama pengirim, Reply-To opsional, envelope sender selaras domain From, dan DKIM RSA-SHA256 dengan key PEM lokal. Pesan MIME dan lampiran WAV ditandatangani sebelum dikirim ke relay loopback; konfigurasi lama tanpa branding tetap berlaku.
+  - Tes `cargo test --offline -p pbx-voicemail --lib` dan `cargo check --offline -p pbx-server` lolos. Panduan operasional mendokumentasikan publikasi DNS DKIM/SPF dan pengecekan `Authentication-Results`. Belum diuji dengan domain DNS dan penerima sungguhan.
 - [ ] **R-907** Tenant dasar + RBAC console
 
 Gerbang L2: trial teraktivasi lisensi, IVR editor jalan, IP phone ter-provision otomatis.

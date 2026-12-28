@@ -13,6 +13,11 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+lettre = { version = "0.11.27", default-features = false, features = ["builder", "dkim"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
 hound = { workspace = true }
 pbx-ai-bridge = { path = "../pbx-ai-bridge" }
 pbx-media = { path = "../pbx-media" }
+
+[dev-dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }

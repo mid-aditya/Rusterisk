@@ -1,5 +1,6 @@
 //! Minimal async SMTP delivery with templated voicemail email + WAV attachment.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -9,8 +10,9 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use crate::model::{Message, VoicemailError};
+use crate::EmailBranding;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -18,6 +20,7 @@ pub struct SmtpConfig {
     pub password: Option<String>,
     pub from: String,
     pub timeout_secs: u64,
+    pub branding: Option<Arc<EmailBranding>>,
 }
 
 impl Default for SmtpConfig {
@@ -29,6 +32,7 @@ impl Default for SmtpConfig {
             password: None,
             from: "voicemail@localhost".to_string(),
             timeout_secs: 10,
+            branding: None,
         }
     }
 }
@@ -106,6 +110,16 @@ pub fn build_voicemail_email(
         ));
     }
 
+    let (subject, body) = voicemail_text(template, mailbox, message, transcript);
+    build_mime(from, recipients, subject, body, message.id, wav)
+}
+
+fn voicemail_text(
+    template: &EmailTemplate,
+    mailbox: &str,
+    message: &Message,
+    transcript: Option<&str>,
+) -> (String, String) {
     let caller = match message.caller_name.as_deref() {
         Some(name) if !name.trim().is_empty() => format!("{name} <{}>", message.caller),
         _ => message.caller.clone(),
@@ -126,9 +140,19 @@ pub fn build_voicemail_email(
     ];
     let subject = sanitize_header(&render_template(&template.subject, &variables));
     let body = render_template(&template.body, &variables);
+    (subject, body)
+}
 
+fn build_mime(
+    from: String,
+    recipients: Vec<String>,
+    subject: String,
+    body: String,
+    id: Uuid,
+    wav: &[u8],
+) -> Result<EmailMessage, VoicemailError> {
     let boundary = format!("rusterisk-{}", Uuid::new_v4().simple());
-    let filename = format!("voicemail-{}.wav", message.id);
+    let filename = format!("voicemail-{id}.wav");
     let mut raw = Vec::new();
     let headers = format!(
         "From: {from}\r\nTo: {}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n",
@@ -172,15 +196,21 @@ pub async fn send_voicemail_email(
     transcript: Option<&str>,
     wav: &[u8],
 ) -> Result<(), VoicemailError> {
-    let email = build_voicemail_email(
-        &smtp.from,
-        &[recipient.to_string()],
-        mailbox,
-        message,
-        transcript,
-        wav,
-        template,
-    )?;
+    let recipients = [recipient.to_owned()];
+    let email = if let Some(branding) = &smtp.branding {
+        let (subject, body) = voicemail_text(template, mailbox, message, transcript);
+        branding.render(&recipients, subject, body, message.id, wav)?
+    } else {
+        build_voicemail_email(
+            &smtp.from,
+            &recipients,
+            mailbox,
+            message,
+            transcript,
+            wav,
+            template,
+        )?
+    };
     send_email(smtp, &email).await
 }
 
@@ -315,14 +345,16 @@ async fn read_response(
 
 /// Escape lines beginning with `.` and terminate with `<CRLF>.<CRLF>`.
 fn dot_stuffed(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let normalized = text.replace("\r\n", "\n");
-    let mut out = Vec::new();
-    for line in normalized.split('\n') {
-        if line.starts_with('.') {
+    let mut out = Vec::with_capacity(raw.len() + 5);
+    for line in raw.split_inclusive(|&byte| byte == b'\n') {
+        let line = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line);
+        if line.starts_with(b".") {
             out.push(b'.');
         }
-        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b".\r\n");
@@ -354,6 +386,15 @@ mod tests {
             forwarded_from: None,
             reply_to: None,
         }
+    }
+
+    #[test]
+    fn smtp_dot_stuffing_preserves_existing_crlf_and_bytes() {
+        let raw = b"Subject: test\r\n\r\n.one\r\nbody\r\n";
+        assert_eq!(
+            dot_stuffed(raw),
+            b"Subject: test\r\n\r\n..one\r\nbody\r\n.\r\n"
+        );
     }
 
     #[test]
@@ -444,6 +485,7 @@ mod tests {
             password: Some("secret".to_string()),
             from: "voicemail@example.test".to_string(),
             timeout_secs: 5,
+            branding: None,
         };
         let message = sample_message();
         let wav = encode_wav(&[100i16; 1600]).expect("wav");
