@@ -47,3 +47,4 @@ opentelemetry-otlp = { workspace = true }
 [dev-dependencies]
 hound = { workspace = true }
 str0m = { workspace = true }
+samael = { version = "=0.1.0", default-features = false, features = ["idp"] }
