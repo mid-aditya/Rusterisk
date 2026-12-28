@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pbx_core::accounts::EndpointStore;
@@ -7,6 +8,7 @@ use pbx_core::registry::Registry;
 use pbx_core::{Aor, Endpoint};
 use pbx_dialplan::Parser;
 use pbx_media::codec::mulaw_encode;
+use pbx_sip::ivr::{IvrChoice, IvrMenu, IvrStore};
 use pbx_sip::message::{new_branch, parse_message, uri_user, Method};
 use pbx_sip::{DialplanOptions, Outbound, SipHandler};
 use tokio::net::UdpSocket;
@@ -318,6 +320,146 @@ same => n,Playback(hello)
     assert!(out
         .iter()
         .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(200)));
+}
+
+#[tokio::test]
+async fn r902_ivr_plays_greeting_and_switches_to_mapped_prompt_on_info() {
+    let dir = temp_dir("r902-ivr");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 8_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    for (name, sample, frames) in [("greeting.wav", 1_000i16, 250), ("branch.wav", -2_000, 4)] {
+        let mut writer = hound::WavWriter::create(dir.join(name), spec).expect("wav writer");
+        for _ in 0..frames * 160 {
+            writer.write_sample(sample).expect("sample");
+        }
+        writer.finalize().expect("finalize wav");
+    }
+    let ivr = Arc::new(IvrStore::open(dir.join("ivr.json"), &dir).expect("open IVR store"));
+    let mut menu = IvrMenu {
+        context: "internal".into(),
+        extension: "902".into(),
+        greeting: "greeting.wav".into(),
+        choices: vec![IvrChoice {
+            digit: '1',
+            prompt: "branch.wav".into(),
+        }],
+    };
+    let revision = ivr
+        .publish(None, menu.clone(), "test".into())
+        .expect("publish IVR menu")
+        .active
+        .expect("active IVR revision")
+        .version
+        .id;
+    let handler = setup(
+        "[internal]\nexten => 902,1,Hangup()",
+        DialplanOptions::default(),
+        Some("internal"),
+    )
+    .with_ivr(Arc::clone(&ivr));
+    let caller = loopback(5700);
+    let caller_audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("caller audio");
+    let offer = sdp(caller_audio.local_addr().expect("addr").port(), "0", "");
+    let call_id = "call-r902-ivr";
+    let out = parse_outbound(
+        &handler
+            .handle_with_media(&make_invite(caller, "902", call_id, &offer), caller)
+            .await,
+    );
+    let (_, ok) = out
+        .iter()
+        .find(|(addr, msg)| *addr == caller && msg.status_code() == Some(200))
+        .expect("IVR answers locally");
+    assert!(String::from_utf8_lossy(&ok.body).contains("m=audio "));
+
+    let uri = ok
+        .header("Contact")
+        .expect("Contact")
+        .trim_matches(['<', '>']);
+    let from = ok.header("From").expect("From");
+    let to = ok.header("To").expect("To");
+    let request = |method: &str, cseq: u32, extra: &str, body: &str| {
+        format!(
+            "{method} {uri} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {caller};branch={branch}\r\n\
+             From: {from}\r\nTo: {to}\r\nCall-ID: {call_id}\r\n\
+             CSeq: {cseq} {method}\r\nMax-Forwards: 70\r\n\
+             {extra}Content-Length: {}\r\n\r\n{body}",
+            body.len(),
+            branch = new_branch(),
+        )
+    };
+    handler.handle(request("ACK", 1, "", "").as_bytes(), caller);
+    let assert_ok = |request: String| {
+        let out = parse_outbound(&handler.handle(request.as_bytes(), caller));
+        assert!(
+            out.iter()
+                .any(|(addr, msg)| *addr == caller && msg.status_code() == Some(200)),
+            "{request}"
+        );
+    };
+    let pcmu_sample = |packet: &[u8]| {
+        assert_eq!(packet.len(), 12 + 160);
+        assert_eq!(packet[1] & 0x7f, 0, "PCMU payload type");
+        let sample = packet[12];
+        assert_eq!(&packet[12..], &[sample; 160]);
+        sample
+    };
+    let greeting = mulaw_encode(1_000);
+    let branch = mulaw_encode(-2_000);
+    let packets = collect_n(&caller_audio, 1).await;
+    assert_eq!(packets.len(), 1, "expected greeting RTP");
+    assert_eq!(pcmu_sample(&packets[0]), greeting);
+
+    assert_ok(request(
+        "INFO",
+        2,
+        "Content-Type: application/dtmf\r\n",
+        "9",
+    ));
+    let packets = collect_n(&caller_audio, 3).await;
+    assert_eq!(packets.len(), 3, "greeting continues after unmapped digit");
+    for packet in &packets {
+        assert_eq!(pcmu_sample(packet), greeting);
+    }
+
+    menu.choices.clear();
+    ivr.publish(Some(revision), menu, "test".into())
+        .expect("publish menu without the branch");
+    assert_ok(request(
+        "INFO",
+        3,
+        "Content-Type: application/dtmf-relay\r\n",
+        "Signal=1\r\nDuration=160\r\n",
+    ));
+    // Allow queued greeting packets, but require the pinned branch before the 5 s greeting ends.
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let packets = collect_n(&caller_audio, 1).await;
+            let packet = packets.first().expect("expected RTP after mapped digit");
+            let sample = pcmu_sample(packet);
+            if sample == branch {
+                break;
+            }
+            assert_eq!(sample, greeting);
+        }
+    })
+    .await
+    .expect("mapped digit interrupts the greeting with the original revision's branch");
+    let packets = collect_n(&caller_audio, 3).await;
+    assert_eq!(packets.len(), 3, "remaining branch RTP frames");
+    for packet in &packets {
+        assert_eq!(pcmu_sample(packet), branch);
+    }
+
+    assert_ok(request("BYE", 4, "", ""));
+    std::fs::remove_dir_all(dir).expect("remove IVR fixtures");
 }
 
 #[tokio::test]

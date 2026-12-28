@@ -45,12 +45,24 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | GET | `/api/v1/cdrs`, `/api/v1/cel` | `cdrs:read` | Placeholder lists |
 | GET | `/api/v1/transcripts` | `transcripts:read` | Stored live+offline transcripts; query `call_id` (call ref or UUID), `final_only=true`, `limit` (1-500) |
 | GET | `/api/v1/license` | `config:read` | Current license evaluation JSON (`status`, `edition`, `customer`, `license_id`, `features`, `limits`, `expires_at`, `grace_ends_at`, `days_remaining`, `enforce`, `message`); `503` when license management is not configured |
+| GET | `/api/v1/ivr` | `config:read` | Live menu plus newest-first revision history |
+| PUT | `/api/v1/ivr` | `config:write` | Publish `{base_version, menu}` and return the updated history |
+| POST | `/api/v1/ivr/simulate` | `config:read` | Trace `{menu, digit}` without publishing, playing audio, or placing a call |
+| POST | `/api/v1/ivr/rollback` | `config:write` | Restore `{base_version, version}` as a new revision |
 | GET/PUT | `/api/v1/config` | `config:read` / `config:write` | Placeholder |
 | GET/POST | `/api/v1/webhooks` | `webhooks:read` / `webhooks:write` | Placeholder |
 | GET | `/metrics` | `metrics:read` | Prometheus text exposition |
 | POST | `/api/v1/webrtc/offer` | `phone:use` | SDP offer → SDP answer |
 | DELETE | `/api/v1/webrtc/:peer_id` | `phone:use` | Close WebRTC peer |
 | GET | `/ws` | `calls:write` | WebSocket call control |
+
+A menu is `{context, extension, greeting, choices: [{digit, prompt}]}`. `extension`
+contains digits, `greeting` and `prompt` are WAV filenames, and `digit` is a single
+key (`0` to `9`, `*` or `#`). The simulator accepts `digit: null` to trace the
+entrance only. Publish and rollback require the currently active revision ID as
+`base_version` (`null` for the first publish); if it has changed, the API returns
+`409` instead of overwriting someone else's work. IVR routes require configured
+console authentication and return `503` if no IVR store is configured.
 
 ## WebSocket call control (`/ws`)
 

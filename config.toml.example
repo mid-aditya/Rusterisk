@@ -144,6 +144,9 @@ advertise_ip = "127.0.0.1"
 # Record(...) resolves relative paths against recordings_dir.
 # sound_dir = "sounds"
 # recordings_dir = "recordings"
+# Optional visual IVR history file. Requires sound_dir and an authenticated
+# web console for editing. Keep the history file in a writable directory.
+# ivr_state_path = "ivr-history.json"
 #
 # Example extensions.conf:
 # [default]

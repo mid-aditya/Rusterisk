@@ -227,11 +227,18 @@ or losing the key makes encrypted rows unreadable.
 | `default_context` | `default` | Context used when the endpoint has none |
 | `sound_dir` | none | Directory for `Playback`/`Background` WAV files |
 | `recordings_dir` | none | Directory for `Record(...)` WAV files |
+| `ivr_state_path` | none | JSON history for the visual IVR menu. Its parent directory must exist and be writable by the server. |
 
 Supported applications: `Dial(SIP/...)`, `Answer`, `Playback`, `Background`,
 `Record`, `Queue`, `Hangup(cause)`, `Goto`, `GotoIf`, `ExecIf`, `Gosub`,
 `Return`, `Set`, `NoOp`, `Wait`. Patterns support `_X.`, `_NXXNXXXXXX`,
 `_+1X.`, character sets and `.` wildcards.
+
+To manage an IVR menu, set `ivr_state_path` and `sound_dir`, enable the web console, and configure console authentication. Use the IVR editor to map an exact context and numeric extension to a greeting and optional keypad prompts. Put the WAV files in `sound_dir` before simulating or publishing. Use filenames such as `welcome.wav` and `hours.wav` (no paths, spaces or uppercase `.WAV`; 2 MiB per file).
+
+A published menu takes precedence over the file-based dialplan for its exact context and extension. Explicit routing webhook decisions still take precedence over the menu. Publishing or rolling back affects new calls only. The menu accepts SIP INFO DTMF; it does not accept RTP telephone-events or in-band tones, transfer calls, or open submenus. An unmapped key leaves playback unchanged.
+
+The server retains the latest 32 publishes and restores. A rollback creates a new revision and reloads the referenced WAV files. History tracks the menu definition, not copies of WAV files. Back up the history file and WAV files together, and do not share the history file between server processes.
 
 ## `[router]`
 

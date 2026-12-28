@@ -15,7 +15,7 @@ use tracing::{debug, error, info};
 use pbx_acd::Store;
 use pbx_license::LicenseManager;
 use pbx_media::webrtc::WebRtcSfu;
-use pbx_sip::DrainController;
+use pbx_sip::{ivr::IvrStore, DrainController};
 
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
@@ -78,6 +78,7 @@ pub(crate) struct WsState {
     pub(crate) store: Option<Arc<Store>>,
     pub(crate) drain: Option<DrainController>,
     pub(crate) license: Option<Arc<LicenseManager>>,
+    pub(crate) ivr: Option<Arc<IvrStore>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -99,6 +100,7 @@ impl WsServer {
                 store: None,
                 drain: None,
                 license: None,
+                ivr: None,
                 event_tx,
             },
         }
@@ -137,6 +139,11 @@ impl WsServer {
 
     pub fn with_license(mut self, license: Arc<LicenseManager>) -> Self {
         self.state.license = Some(license);
+        self
+    }
+
+    pub fn with_ivr(mut self, ivr: Arc<IvrStore>) -> Self {
+        self.state.ivr = Some(ivr);
         self
     }
 

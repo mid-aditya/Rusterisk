@@ -6,6 +6,7 @@ pub mod drain;
 pub mod dtmf;
 pub mod error;
 pub mod handler;
+pub mod ivr;
 pub mod message;
 pub mod negotiation;
 pub mod router;

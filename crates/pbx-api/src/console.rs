@@ -33,6 +33,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/transcripts", get(list_transcripts))
         .route("/api/v1/admin/drain", post(drain_now))
         .route("/api/v1/license", get(get_license))
+        .merge(crate::ivr::routes())
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -150,6 +151,9 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     if path == "/api/v1/license" {
         return Some("config:read");
     }
+    if let Some(permission) = crate::ivr::permission(write, path) {
+        return Some(permission);
+    }
     if path.starts_with("/api/v1/calls") {
         return Some(if write { "calls:write" } else { "calls:read" });
     }
@@ -224,6 +228,9 @@ fn metric_path(path: &str) -> &'static str {
         "/api/v1/auth/me" => "/api/v1/auth/me",
         "/api/v1/admin/drain" => "/api/v1/admin/drain",
         "/api/v1/license" => "/api/v1/license",
+        "/api/v1/ivr" => "/api/v1/ivr",
+        "/api/v1/ivr/simulate" => "/api/v1/ivr/simulate",
+        "/api/v1/ivr/rollback" => "/api/v1/ivr/rollback",
         "/api/v1/webrtc/offer" => "/api/v1/webrtc/offer",
         _ if path.starts_with("/api/v1/webrtc/") => "/api/v1/webrtc/:peer_id",
         _ if path.starts_with("/api/v1/calls") => "/api/v1/calls",
@@ -290,6 +297,13 @@ async fn authorize_request(
                         .into_response();
                 }
             }
+        }
+        None if crate::ivr::permission(false, &path).is_some() => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Console authentication is required for the IVR editor." })),
+            )
+                .into_response();
         }
         None => anonymous_claims(),
     };

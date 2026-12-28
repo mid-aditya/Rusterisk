@@ -59,7 +59,7 @@
   button.ghost { background: transparent; border-color: var(--line); color: var(--text); }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   .stack { margin-top: 10px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; }
   .wide { grid-column: 1 / -1; }
   .status { font-size: 13px; margin: 8px 0 0; color: var(--muted); }
   .error { color: var(--danger); min-height: 20px; margin: 8px 0 0; font-size: 13px; }
@@ -79,6 +79,58 @@
     color: #b7c4d1;
   }
   code { color: #9ecbff; }
+  #ivr { overflow-wrap: anywhere; }
+  #ivr .row { align-items: center; }
+  #ivr .row .hint { margin: 0; }
+  #ivr .error { color: #ff928b; min-height: 0; }
+  #ivr .error:empty { margin: 0; }
+  #ivr button, #ivr input, #ivr select { min-height: 44px; min-width: 0; }
+  #ivr button { color: var(--bg); }
+  #ivr button.ghost { color: var(--text); }
+  #ivr input, #ivr select, #ivr button.ghost { border-color: #63717f; }
+  #ivr button:focus-visible, #ivr input:focus-visible, #ivr select:focus-visible {
+    outline: 2px solid #9ecbff;
+    outline-offset: 2px;
+  }
+  #ivr button:not(:disabled):not([aria-disabled="true"]):hover { text-decoration: underline; }
+  #ivr button:not(:disabled):not([aria-disabled="true"]):active { box-shadow: inset 0 0 0 2px currentColor; }
+  #ivr button[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+  #ivr select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px 10px;
+    border: 1px solid #63717f;
+    border-radius: 6px;
+    background: #0d1117;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  #ivr select:disabled { cursor: not-allowed; }
+  .ivr-layout, .ivr-fields { display: grid; gap: 12px 16px; }
+  .ivr-layout { grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); }
+  .ivr-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); }
+  #ivr h3 { font-size: 14px; margin: 0 0 8px; }
+  #ivr fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  .ivr-tree, .ivr-branches, .ivr-versions { list-style: none; margin: 0; padding: 0; }
+  .ivr-greeting { padding: 10px 12px; background: #0d1117; border: 1px solid var(--line); border-radius: 6px; }
+  .ivr-branches { margin-inline-start: 16px; padding-inline-start: 16px; border-inline-start: 1px solid var(--muted); }
+  .ivr-branches > li { position: relative; padding: 7px 0; }
+  .ivr-branches > li::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: -16px;
+    top: 18px;
+    width: 12px;
+    border-top: 1px solid var(--muted);
+  }
+  .ivr-tree kbd { display: inline-block; min-width: 2em; text-align: center; border: 1px solid var(--line); border-radius: 4px; }
+  .ivr-choice { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .ivr-choice label { margin: 0; }
+  .ivr-choice label:nth-child(2) { flex: 1 1 10rem; min-width: 0; }
+  .ivr-split { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+  .ivr-versions > li { border-top: 1px solid var(--line); padding: 7px 0; }
 </style>
 </head>
 <body>
@@ -144,6 +196,73 @@
         </div>
         <pre id="api-log" class="log"></pre>
       </article>
+
+      <article id="ivr" class="card wide" aria-labelledby="ivr-title" hidden>
+        <h2 id="ivr-title">IVR menu</h2>
+        <p class="hint">A single-level menu plays a WAV greeting and one WAV prompt per mapped key. Keypresses use SIP INFO only. The menu does not transfer calls.</p>
+        <div class="row">
+          <button id="ivr-reload" type="button" class="ghost">Reload IVR</button>
+          <p id="ivr-status" class="hint" role="status"></p>
+        </div>
+        <p id="ivr-error" class="error" role="alert"></p>
+        <div id="ivr-content" hidden>
+          <div class="ivr-layout">
+            <section aria-labelledby="ivr-live-title">
+              <h3 id="ivr-live-title">Live menu</h3>
+              <p id="ivr-live" class="hint"></p>
+              <ul id="ivr-tree" class="ivr-tree" role="list"></ul>
+            </section>
+            <div>
+              <form id="ivr-editor" aria-labelledby="ivr-draft-title" hidden>
+                <h3 id="ivr-draft-title">Draft menu</h3>
+                <p id="ivr-file-help" class="hint">Use 1 to 100 letters, numbers, underscores or hyphens before .wav. Each of the 12 keypad keys can appear once.</p>
+                <fieldset id="ivr-fields" aria-labelledby="ivr-draft-title">
+                  <div class="ivr-fields">
+                    <label>Context <input id="ivr-context" required></label>
+                    <label>Extension <input id="ivr-extension" required></label>
+                  </div>
+                  <label>Greeting WAV <input id="ivr-greeting" aria-describedby="ivr-file-help" required></label>
+                  <ul id="ivr-choices" class="ivr-branches" role="list" aria-label="Draft keypad branches"></ul>
+                  <p id="ivr-no-choices" class="hint">No keypad branches in the draft.</p>
+                  <div class="row">
+                    <button id="ivr-add" type="button" class="ghost">Add keypad branch</button>
+                  </div>
+                </fieldset>
+                <button id="ivr-publish" type="button" aria-disabled="true">Publish menu</button>
+              </form>
+              <section id="ivr-simulator" aria-labelledby="ivr-sim-title" hidden>
+                <h3 id="ivr-sim-title">Simulate a keypress</h3>
+                <p id="ivr-sim-source" class="hint"></p>
+                <label>Keypad input
+                  <select id="ivr-digit">
+                    <option value="">No key (greeting only)</option>
+                  </select>
+                </label>
+                <button id="ivr-simulate" type="button" class="ghost">Run simulation</button>
+                <p id="ivr-sim-result" class="status" role="status"></p>
+              </section>
+            </div>
+          </div>
+          <section class="ivr-split" aria-labelledby="ivr-history-title">
+            <h3 id="ivr-history-title">Version history</h3>
+            <p id="ivr-no-versions" class="hint">No published versions yet.</p>
+            <ul id="ivr-versions" class="ivr-versions" role="list"></ul>
+            <div id="ivr-restore" class="stack" hidden>
+              <label>Version to restore <select id="ivr-version"></select></label>
+              <button id="ivr-rollback" type="button" class="ghost">Restore version</button>
+            </div>
+          </section>
+        </div>
+        <template id="ivr-choice-template">
+          <li>
+            <div class="ivr-choice">
+              <label>Key <select required></select></label>
+              <label>Prompt WAV <input aria-describedby="ivr-file-help" required></label>
+              <button type="button" class="ghost">Remove</button>
+            </div>
+          </li>
+        </template>
+      </article>
     </section>
   </div>
 </main>
@@ -174,6 +293,350 @@
     return { ok: response.ok, status: response.status, data };
   }
 
+  const ivr = (() => {
+    const path = "/api/v1/ivr";
+    const keys = "123456789*0#";
+    const wavName = /^[a-zA-Z0-9_-]{1,100}\.wav$/;
+    const wavError = "Use 1 to 100 letters, numbers, underscores or hyphens before .wav.";
+    const editor = $("ivr-editor");
+    const choices = $("ivr-choices");
+    const version = $("ivr-version");
+    const digit = $("ivr-digit");
+    const context = $("ivr-context");
+    const extension = $("ivr-extension");
+    const greeting = $("ivr-greeting");
+    let snapshot = null;
+    let baseline = "";
+    let busy = false;
+    let needsReload = false;
+    let session = 0;
+
+    function permits(permission) {
+      const permissions = state.user?.permissions;
+      return Boolean(state.token && Array.isArray(permissions) &&
+        (permissions.includes(permission) || permissions.includes("*")));
+    }
+
+    function addOption(select, value, label) {
+      const item = document.createElement("option");
+      item.value = value;
+      item.textContent = label;
+      select.append(item);
+    }
+
+    function keyName(key) {
+      return key === "*" ? "* (star)" : key === "#" ? "# (pound)" : key;
+    }
+
+    function addKeys(select) {
+      for (const key of keys) addOption(select, key, keyName(key));
+    }
+
+    function draft() {
+      return {
+        context: context.value.trim(),
+        extension: extension.value.trim(),
+        greeting: greeting.value.trim(),
+        choices: Array.from(choices.children, (row) => ({
+          digit: row.querySelector("select").value,
+          prompt: row.querySelector("input").value.trim()
+        }))
+      };
+    }
+
+    function dirty() {
+      return permits("config:write") && baseline !== JSON.stringify(draft());
+    }
+
+    function disableAction(id, disabled) {
+      $(id).setAttribute("aria-disabled", String(disabled));
+    }
+
+    function updateControls() {
+      const writable = permits("config:write");
+      const blocked = !snapshot || busy || needsReload;
+      $("ivr-fields").disabled = !writable || busy;
+      $("ivr-add").disabled = choices.children.length >= keys.length;
+      $("ivr-no-choices").hidden = choices.children.length > 0;
+      digit.disabled = blocked;
+      version.disabled = blocked;
+      disableAction("ivr-reload", busy);
+      disableAction("ivr-publish", blocked || !writable || !dirty());
+      disableAction("ivr-rollback", blocked || !writable || !version.value);
+      disableAction("ivr-simulate", blocked || (!writable && !snapshot?.active));
+    }
+
+    function labelBranches() {
+      Array.from(choices.children).forEach((row, index) => {
+        const branch = index + 1;
+        row.querySelector("select").setAttribute("aria-label", "Key for branch " + branch);
+        row.querySelector("input").setAttribute("aria-label", "Prompt WAV for branch " + branch);
+        row.querySelector("button").setAttribute("aria-label", "Remove branch " + branch);
+      });
+    }
+
+    function addBranch(choice) {
+      const row = $("ivr-choice-template").content.firstElementChild.cloneNode(true);
+      const key = row.querySelector("select");
+      addOption(key, "", "Select key");
+      addKeys(key);
+      if (choice) {
+        key.value = choice.digit;
+        row.querySelector("input").value = choice.prompt;
+      }
+      row.querySelector("button").addEventListener("click", () => {
+        const neighbor = row.nextElementSibling || row.previousElementSibling;
+        row.remove();
+        labelBranches();
+        draftChanged();
+        (neighbor?.querySelector("select") || $("ivr-add")).focus();
+      });
+      choices.append(row);
+      return key;
+    }
+
+    function draftChanged() {
+      $("ivr-sim-result").textContent = "";
+      if (!needsReload) $("ivr-error").textContent = "";
+      updateControls();
+    }
+
+    function renderLiveState() {
+      const active = snapshot?.active;
+      $("ivr-live").textContent = needsReload
+        ? (active ? "Last loaded: version " + active.id + ". Reload to check the live menu." : "Live menu status unavailable.")
+        : (active ? "Live version " + active.id : "No menu is live yet.");
+    }
+
+    function renderSnapshot(data) {
+      snapshot = data;
+      needsReload = false;
+      const active = data?.active;
+      const menu = active?.menu;
+      const writable = permits("config:write");
+      const tree = $("ivr-tree");
+      tree.replaceChildren();
+      renderLiveState();
+      if (menu) {
+        const root = document.createElement("li");
+        const node = document.createElement("div");
+        node.className = "ivr-greeting";
+        const entry = document.createElement("div");
+        entry.textContent = "Context: " + menu.context + " / Extension: " + menu.extension;
+        const sound = document.createElement("div");
+        sound.textContent = "Greeting: " + menu.greeting;
+        node.append(entry, sound);
+        const branches = document.createElement("ul");
+        branches.className = "ivr-branches";
+        branches.setAttribute("role", "list");
+        branches.setAttribute("aria-label", "Live keypad branches");
+        for (const choice of menu.choices) {
+          const branch = document.createElement("li");
+          const key = document.createElement("kbd");
+          key.textContent = keyName(choice.digit);
+          const prompt = document.createElement("span");
+          prompt.textContent = " Plays " + choice.prompt;
+          branch.append(key, prompt);
+          branches.append(branch);
+        }
+        if (!menu.choices.length) {
+          const empty = document.createElement("li");
+          empty.textContent = "No keypad branches. Unmapped keys stay in the menu.";
+          branches.append(empty);
+        }
+        root.append(node, branches);
+        tree.append(root);
+      }
+
+      context.value = writable ? menu?.context ?? "" : "";
+      extension.value = writable ? menu?.extension ?? "" : "";
+      greeting.value = writable ? menu?.greeting ?? "" : "";
+      choices.replaceChildren();
+      if (writable && menu) menu.choices.forEach(addBranch);
+      labelBranches();
+      baseline = JSON.stringify(draft());
+      $("ivr-simulator").classList.toggle("ivr-split", writable);
+      $("ivr-sim-source").textContent = writable
+        ? "Test the draft without publishing it. Results show filenames; no audio plays."
+        : "Test the live menu. Results show filenames; no audio plays.";
+      $("ivr-sim-result").textContent = "";
+      digit.value = "";
+
+      const history = $("ivr-versions");
+      history.replaceChildren();
+      version.replaceChildren();
+      addOption(version, "", "Select a version");
+      const versions = data?.versions || [];
+      for (const item of versions) {
+        const row = document.createElement("li");
+        row.textContent = "Version " + item.id + " · " + item.created_at +
+
+          (item.restored_from != null ? " · Restored from version " + item.restored_from : "");
+        history.append(row);
+        if (writable && item.id !== active?.id) addOption(version, item.id, "Version " + item.id);
+      }
+      show("ivr-no-versions", !versions.length);
+      show("ivr-content", Boolean(data));
+      show("ivr-editor", writable);
+      show("ivr-simulator", writable || Boolean(active));
+      show("ivr-restore", writable && version.options.length > 1);
+    }
+
+    function validatedDraft() {
+      if (!editor.reportValidity()) return null;
+      const menu = draft();
+      function invalid(field, message) {
+        $("ivr-error").textContent = message;
+        field.focus();
+        return null;
+      }
+      if (!menu.context) return invalid(context, "Enter a context.");
+      if (!menu.extension) return invalid(extension, "Enter an extension.");
+      if (!wavName.test(menu.greeting)) return invalid(greeting, wavError);
+      const seen = new Set();
+      for (const [index, choice] of menu.choices.entries()) {
+        const row = choices.children[index];
+        if (choice.digit.length !== 1 || !keys.includes(choice.digit) || seen.has(choice.digit)) {
+          return invalid(row.querySelector("select"), "Choose a different keypad key for branch " + (index + 1) + ".");
+        }
+        if (!wavName.test(choice.prompt)) {
+          return invalid(row.querySelector("input"), wavError);
+        }
+        seen.add(choice.digit);
+      }
+      return menu;
+    }
+
+    async function request(action, path, options, onSuccess) {
+      const current = session;
+      busy = true;
+      $("ivr-status").textContent = action + "…";
+      $("ivr-error").textContent = "";
+      updateControls();
+      try {
+        const res = await api(path, options);
+        if (current !== session) return;
+        if (res.ok) {
+          $("ivr-status").textContent = onSuccess(res.data);
+          return;
+        }
+        const detail = typeof res.data === "string" ? res.data : res.data?.error;
+        const fallback = "IVR request failed (" + res.status + ").";
+        if (!options && (res.status === 401 || res.status === 403)) renderSnapshot(null);
+        if (!options || res.status === 409 || res.status === 503) {
+          needsReload = true;
+          renderLiveState();
+        }
+        let error = typeof detail === "string" && detail ? detail : fallback;
+        if (res.status === 503) error = "IVR is not configured on this server. Reload IVR after it is configured.";
+        if (res.status === 409) error = "The live version changed. Reload IVR before trying again. Your draft has not been replaced.";
+        $("ivr-error").textContent = error;
+      } catch (_) {
+        if (current !== session) return;
+        needsReload = true;
+        renderLiveState();
+        $("ivr-error").textContent = "Could not verify the IVR response. Reload IVR before trying again.";
+      } finally {
+        if (current === session) {
+          if ($("ivr-error").textContent) $("ivr-status").textContent = "";
+          busy = false;
+          updateControls();
+        }
+      }
+    }
+
+    function acceptSnapshot(data, message) {
+      if (!Array.isArray(data?.versions) || (data.active !== null && !Array.isArray(data.active?.menu?.choices))) {
+        throw new Error("Invalid IVR snapshot");
+      }
+      renderSnapshot(data);
+      return message;
+    }
+
+    function load() {
+      if (busy || !permits("config:read")) return;
+      if (snapshot && dirty() && !window.confirm("Reload IVR and discard your unpublished draft?")) return;
+      request("Loading IVR", path, undefined, (data) => acceptSnapshot(data, "IVR loaded."));
+    }
+
+    function write(suffix, method, payload, action, success) {
+      request(action, path + suffix, {
+        method,
+        body: JSON.stringify({ base_version: snapshot.active?.id ?? null, ...payload })
+      }, (data) => acceptSnapshot(data, success));
+    }
+
+    function canEdit() {
+      return !busy && snapshot && permits("config:read") && permits("config:write");
+    }
+
+    function canWrite() {
+      return !needsReload && canEdit();
+    }
+
+    $("ivr-reload").addEventListener("click", load);
+    editor.addEventListener("submit", (event) => event.preventDefault());
+    editor.addEventListener("input", draftChanged);
+    $("ivr-add").addEventListener("click", () => {
+      if (!canEdit() || choices.children.length >= keys.length) return;
+      const key = addBranch();
+      labelBranches();
+      draftChanged();
+      key.focus();
+    });
+
+    $("ivr-publish").addEventListener("click", () => {
+      if (!canWrite() || !dirty()) return;
+      const menu = validatedDraft();
+      if (menu && window.confirm("Publish this draft as the live IVR menu?")) {
+        write("", "PUT", { menu }, "Publishing menu", "IVR menu published.");
+      }
+    });
+
+    version.addEventListener("change", updateControls);
+    $("ivr-rollback").addEventListener("click", () => {
+      if (!canWrite() || !version.value) return;
+      const target = Number(version.value);
+      const warning = dirty() ? " This also discards your unpublished draft." : "";
+      if (window.confirm("Replace the live IVR menu with version " + target + "?" + warning)) {
+        write("/rollback", "POST", { version: target }, "Restoring version", "IVR version " + target + " restored.");
+      }
+    });
+
+    addKeys(digit);
+    digit.addEventListener("change", () => { $("ivr-sim-result").textContent = ""; });
+    $("ivr-simulate").addEventListener("click", () => {
+      if (busy || needsReload || !snapshot || !permits("config:read")) return;
+      const menu = permits("config:write") ? validatedDraft() : snapshot.active?.menu;
+      if (!menu) return;
+      $("ivr-sim-result").textContent = "";
+      request("Simulating menu", path + "/simulate", {
+        method: "POST",
+        body: JSON.stringify({ menu, digit: digit.value || null })
+      }, (data) => {
+        if (typeof data?.greeting !== "string" ||
+            (data.digit !== null && (typeof data.digit !== "string" || data.digit.length !== 1 || !keys.includes(data.digit))) ||
+            (data.prompt !== null && typeof data.prompt !== "string")) throw new Error("Invalid IVR simulation");
+        const greeting = "Greeting: " + data.greeting + ".";
+        $("ivr-sim-result").textContent = greeting + (data.digit === null ? " No key pressed." :
+          " Key " + keyName(data.digit) + (data.prompt === null ? " is unmapped. The caller stays in the menu." : ": plays " + data.prompt + "."));
+        return "Simulation complete.";
+      });
+    });
+
+    return {
+      reset() {
+        session += 1;
+        busy = false;
+        renderSnapshot(null);
+        $("ivr-status").textContent = "";
+        $("ivr-error").textContent = "";
+        show("ivr", permits("config:read"));
+        load();
+      }
+    };
+  })();
+
   function setPhoneStatus(text) { $("phone-status").textContent = text; }
 
   function logWs(label, payload) {
@@ -197,6 +660,7 @@
     show("session", true);
     show("login", false);
     show("workspace", true);
+    ivr.reset();
     appendLog("api-log", "Signed in", res.data.user);
   });
 
@@ -209,6 +673,7 @@
     show("login", true);
     show("session", false);
     show("workspace", false);
+    ivr.reset();
     $("api-log").textContent = "";
     $("ws-log").textContent = "";
   });

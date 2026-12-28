@@ -23,6 +23,7 @@ use pbx_core::registry::Registry;
 use pbx_core::Trunk;
 use pbx_dialplan::{CallFlow, Dialplan, DialplanAction, DialplanEngine};
 use pbx_license::{LicenseBlock, LicenseManager};
+use pbx_media::codec::PayloadCodec;
 use pbx_media::playback::{AudioClip, Playlist};
 use pbx_media::recording::{Direction, RecordingMode};
 use pbx_media::sdp::{CodecFormat, SdpSession};
@@ -34,6 +35,7 @@ use uuid::Uuid;
 
 use crate::digest;
 use crate::drain::DrainController;
+use crate::ivr::{IvrStore, PreparedMenu};
 use crate::message::{
     cseq_method, new_branch, parameter, parse_message, response_to, uri_user, Method, SipMessage,
     StartLine, DEFAULT_EXPIRES,
@@ -378,6 +380,7 @@ struct CallLeg {
     route_target: Option<String>,
     /// Playback files for a locally answered IVR call
     local_playback: Option<Vec<String>>,
+    local_ivr: Option<LocalIvr>,
     /// Dialplan `Record(...)` destination for this call
     record_file: Option<String>,
     /// Queue/agent assignment for calls routed through the ACD
@@ -390,6 +393,12 @@ struct CallLeg {
     transfer_pending: bool,
     /// Active playback tasks (stopped when the leg is torn down)
     playback_handles: Arc<Mutex<Vec<PlaybackHandle>>>,
+}
+
+#[derive(Clone)]
+struct LocalIvr {
+    menu: Arc<PreparedMenu>,
+    payload: Option<PayloadCodec>,
 }
 
 /// Dialog key: Call-ID + local tag (our tag for this leg)
@@ -579,6 +588,7 @@ pub struct SipHandler {
     accounts: Option<EndpointStore>,
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
+    ivr: Option<Arc<IvrStore>>,
     dialplan_options: DialplanOptions,
     acd: Option<Arc<AcEngine>>,
     webhook_router: Option<WebhookRouter>,
@@ -612,6 +622,7 @@ impl SipHandler {
             accounts: None,
             security: None,
             dialplan: None,
+            ivr: None,
             dialplan_options: DialplanOptions::default(),
             acd: None,
             webhook_router: None,
@@ -721,6 +732,11 @@ impl SipHandler {
 
     pub fn with_dialplan(mut self, dialplan: Dialplan) -> Self {
         self.dialplan = Some(dialplan);
+        self
+    }
+
+    pub fn with_ivr(mut self, ivr: Arc<IvrStore>) -> Self {
+        self.ivr = Some(ivr);
         self
     }
 
@@ -1164,6 +1180,7 @@ impl SipHandler {
                 codecs,
                 route_target: None,
                 local_playback: None,
+                local_ivr: None,
                 record_file: None,
                 queue: None,
                 local_ai: None,
@@ -1950,6 +1967,14 @@ impl SipHandler {
             .first()
             .filter(|media| media.kind == "audio")
             .and_then(|media| negotiation::choose_codec(&media.codec_formats()));
+        if let (Some(ivr), Some(payload)) = (&caller_leg.local_ivr, audio_payload) {
+            let mut active = ivr.clone();
+            active.payload = Some(payload);
+            Self::play_ivr_prompt(caller_leg, &relay, &active.menu.greeting, payload);
+            if let Some(mut leg) = self.dialogs.get_mut(caller_key) {
+                leg.local_ivr = Some(active);
+            }
+        }
         let files = caller_leg.local_playback.clone().unwrap_or_default();
         let clips = self.load_playback_clips(&files, call_id);
         if !clips.is_empty() {
@@ -2258,6 +2283,7 @@ impl SipHandler {
                     codecs: Vec::new(),
                     route_target: record.route_target,
                     local_playback: None,
+                    local_ivr: None,
                     record_file: record.record_file,
                     queue: None,
                     local_ai: None,
@@ -2549,6 +2575,24 @@ impl SipHandler {
             return self.handle_replaces_invite(msg, peer, call_id, replaces);
         }
 
+        if pending_webhook.is_none() {
+            if let Some(menu) = self
+                .ivr
+                .as_ref()
+                .and_then(|ivr| ivr.route(&self.dialplan_context(msg, peer, transport), &target))
+            {
+                return self.handle_local_invite(
+                    msg,
+                    peer,
+                    call_id,
+                    &target,
+                    Vec::new(),
+                    None,
+                    None,
+                    Some(menu),
+                );
+            }
+        }
         let route = match pending_webhook {
             Some(route) => Ok(route),
             None => self.dialplan_route(msg, &target, peer, transport),
@@ -2566,8 +2610,9 @@ impl SipHandler {
                 (extension, record, Some(info))
             }
             Ok(DialplanRoute::Local { playback, record }) => {
-                return self
-                    .handle_local_invite(msg, peer, call_id, &target, playback, record, None);
+                return self.handle_local_invite(
+                    msg, peer, call_id, &target, playback, record, None, None,
+                );
             }
             Ok(DialplanRoute::Ai {
                 greeting,
@@ -2593,6 +2638,7 @@ impl SipHandler {
                         transfer,
                         transfer_on,
                     }),
+                    None,
                 );
             }
             Ok(DialplanRoute::Reject { code, reason }) => {
@@ -2687,6 +2733,7 @@ impl SipHandler {
                 codecs: Vec::new(),
                 route_target: Some(route_target.clone()),
                 local_playback: None,
+                local_ivr: None,
                 record_file: record_file.clone(),
                 queue: None,
                 local_ai: None,
@@ -2727,6 +2774,7 @@ impl SipHandler {
                         codecs: Vec::new(),
                         route_target: None,
                         local_playback: None,
+                        local_ivr: None,
                         record_file: None,
                         queue: queue_info.clone(),
                         local_ai: None,
@@ -2764,6 +2812,7 @@ impl SipHandler {
                     codecs: Vec::new(),
                     route_target: None,
                     local_playback: None,
+                    local_ivr: None,
                     record_file: None,
                     queue: None,
                     local_ai: None,
@@ -2807,6 +2856,7 @@ impl SipHandler {
         playback: Vec<String>,
         record: Option<String>,
         ai: Option<AiInvocation>,
+        ivr: Option<Arc<PreparedMenu>>,
     ) -> Vec<Outbound> {
         let has_offer = msg
             .header("Content-Type")
@@ -2850,6 +2900,10 @@ impl SipHandler {
                 codecs: Vec::new(),
                 route_target: None,
                 local_playback: Some(playback),
+                local_ivr: ivr.map(|menu| LocalIvr {
+                    menu,
+                    payload: None,
+                }),
                 record_file: record,
                 queue: None,
                 local_ai: ai,
@@ -3093,6 +3147,7 @@ impl SipHandler {
                 codecs: Vec::new(),
                 route_target: None,
                 local_playback: None,
+                local_ivr: None,
                 record_file: None,
                 queue: None,
                 local_ai: None,
@@ -3124,6 +3179,7 @@ impl SipHandler {
                 codecs: Vec::new(),
                 route_target: None,
                 local_playback: None,
+                local_ivr: None,
                 record_file: None,
                 queue: None,
                 local_ai: None,
@@ -3548,6 +3604,8 @@ impl SipHandler {
             Method::Info => {
                 if let Some(peer_leg) = &peer_leg {
                     out.extend(self.handle_info(&source_leg, msg, peer, call_id, peer_leg));
+                } else if let Some(ivr) = &source_leg.local_ivr {
+                    out.extend(self.handle_ivr_info(&source_leg, ivr, msg, peer));
                 }
             }
             Method::Update => {
@@ -3715,6 +3773,7 @@ impl SipHandler {
                 codecs: Vec::new(),
                 route_target: None,
                 local_playback: None,
+                local_ivr: None,
                 record_file: None,
                 queue: None,
                 local_ai: None,
@@ -3858,6 +3917,44 @@ impl SipHandler {
         vec![Outbound {
             bytes: notify.into_bytes(),
             addr: dest,
+        }]
+    }
+
+    fn play_ivr_prompt(leg: &CallLeg, relay: &RtpRelay, prompt: &Playlist, payload: PayloadCodec) {
+        if let Ok(mut handles) = leg.playback_handles.lock() {
+            for handle in handles.drain(..) {
+                handle.stop();
+            }
+            if let Some(handle) = relay.play_at(0, true, prompt.play(), payload) {
+                handles.push(handle);
+            }
+        }
+    }
+
+    fn handle_ivr_info(
+        &self,
+        leg: &CallLeg,
+        ivr: &LocalIvr,
+        msg: &SipMessage,
+        peer: SocketAddr,
+    ) -> Vec<Outbound> {
+        if leg.dialog.state != CallState::Established {
+            return self.reject(msg, peer, 481, "Call/Transaction Does Not Exist");
+        }
+        let Some(info) =
+            crate::dtmf::parse_info_dtmf(msg.header("Content-Type").unwrap_or(""), &msg.body)
+        else {
+            return self.reject(msg, peer, 415, "Unsupported Media Type");
+        };
+        if let Some(prompt) = ivr.menu.prompt(info.digit) {
+            let (Some(relay), Some(payload)) = (&leg.relay, ivr.payload) else {
+                return self.reject(msg, peer, 488, "Not Acceptable Here");
+            };
+            Self::play_ivr_prompt(leg, relay, prompt, payload);
+        }
+        vec![Outbound {
+            bytes: dialog_response(msg, 200, "OK", &leg.dialog.local_tag).into_bytes(),
+            addr: peer,
         }]
     }
 

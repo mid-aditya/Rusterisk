@@ -681,6 +681,17 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         None => None,
     };
+    let ivr = config
+        .dialplan
+        .ivr_state_path
+        .as_ref()
+        .map(|path| -> anyhow::Result<_> {
+            let sound_dir = config.dialplan.sound_dir.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("dialplan.ivr_state_path requires dialplan.sound_dir")
+            })?;
+            Ok(Arc::new(pbx_sip::ivr::IvrStore::open(path, sound_dir)?))
+        })
+        .transpose()?;
     let drain = DrainController::new();
     let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
         .with_accounts(accounts)
@@ -700,6 +711,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
     if let Some(dialplan) = dialplan {
         handler_builder = handler_builder.with_dialplan(dialplan);
+    }
+    if let Some(ivr) = &ivr {
+        handler_builder = handler_builder.with_ivr(ivr.clone());
     }
     if let Some(acd) = build_acd(&config)? {
         handler_builder = handler_builder.with_acd(acd);
@@ -817,6 +831,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         }
         ws = ws.with_drain(drain.clone());
         ws = ws.with_license(license_manager.clone());
+        if let Some(ivr) = &ivr {
+            ws = ws.with_ivr(ivr.clone());
+        }
         ws_bus::spawn_ws_event_pump(ws.event_sender(), registry.subscribe());
         info!(
             bind = %config.ws.bind_addr,

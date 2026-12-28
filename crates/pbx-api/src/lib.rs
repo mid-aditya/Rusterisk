@@ -10,6 +10,7 @@ pub mod auth;
 mod console;
 pub mod control;
 pub mod grpc;
+mod ivr;
 pub mod metrics;
 pub mod rest;
 pub mod telemetry;

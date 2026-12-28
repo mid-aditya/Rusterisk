@@ -472,6 +472,8 @@ pub struct DialplanConfig {
     pub sound_dir: Option<String>,
     #[serde(default)]
     pub recordings_dir: Option<String>,
+    #[serde(default)]
+    pub ivr_state_path: Option<String>,
 }
 
 fn default_dialplan_context() -> String {
@@ -485,6 +487,7 @@ impl Default for DialplanConfig {
             default_context: default_dialplan_context(),
             sound_dir: None,
             recordings_dir: None,
+            ivr_state_path: None,
         }
     }
 }
