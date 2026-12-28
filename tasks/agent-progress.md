@@ -467,6 +467,7 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Bukti: `cargo fmt --all -- --check` exit 0; `cargo test -p pbx-voicemail` -> 7 passed; `cargo test -p pbx-sip --test voicemail` -> 4 passed; `cargo test -p pbx-api --test voicemail` -> 3 passed; `cargo test -p pbx-server voicemail_worker` -> 1 passed; `cargo test --workspace --no-fail-fast` (env MSVC `vcvars64.bat`, `CC=cl.exe`, `CXX=cl.exe`) -> **447 passed, 0 failed, 0 ignored** (termasuk 1 tes R-904 `console_audit` dari perubahan paralel di working tree yang sama).
   - Catatan jujur (lingkungan): `cargo clippy` lokal tidak dapat dijalankan karena artefak target dir campuran toolchain; menunggu CI `windows-latest`.
 - [ ] **R-904** LDAP/SAML/OIDC/MFA + audit log
+  - Audit log konsol: opsional lewat `[ws].audit_log_path`. Catat hasil login, penolakan akses, dan hasil perubahan REST tanpa menyimpan password, token, query string, atau isi request. LDAP/SAML/OIDC/MFA belum terhubung.
 - [ ] **R-905** Endpoint manager auto-provisioning Yealink/Fanvil/Grandstream/Cisco
 - [ ] **R-906** Branded mail DKIM/SPF
 - [ ] **R-907** Tenant dasar + RBAC console

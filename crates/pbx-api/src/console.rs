@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::audit::AuditAction;
 use crate::auth::{Claims, Role};
 use crate::ws::WsState;
 
@@ -285,6 +286,7 @@ async fn authorize_request(
         return next.run(request).await;
     }
 
+    let route = metric_path(&path);
     let claims = match state.auth.as_ref() {
         Some(auth) => {
             let bearer = auth_header(request.headers());
@@ -296,6 +298,17 @@ async fn authorize_request(
             {
                 Some(claims) => claims,
                 None => {
+                    if let Some(audit) = state.audit.as_ref().filter(|_| route != "other") {
+                        audit
+                            .record(
+                                AuditAction::AccessDenied,
+                                None,
+                                &method,
+                                route,
+                                StatusCode::UNAUTHORIZED,
+                            )
+                            .await;
+                    }
                     return (
                         StatusCode::UNAUTHORIZED,
                         Json(json!({ "error": "unauthorized" })),
@@ -305,6 +318,17 @@ async fn authorize_request(
             }
         }
         None if crate::ivr::permission(false, &path).is_some() => {
+            if let Some(audit) = &state.audit {
+                audit
+                    .record(
+                        AuditAction::AccessDenied,
+                        None,
+                        &method,
+                        route,
+                        StatusCode::UNAUTHORIZED,
+                    )
+                    .await;
+            }
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "Console authentication is required for the IVR editor." })),
@@ -316,6 +340,17 @@ async fn authorize_request(
 
     if let Some(permission) = required_permission(&method, &path) {
         if !claims.allows(permission) {
+            if let Some(audit) = &state.audit {
+                audit
+                    .record(
+                        AuditAction::AccessDenied,
+                        Some(&claims.sub),
+                        &method,
+                        route,
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+            }
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "forbidden", "permission": permission })),
@@ -323,8 +358,32 @@ async fn authorize_request(
                 .into_response();
         }
     }
+    let audit_write = state.audit.as_ref().filter(|_| {
+        route.starts_with("/api/v1/")
+            && matches!(
+                method,
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            )
+    });
+    let actor = if audit_write.is_some() && state.auth.is_some() {
+        Some(claims.sub.clone())
+    } else {
+        None
+    };
     request.extensions_mut().insert(claims);
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some(audit) = audit_write {
+        audit
+            .record(
+                AuditAction::RestWrite,
+                actor.as_deref(),
+                &method,
+                route,
+                response.status(),
+            )
+            .await;
+    }
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,7 +400,23 @@ async fn login(State(state): State<WsState>, Json(payload): Json<LoginRequest>) 
         )
             .into_response();
     };
-    match auth.login(&payload.username, &payload.password).await {
+    let result = auth.login(&payload.username, &payload.password).await;
+    if let Some(audit) = &state.audit {
+        let (actor, status) = match &result {
+            Ok((_, claims)) => (Some(claims.sub.as_str()), StatusCode::OK),
+            Err(_) => (None, StatusCode::UNAUTHORIZED),
+        };
+        audit
+            .record(
+                AuditAction::Login,
+                actor,
+                &Method::POST,
+                "/api/v1/auth/login",
+                status,
+            )
+            .await;
+    }
+    match result {
         Ok((token, claims)) => Json(json!({
             "token": token,
             "token_type": "Bearer",

@@ -284,7 +284,12 @@ the dialplan.
 | `bind_addr` | `0.0.0.0:8081` | Console/WebSocket listener |
 | `jwt_secret` | none | Required when `[[ws.user]]` entries exist |
 | `jwt_expiry_secs` | `3600` | JWT lifetime |
+| `audit_log_path` | none | Append-only JSON Lines file for console audit events |
 | `[[ws.user]]` | — | `username`, `password`, `name`, `role` (`admin`, `supervisor`, `agent`, `viewer`) |
+
+The audit log records login outcomes, access denials for known console routes, and the HTTP status of requests to known REST routes that use `POST`, `PUT`, `PATCH`, or `DELETE`. Records include a UTC timestamp, action, HTTP method, route category, status, and the authenticated subject when known. Failed login attempts do not record the submitted username. Headers, query strings, and request bodies are not recorded. WebSocket commands are not covered.
+
+Use a log path in a private directory, one file per server process. The server refuses to start the enabled console if it cannot open the configured file. Once running, it warns on write errors without changing API outcomes. Monitor disk usage and rotate the file with the service stopped; the server does not rotate files itself. The file is not tamper-evident and records are not individually synced to disk.
 
 With no `[[ws.user]]` entries the console/API runs without authentication.
 

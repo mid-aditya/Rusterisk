@@ -200,6 +200,8 @@ advertise_ip = "127.0.0.1"
 # server runs without authentication.
 # jwt_secret = "change-me"
 # jwt_expiry_secs = 3600
+# Optional JSON Lines audit log. Use a private directory writable by the server.
+# audit_log_path = "console-audit.jsonl"
 #
 # [[ws.user]]
 # username = "admin"

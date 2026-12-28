@@ -6,6 +6,7 @@
 //! - gRPC (tonic) for high-performance internal communication
 //! - Webhook system for external integrations (CRM, etc.)
 
+mod audit;
 pub mod auth;
 mod console;
 pub mod control;
@@ -18,6 +19,7 @@ mod voicemail;
 pub mod webhook;
 pub mod ws;
 
+pub use audit::AuditLog;
 pub use auth::{ApiKeyConfig, AuthConfig, AuthError, AuthManager, Claims, Role, UserConfig};
 pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};

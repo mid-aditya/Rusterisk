@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pbx_acd::{FieldCipher, RouteStrategy};
@@ -598,6 +598,8 @@ pub struct WsConfig {
     pub jwt_secret: Option<String>,
     #[serde(default = "default_ws_jwt_expiry_secs")]
     pub jwt_expiry_secs: u64,
+    #[serde(default)]
+    pub audit_log_path: Option<PathBuf>,
     #[serde(default, rename = "user")]
     pub users: Vec<WsUserConfig>,
 }
@@ -631,6 +633,7 @@ impl Default for WsConfig {
             bind_addr: default_ws_bind_addr(),
             jwt_secret: None,
             jwt_expiry_secs: default_ws_jwt_expiry_secs(),
+            audit_log_path: None,
             users: Vec::new(),
         }
     }

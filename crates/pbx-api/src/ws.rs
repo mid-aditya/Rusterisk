@@ -18,6 +18,7 @@ use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{ivr::IvrStore, DrainController};
 use pbx_voicemail::VoicemailStore;
 
+use crate::audit::AuditLog;
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
 use crate::metrics::MetricsExporter;
@@ -74,6 +75,7 @@ pub enum WsEvent {
 pub(crate) struct WsState {
     pub(crate) controller: Option<Arc<CallController>>,
     pub(crate) auth: Option<Arc<AuthManager>>,
+    pub(crate) audit: Option<Arc<AuditLog>>,
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) store: Option<Arc<Store>>,
@@ -97,6 +99,7 @@ impl WsServer {
             state: WsState {
                 controller: None,
                 auth: None,
+                audit: None,
                 webrtc: None,
                 metrics: None,
                 store: None,
@@ -117,6 +120,11 @@ impl WsServer {
 
     pub fn with_auth(mut self, auth: Arc<AuthManager>) -> Self {
         self.state.auth = Some(auth);
+        self
+    }
+
+    pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self {
+        self.state.audit = Some(audit);
         self
     }
 

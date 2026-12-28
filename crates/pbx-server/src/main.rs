@@ -879,6 +879,15 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         if let Some(auth) = auth {
             ws = ws.with_auth(auth);
         }
+        if let Some(path) = &config.ws.audit_log_path {
+            let audit = pbx_api::AuditLog::open(path).map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot open console audit log '{}': {error}",
+                    path.display()
+                )
+            })?;
+            ws = ws.with_audit_log(Arc::new(audit));
+        }
         if let Some(webrtc) = webrtc_sfu.clone() {
             ws = ws.with_webrtc(webrtc);
         }
