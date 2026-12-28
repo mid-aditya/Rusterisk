@@ -359,6 +359,33 @@ fn run_license_activate(
 }
 
 async fn run(config: config::Config) -> Result<(), BoxError> {
+    let tenancy = if let Some(tenancy) = &config.tenancy {
+        if !config.ws.enabled
+            || (config.ws.users.is_empty()
+                && config.ws.ldap.is_none()
+                && config.ws.oidc.is_none()
+                && config.ws.saml.is_none())
+        {
+            return Err(anyhow::anyhow!(
+                "[tenancy] requires an enabled, authenticated [ws] console"
+            )
+            .into());
+        }
+        if !config
+            .ws
+            .jwt_secret
+            .as_ref()
+            .is_some_and(|secret| secret.trim().len() >= 32)
+        {
+            return Err(anyhow::anyhow!(
+                "ws.jwt_secret must be at least 32 bytes when [tenancy] is configured"
+            )
+            .into());
+        }
+        Some(Arc::new(pbx_api::Tenancy::open(tenancy).await?))
+    } else {
+        None
+    };
     let loaded_license = license::load(&config.license)?;
     let license_manager = loaded_license.manager.clone();
     let license_evaluation = license_manager.evaluation(std::time::SystemTime::now());
@@ -936,6 +963,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
         if let Some(auth) = auth {
             ws = ws.with_auth(auth);
+        }
+        if let Some(tenancy) = tenancy {
+            ws = ws.with_tenancy(tenancy);
         }
         if let Some(provisioning) = &provisioning {
             ws = ws.with_provisioning(provisioning.clone());

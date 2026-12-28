@@ -89,6 +89,7 @@ pub(crate) struct WsState {
     pub(crate) license: Option<Arc<LicenseManager>>,
     pub(crate) ivr: Option<Arc<IvrStore>>,
     pub(crate) voicemail: Option<Arc<VoicemailStore>>,
+    pub(crate) tenancy: Option<Arc<crate::Tenancy>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -116,6 +117,7 @@ impl WsServer {
                 license: None,
                 ivr: None,
                 voicemail: None,
+                tenancy: None,
                 event_tx,
             },
         }
@@ -184,6 +186,11 @@ impl WsServer {
 
     pub fn with_voicemail(mut self, voicemail: Arc<VoicemailStore>) -> Self {
         self.state.voicemail = Some(voicemail);
+        self
+    }
+
+    pub fn with_tenancy(mut self, tenancy: Arc<crate::Tenancy>) -> Self {
+        self.state.tenancy = Some(tenancy);
         self
     }
 

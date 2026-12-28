@@ -136,6 +136,35 @@
   .ivr-choice label:nth-child(2) { flex: 1 1 10rem; min-width: 0; }
   .ivr-split { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
   .ivr-versions > li { border-top: 1px solid var(--line); padding: 7px 0; }
+  .session[hidden] { display: none; }
+  #tenants { margin-bottom: 16px; overflow-wrap: anywhere; }
+  #tenant-access button, #tenants :is(button, input, select) { min-height: 44px; min-width: 0; }
+  #tenant-access button:focus-visible, #tenants :focus-visible { outline: 2px solid #9ecbff; outline-offset: 2px; }
+  #tenant-access button:not(:disabled):hover, #tenants button:not(:disabled):hover { text-decoration: underline; }
+  #tenant-access button:not(:disabled):active, #tenants button:not(:disabled):active { box-shadow: inset 0 0 0 2px currentColor; }
+  #tenants button:not(.ghost) { color: var(--bg); }
+  #tenants :is(input, select, button.ghost), #tenant-access button { border-color: #63717f; }
+  #tenants select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px 10px;
+    border: 1px solid #63717f;
+    border-radius: 6px;
+    background: #0d1117;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  #tenants select:disabled { cursor: not-allowed; }
+  #tenants h3 { font-size: 14px; margin: 0 0 8px; }
+  #tenants .tenant-fields[hidden] { display: none; }
+  #tenants .error, #tenant-access .error { color: #ff928b; min-height: 0; }
+  #tenants .error:empty, #tenant-access .error:empty { margin: 0; }
+  .tenant-list { list-style: none; margin: 0; padding: 0; }
+  .tenant-list > li { border-top: 1px solid var(--line); padding: 8px 0; }
+  .tenant-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .tenant-fields label { flex: 1 1 10rem; min-width: 0; margin: 0; }
 </style>
 </head>
 <body>
@@ -167,7 +196,59 @@
     <a id="login-saml" class="federated-login" href="/api/v1/auth/saml/start" hidden>Sign in with SAML</a>
   </section>
 
-  <div id="workspace" hidden>
+  <section id="tenant-access" class="card" aria-labelledby="tenant-access-title" hidden></section>
+    <h2 id="tenant-access-title">Console access</h2>
+    <p id="tenant-access-status" class="status" role="status"></p>
+    <p id="tenant-access-error" class="error" role="alert"></p>
+    <button id="tenant-retry" class="ghost stack" type="button" hidden>Retry access check</button>
+  </section>
+
+  <section id="tenants" class="card" aria-labelledby="tenants-title" hidden>
+    <h2 id="tenants-title" tabindex="-1">Tenants</h2>
+    <p id="tenant-scope" class="hint"></p>
+    <p id="tenant-status" class="status" role="status"></p>
+    <p id="tenant-error" class="error" role="alert"></p>
+    <form id="tenant-create" class="stack" hidden>
+      <div class="tenant-fields">
+        <label>Tenant ID <input id="tenant-id" required maxlength="48" pattern="[a-z0-9](?:[a-z0-9\-]{0,46}[a-z0-9])?" aria-describedby="tenant-id-help" autocapitalize="none" spellcheck="false"></label>
+        <label>Display name <input id="tenant-name" required maxlength="120"></label>
+        <button type="submit">Create tenant</button>
+      </div>
+      <p id="tenant-id-help" class="status">Use lowercase letters, numbers or hyphens. Start and end with a letter or number.</p>
+    </form>
+    <p id="tenant-empty" class="hint stack" hidden></p>
+    <ul id="tenant-list" class="tenant-list stack" role="list"></ul>
+    <section id="tenant-members" class="stack" aria-labelledby="tenant-members-title" hidden>
+      <h3 id="tenant-members-title" tabindex="-1"></h3>
+      <div class="row">
+        <button id="tenant-members-reload" type="button" class="ghost">Reload members</button>
+      </div>
+      <p id="tenant-member-status" class="status" role="status"></p>
+      <p id="tenant-member-error" class="error" role="alert"></p>
+      <ul id="tenant-member-list" class="tenant-list stack" role="list"></ul>
+      <form id="tenant-member-editor" class="stack" hidden>
+        <div class="tenant-fields">
+          <label>Console subject <input id="tenant-subject" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="tenant-subject-help"></label>
+          <label>Role <select id="tenant-role"><option value="viewer">Viewer</option><option value="admin">Admin</option></select></label>
+          <button type="submit">Save member</button>
+        </div>
+        <p id="tenant-subject-help" class="status">Enter the exact console subject, including capitalization. Saving an existing subject changes its role.</p>
+      </form>
+    </section>
+    <template id="tenant-row-template">
+      <li>
+        <strong></strong>
+        <p class="hint"></p>
+        <form class="tenant-fields" hidden>
+          <label>Display name <input required maxlength="120"></label>
+          <button type="submit" class="ghost">Rename tenant</button>
+        </form>
+        <button type="button" class="ghost stack" hidden>View members</button>
+      </li>
+    </template>
+  </section>
+
+  <div id="workspace" tabindex="-1" hidden>
     <section class="grid">
       <article class="card">
         <h2>WebRTC phone</h2>
@@ -282,7 +363,19 @@
   const $ = (id) => document.getElementById(id);
   const state = { token: null, user: null, pc: null, stream: null, peerId: null, ws: null };
 
+  let sessionEpoch = 0;
+  let signInAttempt = 0;
+  let accessStarted = false;
+  let phoneAttempt = 0;
+  let globalAllowed = false;
+
   function show(id, visible) { $(id).hidden = !visible; }
+
+  function consolePermits(permission) {
+    const permissions = state.user?.permissions;
+    return Boolean(state.token && Array.isArray(permissions) &&
+      (permissions.includes(permission) || permissions.includes("*")));
+  }
 
   function appendLog(id, label, payload) {
     const stamp = new Date().toISOString();
@@ -291,10 +384,10 @@
     el.textContent = stamp + " " + label + detail + "\n\n" + el.textContent;
   }
 
-  async function api(path, options) {
+  async function api(path, options, token = state.token) {
     const opts = options || {};
     const headers = Object.assign({}, opts.headers || {});
-    if (state.token) headers.Authorization = "Bearer " + state.token;
+    if (token) headers.Authorization = "Bearer " + token;
     if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
     const response = await fetch(path, Object.assign({}, opts, { headers }));
     const text = await response.text();
@@ -322,9 +415,7 @@
     let session = 0;
 
     function permits(permission) {
-      const permissions = state.user?.permissions;
-      return Boolean(state.token && Array.isArray(permissions) &&
-        (permissions.includes(permission) || permissions.includes("*")));
+      return globalAllowed && consolePermits(permission);
     }
 
     function addOption(select, value, label) {
@@ -647,36 +738,365 @@
     };
   })();
 
+  const tenants = (() => {
+    const path = "/api/v1/tenants";
+    const list = $("tenant-list");
+    const create = $("tenant-create");
+    const editor = $("tenant-member-editor");
+    const memberList = $("tenant-member-list");
+    const validId = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;
+    const validRole = (role) => role === "admin" || role === "viewer";
+    let directory = null;
+    let panel = null;
+    let saving = false;
+
+    function validTenant(tenant) {
+      return typeof tenant?.id === "string" && validId.test(tenant.id) &&
+        typeof tenant.name === "string" && typeof tenant.can_edit === "boolean" &&
+        (tenant.role === null || validRole(tenant.role));
+    }
+
+    function validDirectory(data) {
+      return typeof data?.enabled === "boolean" && (data.scope === "platform" || data.scope === "tenant") &&
+        typeof data.can_manage === "boolean" && Array.isArray(data.tenants) && data.tenants.every(validTenant);
+    }
+
+    function resultError(res) {
+      return typeof res.data?.error === "string" ? res.data.error : "Request failed (" + res.status + ").";
+    }
+
+    function canReadMembers() {
+      return directory?.scope === "platform" && consolePermits("config:read");
+    }
+
+    function canWriteMembers() {
+      return canReadMembers() && consolePermits("config:write");
+    }
+
+    function canCreate() {
+      return directory?.scope === "platform" && directory.can_manage && consolePermits("config:write");
+    }
+
+    function canRename(tenant) {
+      return directory?.tenants.includes(tenant) && tenant.can_edit &&
+        (directory.scope === "tenant" || consolePermits("config:write"));
+    }
+
+    function tenantPath(tenant) { return path + "/" + encodeURIComponent(tenant.id); }
+
+    function renderList() {
+      list.replaceChildren();
+      for (const tenant of directory.tenants) {
+        const row = $("tenant-row-template").content.firstElementChild.cloneNode(true);
+        row.querySelector("strong").textContent = tenant.name;
+        row.querySelector("p").textContent = "ID: " + tenant.id + (tenant.role ? " · Role: " + tenant.role : "");
+        const rename = row.querySelector("form");
+        const input = rename.querySelector("input");
+        input.value = tenant.name;
+        rename.setAttribute("aria-label", "Rename tenant " + tenant.id);
+        rename.hidden = !canRename(tenant);
+        rename.addEventListener("submit", (event) => {
+          event.preventDefault();
+          if (!canRename(tenant)) return;
+          const name = input.value.trim();
+          if (!name) {
+            $("tenant-error").textContent = "Enter a display name.";
+            input.focus();
+            return;
+          }
+          saveTenant(rename, tenantPath(tenant), "PATCH", { name }, (data) => {
+            if (data?.id !== tenant.id || typeof data.name !== "string") throw new Error();
+            tenant.name = data.name;
+            input.value = data.name;
+            row.querySelector("strong").textContent = data.name;
+            if (panel?.tenant === tenant) namePanel(tenant);
+          });
+        });
+        const members = row.querySelector("button[type=button]");
+        members.hidden = !canReadMembers();
+        members.setAttribute("aria-label", "View members for " + tenant.id);
+        members.addEventListener("click", () => {
+          if (!canReadMembers() || !directory.tenants.includes(tenant)) return;
+          panel = { tenant, busy: false, members: null };
+          editor.reset();
+          editor.querySelector("button").disabled = false;
+          namePanel(tenant);
+          show("tenant-members", true);
+          $("tenant-members-title").focus();
+          void loadMembers(panel);
+        });
+        list.append(row);
+      }
+      const empty = $("tenant-empty");
+      empty.hidden = directory.tenants.length !== 0;
+      empty.textContent = directory.scope === "tenant" ? "No tenants are assigned to this account." :
+        consolePermits("config:read") ? "No tenants yet." : "Your account cannot list tenants.";
+    }
+
+    async function saveTenant(form, url, method, body, accept) {
+      if (saving) return;
+      saving = true;
+      const current = sessionEpoch;
+      const button = form.querySelector("button");
+      button.disabled = true;
+      $("tenant-error").textContent = "";
+      $("tenant-status").textContent = "Saving tenant…";
+      try {
+        const res = await api(url, { method, body: JSON.stringify(body) });
+        if (current !== sessionEpoch) return;
+        if (!res.ok) {
+          $("tenant-error").textContent = resultError(res);
+          return;
+        }
+        accept(res.data);
+        $("tenant-status").textContent = method === "POST" ? "Tenant created." : "Tenant renamed.";
+      } catch (_) {
+        if (current === sessionEpoch) $("tenant-error").textContent = "Could not confirm the tenant change. Reload the page to check.";
+      } finally {
+        if (current === sessionEpoch) {
+          if ($("tenant-error").textContent) $("tenant-status").textContent = "";
+          saving = false;
+          button.disabled = false;
+        }
+      }
+    }
+
+    function namePanel(tenant) {
+      $("tenant-members-title").textContent = "Members: " + tenant.name + " (" + tenant.id + ")";
+    }
+
+    function renderMembers(current) {
+      memberList.replaceChildren();
+      show("tenant-member-editor", current.members !== null && canWriteMembers());
+      for (const member of current.members || []) {
+        const row = document.createElement("li");
+        const subject = document.createElement("code");
+        subject.textContent = member.subject;
+        row.append(subject, " · " + member.role + " ");
+        if (canWriteMembers()) {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "ghost";
+          remove.textContent = "Remove";
+          remove.setAttribute("aria-label", "Remove " + member.subject);
+          remove.addEventListener("click", () => {
+            if (panel !== current || current.busy || !canWriteMembers()) return;
+            if (window.confirm("Remove " + member.subject + " from " + current.tenant.name + " (" + current.tenant.id + ")?")) {
+              $("tenant-members-reload").focus();
+              void saveMember(current, "DELETE", { subject: member.subject });
+            }
+          });
+          row.append(remove);
+        }
+        memberList.append(row);
+      }
+    }
+
+    async function loadMembers(current, success = "") {
+      if (panel !== current || current.busy || !canReadMembers()) return;
+      current.busy = true;
+      current.members = null;
+      renderMembers(current);
+      $("tenant-member-status").textContent = "Loading members…";
+      $("tenant-member-error").textContent = "";
+      try {
+        const res = await api(tenantPath(current.tenant) + "/members", { cache: "no-store" });
+        if (panel !== current) return;
+        if (!res.ok) throw new Error(resultError(res));
+        if (!Array.isArray(res.data?.members) || !res.data.members.every((member) =>
+          typeof member?.subject === "string" && validRole(member.role))) throw new Error("Invalid member list.");
+        current.members = res.data.members;
+        renderMembers(current);
+        $("tenant-member-status").textContent = [success, current.members.length ? "" : "No members assigned."].filter(Boolean).join(" ");
+      } catch (_) {
+        if (panel === current) {
+          $("tenant-member-status").textContent = success;
+          $("tenant-member-error").textContent = "Could not load members. Select Reload members to retry.";
+        }
+      } finally {
+        current.busy = false;
+      }
+    }
+
+    async function saveMember(current, method, body) {
+      if (!current || panel !== current || current.busy || !current.members || !canWriteMembers()) return;
+      current.busy = true;
+      $("tenant-member-status").textContent = "Saving membership…";
+      $("tenant-member-error").textContent = "";
+      const button = editor.querySelector("button");
+      button.disabled = true;
+      try {
+        const res = await api(tenantPath(current.tenant) + "/members", { method, body: JSON.stringify(body) });
+        if (panel !== current) return;
+        if (!res.ok) {
+          $("tenant-member-status").textContent = "";
+          $("tenant-member-error").textContent = resultError(res);
+          return;
+        }
+        if (method === "PUT") editor.reset();
+        current.busy = false;
+        await loadMembers(current, method === "PUT" ? "Member saved." : "Member removed.");
+      } catch (_) {
+        if (panel === current) {
+          $("tenant-member-status").textContent = "";
+          $("tenant-member-error").textContent = "Could not confirm the change. Reload members to check.";
+        }
+      } finally {
+        if (panel === current) {
+          current.busy = false;
+          button.disabled = false;
+        }
+      }
+    }
+
+    create.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!canCreate()) return;
+      const id = $("tenant-id").value;
+      const name = $("tenant-name").value.trim();
+      if (!validId.test(id) || !name) {
+        $("tenant-error").textContent = "Enter a valid tenant ID and display name.";
+        $(validId.test(id) ? "tenant-name" : "tenant-id").focus();
+        return;
+      }
+      saveTenant(create, path, "POST", { id, name }, (data) => {
+        if (!validTenant(data) || data.id !== id) throw new Error();
+        create.reset();
+        if (consolePermits("config:read")) {
+          directory.tenants.push(data);
+          directory.tenants.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+          renderList();
+        }
+      });
+    });
+    $("tenant-members-reload").addEventListener("click", () => { if (panel) void loadMembers(panel); });
+    editor.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const subject = $("tenant-subject").value;
+      const role = $("tenant-role").value;
+      if (!panel || panel.busy || !panel.members || !canWriteMembers()) return;
+      if (!subject || subject !== subject.trim() || !validRole(role)) {
+        $("tenant-member-error").textContent = "Enter the exact subject without leading or trailing whitespace and choose a role.";
+        $("tenant-subject").focus();
+        return;
+      }
+      void saveMember(panel, "PUT", { subject, role });
+    });
+
+    return {
+      async discover() {
+        const authenticated = Boolean(state.token);
+        const res = await api(path, { cache: "no-store" });
+        if (res.status === 401 && !authenticated) return null;
+        if (!res.ok || !validDirectory(res.data) || (!authenticated && res.data.enabled)) throw new Error();
+        return res.data;
+      },
+      render(data) {
+        directory = data;
+        $("tenant-scope").textContent = data.scope === "platform" ? "Platform scope" : "Tenant scope";
+        show("tenant-create", canCreate());
+        renderList();
+        show("tenants", true);
+      },
+      reset() {
+        directory = panel = null;
+        saving = false;
+        for (const form of [create, editor]) {
+          form.reset();
+          form.querySelector("button").disabled = false;
+          form.hidden = true;
+        }
+        for (const id of ["tenant-list", "tenant-member-list", "tenant-scope", "tenant-empty", "tenant-status", "tenant-error",
+          "tenant-members-title", "tenant-member-status", "tenant-member-error"]) $(id).replaceChildren();
+        show("tenant-members", false);
+        show("tenants", false);
+      }
+    };
+  })();
+
   function setPhoneStatus(text) { $("phone-status").textContent = text; }
 
   function logWs(label, payload) {
     appendLog("ws-log", label, payload);
   }
 
+  function resetConsole() {
+    ++sessionEpoch;
+    void stopPhone();
+    closeWs();
+    globalAllowed = false;
+    show("workspace", false);
+    show("tenant-access", false);
+    tenants.reset();
+    ivr.reset();
+    $("api-log").textContent = "";
+    $("ws-log").textContent = "";
+  }
+
+  async function checkConsoleAccess(session) {
+    resetConsole();
+    if (session) {
+      state.token = session.token;
+      state.user = session.user;
+    }
+    accessStarted = true;
+    const current = sessionEpoch;
+    show("tenant-access", true);
+    show("tenant-retry", false);
+    $("tenant-access-status").textContent = "Checking console access…";
+    $("tenant-access-error").textContent = "";
+    try {
+      const data = await tenants.discover();
+      if (current !== sessionEpoch) return;
+      show("tenant-access", false);
+      if (!data) return;
+      if (data.enabled) tenants.render(data);
+      globalAllowed = data.scope === "platform";
+      show("workspace", globalAllowed);
+      if (globalAllowed) {
+        if (state.user) appendLog("api-log", "Signed in", state.user);
+        ivr.reset();
+      }
+      if (state.token) $(data.enabled ? "tenants-title" : "workspace").focus();
+    } catch (_) {
+      if (current !== sessionEpoch) return;
+      resetConsole();
+      show("tenant-access", true);
+      show("tenant-retry", true);
+      $("tenant-access-status").textContent = "";
+      $("tenant-access-error").textContent = "Could not verify console access. Retry the access check.";
+    }
+  }
+
+  $("tenant-retry").addEventListener("click", () => { void checkConsoleAccess(); });
+
   $("login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const attempt = ++signInAttempt;
     $("login-error").textContent = "";
-    const res = await api("/api/v1/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ username: $("username").value, password: $("password").value, code: $("login-code").value || null })
-    });
-    if (!res.ok) {
-      $("login-error").textContent = (res.data && res.data.error) || ("Sign-in failed (" + res.status + ")");
-      return;
+    try {
+      const res = await api("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username: $("username").value, password: $("password").value, code: $("login-code").value || null })
+      });
+      if (attempt !== signInAttempt) return;
+      if (!res.ok) {
+        $("login-error").textContent = (res.data && res.data.error) || ("Sign-in failed (" + res.status + ")");
+        return;
+      }
+      completeSignIn(res.data);
+    } catch (_) {
+      if (attempt === signInAttempt) $("login-error").textContent = "Could not sign in. Try again.";
     }
-    completeSignIn(res.data);
   });
 
   function completeSignIn(data) {
+    if (typeof data?.token !== "string" || !data.token || !data.user) throw new Error("Invalid console session");
     $("login-code").value = "";
-    state.token = data.token;
-    state.user = data.user;
     $("who").textContent = data.user.name + " (" + data.user.role + ")";
     show("session", true);
     show("login", false);
-    show("workspace", true);
-    ivr.reset();
-    appendLog("api-log", "Signed in", data.user);
+    void checkConsoleAccess(data);
   }
 
   async function initIdentitySignIn() {
@@ -684,44 +1104,49 @@
     const provider = params.has("saml") ? "saml" : "oidc";
     const outcome = params.get(provider);
     if (outcome) history.replaceState(null, "", location.pathname + location.hash);
-    try {
-      if (outcome === "ok") {
-        $("login-error").textContent = "Completing identity-provider sign-in…";
+    const attempt = signInAttempt;
+    if (outcome === "ok") {
+      $("login-error").textContent = "Completing identity-provider sign-in…";
+      try {
         const session = await api("/api/v1/auth/" + provider + "/session", { method: "POST" });
-        if (session.ok) {
-          $("login-error").textContent = "";
-          completeSignIn(session.data);
-        } else {
-          $("login-error").textContent = "Identity-provider sign-in expired. Start again.";
+        if (attempt === signInAttempt) {
+          if (session.ok) {
+            $("login-error").textContent = "";
+            completeSignIn(session.data);
+          } else {
+            $("login-error").textContent = "Identity-provider sign-in expired. Start again.";
+          }
         }
-      } else if (outcome === "failed") {
-        $("login-error").textContent = "Identity-provider sign-in failed. Start again or contact your administrator.";
+      } catch (_) {
+        if (attempt === signInAttempt) $("login-error").textContent = "Could not complete identity-provider sign-in. Start again.";
       }
-      await Promise.all(["oidc", "saml"].map(async (method) => {
-        const config = await api("/api/v1/auth/" + method);
-        show("login-" + method, config.ok && config.data?.enabled === true);
-      }));
-    } catch (_) {
-      if (outcome === "ok" && !state.token) {
-        $("login-error").textContent = "Could not complete identity-provider sign-in. Start again.";
-      }
+    } else if (outcome === "failed") {
+      $("login-error").textContent = "Identity-provider sign-in failed. Start again or contact your administrator.";
     }
+    if (!state.token && attempt === signInAttempt) void checkConsoleAccess();
+    await Promise.allSettled(["oidc", "saml"].map(async (method) => {
+      const config = await api("/api/v1/auth/" + method);
+      show("login-" + method, config.ok && config.data?.enabled === true);
+    }));
   }
 
-  void initIdentitySignIn();
-
   $("logout").addEventListener("click", () => {
-    stopPhone();
-    closeWs();
+    ++signInAttempt;
+    resetConsole();
+    accessStarted = false;
     state.token = null;
     state.user = null;
     $("who").textContent = "";
     show("login", true);
     show("session", false);
-    show("workspace", false);
-    ivr.reset();
-    $("api-log").textContent = "";
-    $("ws-log").textContent = "";
+    $("username").focus();
+  });
+
+  window.addEventListener("pagehide", (event) => {
+    if (event.persisted && accessStarted) resetConsole();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && accessStarted) void checkConsoleAccess();
   });
 
   function waitForIceGathering(pc, timeoutMs) {
@@ -742,19 +1167,26 @@
   }
 
   async function startPhone() {
-    if (state.pc) return;
+    if (!globalAllowed || state.pc || $("phone-start").disabled) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setPhoneStatus("getUserMedia unavailable (use HTTPS or localhost)");
       return;
     }
+    const attempt = ++phoneAttempt;
+    $("phone-start").disabled = true;
     try {
       setPhoneStatus("Requesting microphone...");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const pc = new RTCPeerConnection({ iceServers: [] });
+      if (attempt !== phoneAttempt) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       state.stream = stream;
+      const pc = new RTCPeerConnection({ iceServers: [] });
       state.pc = pc;
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       pc.ontrack = (event) => {
+        if (attempt !== phoneAttempt) return;
         if (event.streams && event.streams[0]) {
           const audio = new Audio();
           audio.srcObject = event.streams[0];
@@ -763,33 +1195,53 @@
         }
         setPhoneStatus("Remote audio received");
       };
-      pc.onconnectionstatechange = () => setPhoneStatus("WebRTC: " + pc.connectionState);
+      pc.onconnectionstatechange = () => {
+        if (attempt === phoneAttempt) setPhoneStatus("WebRTC: " + pc.connectionState);
+      };
       const offer = await pc.createOffer();
+      if (attempt !== phoneAttempt) return;
       await pc.setLocalDescription(offer);
+      if (attempt !== phoneAttempt) return;
       setPhoneStatus("Gathering ICE candidates...");
       await waitForIceGathering(pc);
+      if (attempt !== phoneAttempt || !globalAllowed) return;
       setPhoneStatus("Sending offer...");
+      const offerToken = state.token;
       const res = await api("/api/v1/webrtc/offer", {
         method: "POST",
         body: JSON.stringify({ sdp: pc.localDescription.sdp })
-      });
+      }, offerToken);
+      if (attempt !== phoneAttempt) {
+        // The SFU can allocate the peer before a cancelled offer's reply arrives.
+        if (res.ok) void deletePhonePeer(res.data?.peer_id, offerToken);
+        return;
+      }
       if (!res.ok) {
+        void stopPhone();
         setPhoneStatus("Offer failed (" + res.status + "): " + JSON.stringify(res.data));
-        await stopPhone();
         return;
       }
       state.peerId = res.data.peer_id;
       await pc.setRemoteDescription({ type: "answer", sdp: res.data.sdp });
-      $("phone-start").disabled = true;
+      if (attempt !== phoneAttempt) return;
       $("phone-stop").disabled = false;
       setPhoneStatus("Negotiating with SFU...");
     } catch (error) {
+      if (attempt !== phoneAttempt) return;
+      void stopPhone();
       setPhoneStatus("Phone error: " + (error && error.message ? error.message : String(error)));
-      await stopPhone();
     }
   }
 
-  async function stopPhone() {
+  async function deletePhonePeer(peerId, token) {
+    if (typeof peerId !== "string" || !peerId) return;
+    try {
+      await api("/api/v1/webrtc/" + encodeURIComponent(peerId), { method: "DELETE" }, token);
+    } catch (_) {}
+  }
+
+  function stopPhone() {
+    ++phoneAttempt;
     const peerId = state.peerId;
     state.peerId = null;
     if (state.pc) {
@@ -800,14 +1252,10 @@
       state.stream.getTracks().forEach((track) => track.stop());
       state.stream = null;
     }
-    if (peerId && state.token) {
-      try {
-        await api("/api/v1/webrtc/" + encodeURIComponent(peerId), { method: "DELETE" });
-      } catch (_) {}
-    }
     $("phone-start").disabled = false;
     $("phone-stop").disabled = true;
     setPhoneStatus("Idle");
+    if (peerId && globalAllowed) void deletePhonePeer(peerId, state.token);
   }
 
   $("phone-start").addEventListener("click", startPhone);
@@ -819,37 +1267,44 @@
   }
 
   function connectWs() {
-    if (state.ws) return;
+    if (!globalAllowed || state.ws) return;
     const ws = new WebSocket(wsUrl());
     state.ws = ws;
     ws.onopen = () => {
+      if (state.ws !== ws) return;
       $("ws-connect").disabled = true;
       $("ws-disconnect").disabled = false;
       logWs("Connected");
     };
     ws.onmessage = (event) => {
+      if (state.ws !== ws) return;
       try { logWs("Message", JSON.parse(event.data)); } catch (_) { logWs("Message", event.data); }
     };
     ws.onclose = () => {
+      if (state.ws !== ws) return;
       state.ws = null;
       $("ws-connect").disabled = false;
       $("ws-disconnect").disabled = true;
       logWs("Disconnected");
     };
-    ws.onerror = () => logWs("WebSocket error (check permissions/token)");
+    ws.onerror = () => { if (state.ws === ws) logWs("WebSocket error (check permissions/token)"); };
   }
 
   function closeWs() {
-    if (state.ws) {
-      state.ws.close();
-      state.ws = null;
-    }
+    const ws = state.ws;
+    if (!ws) return;
+    state.ws = null;
+    ws.close();
+    $("ws-connect").disabled = false;
+    $("ws-disconnect").disabled = true;
+    logWs("Disconnected");
   }
 
   $("ws-connect").addEventListener("click", connectWs);
   $("ws-disconnect").addEventListener("click", closeWs);
   $("ws-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    if (!globalAllowed) return;
     if (!state.ws || state.ws.readyState !== 1) {
       logWs("Not connected");
       return;
@@ -864,14 +1319,21 @@
   });
 
   async function refresh(path, label) {
-    const res = await api(path);
-    appendLog("api-log", label + " -> " + res.status, res.data);
+    if (!globalAllowed) return;
+    const current = sessionEpoch;
+    try {
+      const res = await api(path);
+      if (current === sessionEpoch) appendLog("api-log", label + " -> " + res.status, res.data);
+    } catch (_) {
+      if (current === sessionEpoch) appendLog("api-log", label + " failed.");
+    }
   }
 
   $("refresh-me").addEventListener("click", () => refresh("/api/v1/auth/me", "GET /auth/me"));
   $("refresh-calls").addEventListener("click", () => refresh("/api/v1/calls", "GET /calls"));
   $("refresh-queues").addEventListener("click", () => refresh("/api/v1/queues", "GET /queues"));
   $("refresh-cdrs").addEventListener("click", () => refresh("/api/v1/cdrs", "GET /cdrs"));
+  void initIdentitySignIn();
 })();
 </script>
 </body>

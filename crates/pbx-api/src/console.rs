@@ -1,6 +1,6 @@
 //! Embedded web console, JWT login, RBAC middleware and WebRTC signaling.
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -27,6 +27,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .merge(crate::oidc::routes())
         .merge(crate::saml::routes())
         .route("/api/v1/auth/me", get(me))
+        .merge(crate::tenants::routes())
         .route("/api/v1/webrtc/offer", post(webrtc_offer))
         .route("/api/v1/webrtc/:peer_id", delete(webrtc_close))
         .route("/api/v1/calls", get(list_calls).post(create_call))
@@ -230,6 +231,9 @@ fn claims_json(claims: &Claims) -> Value {
 }
 
 fn metric_path(path: &str) -> &'static str {
+    if let Some(path) = crate::tenants::metric_path(path) {
+        return path;
+    }
     if path.starts_with(PROFILE_PREFIX) {
         return "/provision/:filename";
     }
@@ -308,7 +312,11 @@ async fn authorize_request(
         Some(auth) => {
             let bearer = auth_header(request.headers());
             let api_key = api_key_header(request.headers());
-            let query = query_token(request.uri().query());
+            let query = if state.tenancy.is_none() || path == "/ws" {
+                query_token(request.uri().query())
+            } else {
+                None
+            };
             match auth
                 .authenticate(bearer.as_deref(), api_key.as_deref(), query.as_deref())
                 .await
@@ -334,6 +342,13 @@ async fn authorize_request(
                 }
             }
         }
+        None if state.tenancy.is_some() => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
         None if path == INVENTORY_PATH => {
             return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Console authentication is required for the provisioning inventory." }))).into_response();
         }
@@ -357,6 +372,29 @@ async fn authorize_request(
         }
         None => anonymous_claims(),
     };
+
+    if let Some(tenancy) = &state.tenancy {
+        let tenant_route = request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|matched| crate::tenants::is_tenant_route(matched.as_str()));
+        if claims.role.is_none()
+            || (!tenancy.is_platform(&claims) && !tenant_route && path != "/api/v1/auth/me")
+        {
+            if let Some(audit) = &state.audit {
+                audit
+                    .record(
+                        AuditAction::AccessDenied,
+                        Some(&claims.sub),
+                        &method,
+                        route,
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+            }
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+        }
+    }
 
     if let Some(permission) = required_permission(&method, &path) {
         if !claims.allows(permission) {

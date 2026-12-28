@@ -21,6 +21,7 @@ mod provisioning;
 pub mod rest;
 mod saml;
 pub mod telemetry;
+mod tenants;
 mod voicemail;
 pub mod webhook;
 pub mod ws;
@@ -39,6 +40,7 @@ pub use provisioning::{
 pub use rest::{RestApi, RestConfig};
 pub use saml::{Saml, SamlConfig, SamlConfigError, SamlUserConfig};
 pub use telemetry::Telemetry;
+pub use tenants::{Tenancy, TenancyConfig, TenancyConfigError};
 pub use webhook::{
     sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,
     WebhookManager,

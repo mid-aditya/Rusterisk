@@ -479,7 +479,9 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
 - [ ] **R-906** Branded mail DKIM/SPF
   - `[voicemail.branding]` menambah nama pengirim, Reply-To opsional, envelope sender selaras domain From, dan DKIM RSA-SHA256 dengan key PEM lokal. Pesan MIME dan lampiran WAV ditandatangani sebelum dikirim ke relay loopback; konfigurasi lama tanpa branding tetap berlaku.
   - Tes `cargo test --offline -p pbx-voicemail --lib` dan `cargo check --offline -p pbx-server` lolos. Panduan operasional mendokumentasikan publikasi DNS DKIM/SPF dan pengecekan `Authentication-Results`. Belum diuji dengan domain DNS dan penerima sungguhan.
-- [ ] **R-907** Tenant dasar + RBAC console
+- [x] **R-907** Tenant dasar + RBAC console
+  - `[tenancy]` menyimpan tenant dan keanggotaan di SQLite. Platform subject di-allowlist eksplisit dan tetap tunduk pada RBAC console. Tenant admin bisa mengganti nama tenant sendiri; viewer hanya membaca; pengelolaan anggota dipegang platform. Akun tenant tidak bisa mengakses REST global, WebSocket call control, atau WebRTC. Isolasi resource PBX tetap R-1001.
+  - Validasi MSVC: `tenant_rbac` (2 tes), `console_rbac` (4 tes), dan `cargo check --offline -p pbx-server` lulus. Smoke Chrome desktop/mobile memakai API stub: daftar, create, rename, set/revoke member, retry, dan logout. Belum diuji end-to-end di deployment PBX nyata.
 
 Gerbang L2: trial teraktivasi lisensi, IVR editor jalan, IP phone ter-provision otomatis.
 

@@ -307,6 +307,31 @@ maxretry = 5
 bantime = 600
 ```
 
+### Console tenant mode (R-907)
+
+Tenant mode is off by default. To enable it, keep `[ws] enabled = true`, configure console authentication, and use a randomly generated `ws.jwt_secret` of at least 32 bytes. Add a persistent SQLite path (with an existing, writable parent directory) and explicitly allowlist an existing console administrator to bootstrap the tenant registry:
+
+```toml
+[tenancy]
+state_path = "./tenants.sqlite"
+platform_subjects = ["admin"]
+```
+
+Use exact subjects from `GET /api/v1/auth/me` (`username`), including `oidc:` or `saml:` for federated accounts. Being allowlisted does not grant extra console permissions. Keep `tenants.sqlite` in your operational backups; the PBX storage backup does not include this separate database.
+
+| Tenant API | Access |
+| --- | --- |
+| `GET /api/v1/tenants` | Signed-in console users. Returns console scope and tenant rows visible to the account. |
+| `GET /api/v1/tenants/:id` | Platform `config:read`, or a member of that tenant. |
+| `POST /api/v1/tenants` with `{ "id", "name" }` | Platform `config:write`. IDs use lowercase ASCII letters, digits, and internal hyphens. |
+| `PATCH /api/v1/tenants/:id` with `{ "name" }` | Platform `config:write`, or an `admin` of that tenant. |
+| `GET /api/v1/tenants/:id/members` | Platform `config:read`. |
+| `PUT` / `DELETE /api/v1/tenants/:id/members` | Platform `config:write`. PUT takes `subject` and `role` (`admin` or `viewer`); DELETE takes `subject`. |
+
+Tenant membership changes apply to subsequent requests even if the user keeps the same JWT. Non-platform accounts can use the tenant panel and `/api/v1/auth/me`, but cannot use global console APIs, WebSocket call control, or WebRTC. API keys cannot access the console in tenant mode. The separate device-authenticated `/provision/` endpoint remains unchanged. When tenant mode is off, the tenant list reports `enabled: false` and existing console access rules still apply.
+
+R-907 separates console access and the tenant registry only. SIP endpoints, calls, CDRs, voicemail, and other PBX resources are not tenant-isolated. Do not expose a shared PBX to untrusted tenants on the assumption that enabling this option isolates those resources; full isolation is tracked under R-1001.
+
 ## Docker & Release
 
 ```powershell

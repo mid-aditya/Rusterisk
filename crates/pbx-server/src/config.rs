@@ -27,6 +27,8 @@ pub struct Config {
     #[serde(default)]
     pub ws: WsConfig,
     #[serde(default)]
+    pub tenancy: Option<pbx_api::TenancyConfig>,
+    #[serde(default)]
     pub webhook: WebhookServerConfig,
     #[serde(default)]
     pub storage: StorageConfig,
@@ -837,6 +839,7 @@ impl Default for Config {
             voicemail: VoicemailConfig::default(),
             router: RouterConfig::default(),
             ws: WsConfig::default(),
+            tenancy: None,
             webhook: WebhookServerConfig::default(),
             storage: StorageConfig::default(),
             logging: LoggingConfig::default(),
