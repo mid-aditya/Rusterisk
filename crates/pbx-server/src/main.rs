@@ -637,6 +637,24 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         info!(endpoints = loaded, "endpoints loaded from storage");
     }
 
+    let provisioning = if let Some(provisioning) = &config.provisioning {
+        if !config.ws.enabled
+            || !config
+                .ws
+                .bind_addr
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(anyhow::anyhow!("provisioning requires an enabled [ws] listener bound to a loopback IP and an HTTPS reverse proxy").into());
+        }
+        Some(Arc::new(pbx_api::Provisioning::load(
+            provisioning,
+            &accounts,
+        )?))
+    } else {
+        None
+    };
+
     let mut security = SecurityPolicy::new();
     for rule in &config.security.acl {
         security = security.rule(rule)?;
@@ -904,6 +922,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
         if let Some(auth) = auth {
             ws = ws.with_auth(auth);
+        }
+        if let Some(provisioning) = &provisioning {
+            ws = ws.with_provisioning(provisioning.clone());
         }
         if federation {
             let reserved = |username: &str| {

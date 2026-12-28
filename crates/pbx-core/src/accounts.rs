@@ -508,6 +508,14 @@ impl EndpointStore {
             .map(|entry| entry.value().clone())
     }
 
+    pub fn trunk_uses_auth(&self, auth_id: &str) -> bool {
+        self.trunks.iter().any(|trunk| {
+            self.endpoints
+                .get(&trunk.endpoint)
+                .is_some_and(|endpoint| endpoint.auths.iter().any(|id| id == auth_id))
+        })
+    }
+
     pub fn trunk_for_number(&self, dialed: &str) -> Option<Trunk> {
         let mut best: Option<(usize, Trunk)> = None;
         for entry in self.trunks.iter() {

@@ -249,6 +249,19 @@ advertise_ip = "127.0.0.1"
 # name = "Console operator"
 # role = "supervisor"
 
+# [provisioning]
+# sip_host = "sip.example.org"
+# sip_port = 5061
+# transport = "tls"
+# Requires [ws] enabled with a loopback bind_addr and an HTTPS reverse proxy.
+#
+# [[provisioning.device]]
+# mac = "02:00:00:00:10:01"
+# vendor = "yealink" # yealink | fanvil | grandstream | cisco_mpp
+# endpoint = "phone-1001"
+# token_env = "RUSTERISK_PROVISION_PHONE_1001"
+# label = "Reception"
+
 [webhook]
 # Optional outbound webhooks for core call events and CDR push. Deliveries are
 # JSON POSTs; failed requests retry with exponential backoff. Endpoints with a

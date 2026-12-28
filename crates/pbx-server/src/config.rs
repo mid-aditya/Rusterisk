@@ -11,6 +11,8 @@ pub struct Config {
     #[serde(default)]
     pub media: MediaConfig,
     #[serde(default)]
+    pub provisioning: Option<pbx_api::ProvisioningConfig>,
+    #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
     pub webrtc: WebRtcConfig,
@@ -824,6 +826,7 @@ impl Default for Config {
                 bind: default_media_bind(),
                 advertise_ip: default_advertise_ip(),
             },
+            provisioning: None,
             security: SecurityConfig::default(),
             webrtc: WebRtcConfig::default(),
             turn: TurnConfig::default(),
@@ -1431,6 +1434,38 @@ email = "alice@example.test"
         assert!(!disabled.enabled);
         assert!(disabled.events.is_empty());
         assert!(disabled.secret.is_none());
+    }
+
+    #[test]
+    fn provisioning_config_is_opt_in_and_parses_phone_inventory() {
+        assert!(Config::default().provisioning.is_none());
+        let config: Config = toml::from_str(
+            r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [provisioning]
+            sip_host = "sip.example.test"
+            sip_port = 5061
+            transport = "tls"
+
+            [[provisioning.device]]
+            mac = "02:00:00:00:10:01"
+            vendor = "cisco_mpp"
+            endpoint = "phone-1001"
+            token_env = "RUSTERISK_PROVISION_1001"
+        "#,
+        )
+        .unwrap();
+        let provisioning = config.provisioning.unwrap();
+        assert_eq!(
+            provisioning.transport,
+            Some(pbx_core::model::Transport::Tls)
+        );
+        assert!(matches!(
+            provisioning.devices[0].vendor,
+            pbx_api::Vendor::CiscoMpp
+        ));
     }
 
     #[test]

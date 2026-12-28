@@ -317,6 +317,23 @@ For direct SAML, obtain a single-IdP metadata XML file from a trusted administra
 
 Configure a persistent NameID and map it explicitly in `[[ws.saml.user]]`; provider attributes do not grant roles. Accounts use the reserved `saml:` subject prefix. Optional `required_authn_context` is an exact class value the provider must enforce (for example, an IdP-specific MFA policy); local TOTP does not apply to SAML accounts. Use a private directory for the persistent SQLite `replay_path`. The console instance that starts the SAML request must also receive the callback and session exchange. Reload the server after updating IdP metadata or rotating signing certificates, and do not log SAML form bodies at the reverse proxy.
 
+## `[provisioning]`
+
+The optional endpoint inventory serves one SIP line per phone. Configure `sip_host` (hostname or IPv4), `sip_port` (default `5060`), and `transport` (`udp`, `tcp`, or `tls`; default `udp`). These are the SIP settings delivered to the phone, not the HTTPS provisioning listener. Match the target endpoint and the PBX transport listener. Use SIP TLS when the device and deployment support it.
+
+Add `[[provisioning.device]]` with `mac`, `vendor`, `endpoint`, `token_env`, and optional `label`. Each device must point to a different non-trunk SIP endpoint with one AOR and one auth entry. Rusterisk does not provision trunk credentials. Set the named service environment variable to a different random token for each phone, at least 32 URL-safe characters. Restart after changing inventory, tokens, or SIP credentials.
+
+Use `[ws] enabled = true` with `bind_addr = "127.0.0.1:8081"` (or an IPv6 loopback address), and expose `/provision/` through an HTTPS reverse proxy. The server refuses a non-loopback console bind with provisioning enabled. The proxy must forward `Authorization` but must not log it or cache profiles. The phone uses HTTP Basic with the twelve hexadecimal MAC digits as the username and its provisioning token as the password. Keep SIP passwords and provisioning tokens separate. Do not expose the backend over plain HTTP to phones.
+
+| Vendor mode | Filename under `/provision/` | Notes |
+|---|---|---|
+| `yealink` | `<mac>.cfg` | SIP T-series-style text profile |
+| `fanvil` | `<mac>.cfg` | X-series-style XML profile |
+| `grandstream` | `cfg<mac>.xml` | Grandstream XML with account 1 P-values |
+| `cisco_mpp` | `<mac>.xml` | Cisco MPP `flat-profile`; set the Profile Rule to the exact URL |
+
+Use the exact file URL when the phone supports it, or the base `/provision/` URL when the phone automatically appends the matching filename. Use firmware that supports HTTPS, Basic credentials, and the selected profile format. The inventory API lists assignments, not credentials. This does not perform DHCP discovery, install firmware, reset phones, or support Cisco Enterprise/CUCM firmware.
+
 ## `[webhook]` and `[[webhook.endpoint]]`
 
 | Key | Default | Description |

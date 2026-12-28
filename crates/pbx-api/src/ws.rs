@@ -23,6 +23,7 @@ use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
 use crate::metrics::MetricsExporter;
 use crate::oidc::Oidc;
+use crate::provisioning::Provisioning;
 use crate::saml::Saml;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -80,6 +81,7 @@ pub(crate) struct WsState {
     pub(crate) audit: Option<Arc<AuditLog>>,
     pub(crate) oidc: Option<Arc<Oidc>>,
     pub(crate) saml: Option<Arc<Saml>>,
+    pub(crate) provisioning: Option<Arc<Provisioning>>,
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) store: Option<Arc<Store>>,
@@ -106,6 +108,7 @@ impl WsServer {
                 audit: None,
                 oidc: None,
                 saml: None,
+                provisioning: None,
                 webrtc: None,
                 metrics: None,
                 store: None,
@@ -141,6 +144,11 @@ impl WsServer {
 
     pub fn with_saml(mut self, saml: Arc<Saml>) -> Self {
         self.state.saml = Some(saml);
+        self
+    }
+
+    pub fn with_provisioning(mut self, provisioning: Arc<Provisioning>) -> Self {
+        self.state.provisioning = Some(provisioning);
         self
     }
 

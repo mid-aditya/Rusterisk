@@ -17,6 +17,7 @@ mod ldap;
 pub mod metrics;
 mod mfa;
 mod oidc;
+mod provisioning;
 pub mod rest;
 mod saml;
 pub mod telemetry;
@@ -32,6 +33,9 @@ pub use ldap::{LdapAuthConfig, LdapConfigError, LdapUserConfig};
 pub use metrics::{MetricsConfig, MetricsExporter};
 pub use mfa::{MfaConfig, MfaConfigError, MfaUserConfig};
 pub use oidc::{Oidc, OidcConfig, OidcConfigError, OidcUserConfig};
+pub use provisioning::{
+    Provisioning, ProvisioningConfig, ProvisioningDeviceConfig, ProvisioningError, Vendor,
+};
 pub use rest::{RestApi, RestConfig};
 pub use saml::{Saml, SamlConfig, SamlConfigError, SamlUserConfig};
 pub use telemetry::Telemetry;

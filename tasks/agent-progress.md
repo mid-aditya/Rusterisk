@@ -474,6 +474,8 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - SAML langsung: `[ws.saml]` dengan metadata IdP lokal, SP-initiated Redirect/POST, Response dan Assertion bertanda tangan, korelasi request, replay SQLite, dan role per NameID persisten. `cargo check --offline -p pbx-server` dan smoke Chrome dengan API stub lolos.
   - Verifikasi lanjutan (MSVC): `cargo test --offline -p pbx-api --test saml_login --test console_audit` lulus 2 tes integrasi; IdP fixture menandatangani Response/Assertion dan tes memeriksa ACS, role, penolakan origin salah, dan receipt sekali pakai. `cargo test --offline -p pbx-api --lib` lulus 27 unit test, termasuk guard LDAP, replay dan batas percobaan MFA, serta replay SAML. Interoperabilitas dengan LDAP/AD dan IdP eksternal belum diuji.
 - [ ] **R-905** Endpoint manager auto-provisioning Yealink/Fanvil/Grandstream/Cisco
+  - Implementasi awal: inventaris per MAC di `[provisioning]`, satu profil SIP untuk Yealink T-series, Fanvil X-series, Grandstream XML, atau Cisco MPP. Pengambilan profil memakai HTTP Basic per perangkat melalui proxy HTTPS; bind backend wajib loopback. API inventaris memakai `config:read` dan tidak memuat kredensial. Belum ada discovery DHCP atau UI pengelolaan.
+  - Validasi: tes provisioning `pbx-api` lolos dan `cargo check --offline -p pbx-server` selesai. Tes parsing konfigurasi server mencapai tahap build tetapi timeout sebelum hasil keluar. Impor profil dan registrasi pada ponsel fisik belum diuji.
 - [ ] **R-906** Branded mail DKIM/SPF
 - [ ] **R-907** Tenant dasar + RBAC console
 

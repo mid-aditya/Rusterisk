@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::audit::AuditAction;
 use crate::auth::{Claims, Role};
+use crate::provisioning::{INVENTORY_PATH, PROFILE_PREFIX};
 use crate::ws::WsState;
 
 const CONSOLE_HTML: &str = include_str!("../assets/console.html");
@@ -38,6 +39,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/license", get(get_license))
         .merge(crate::ivr::routes())
         .merge(crate::voicemail::routes())
+        .merge(crate::provisioning::routes())
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -110,6 +112,7 @@ async fn drain_now(State(state): State<WsState>) -> Response {
 fn is_public(path: &str) -> bool {
     crate::oidc::public_route(path).is_some()
         || crate::saml::public_route(path).is_some()
+        || path.starts_with(PROFILE_PREFIX)
         || matches!(
             path,
             "/" | "/health" | "/ready" | "/favicon.ico" | "/api/v1/auth/login"
@@ -154,7 +157,7 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     if path == "/api/v1/admin/drain" {
         return Some("config:write");
     }
-    if path == "/api/v1/license" {
+    if path == "/api/v1/license" || path == INVENTORY_PATH {
         return Some("config:read");
     }
     if let Some(permission) = crate::ivr::permission(write, path) {
@@ -227,6 +230,12 @@ fn claims_json(claims: &Claims) -> Value {
 }
 
 fn metric_path(path: &str) -> &'static str {
+    if path.starts_with(PROFILE_PREFIX) {
+        return "/provision/:filename";
+    }
+    if path == INVENTORY_PATH {
+        return INVENTORY_PATH;
+    }
     if let Some(path) = crate::oidc::public_route(path).or_else(|| crate::saml::public_route(path))
     {
         return path;
@@ -324,6 +333,9 @@ async fn authorize_request(
                         .into_response();
                 }
             }
+        }
+        None if path == INVENTORY_PATH => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Console authentication is required for the provisioning inventory." }))).into_response();
         }
         None if crate::ivr::permission(false, &path).is_some() => {
             if let Some(audit) = &state.audit {

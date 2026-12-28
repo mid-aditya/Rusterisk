@@ -93,6 +93,13 @@ and `save` moves it out of the MWI "new" bucket, both returning the updated
 message plus the mailbox MWI summary; the MWI summary body matches the SIP
 `message-summary` NOTIFY body.
 
+Provisioning routes:
+
+| Method | Path | Authorization | Response |
+|---|---|---|---|
+| GET | `/provision/:filename` | Device HTTP Basic credentials | One generated profile, with `Cache-Control: no-store` |
+| GET | `/api/v1/provisioning/devices` | Console `config:read` | Array of `mac`, `vendor`, `endpoint`, and `filename`, with no credentials |
+
 ## WebSocket call control (`/ws`)
 
 Connect to `ws://host:8081/ws?token=<jwt>`. Send one JSON object per message;
