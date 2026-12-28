@@ -20,6 +20,8 @@ pbx-sip = { path = "../pbx-sip" }
 pbx-media = { path = "../pbx-media" }
 pbx-acd = { path = "../pbx-acd" }
 pbx-ai-bridge = { path = "../pbx-ai-bridge" }
+pbx-voicemail = { path = "../pbx-voicemail" }
+base64 = { workspace = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 axum = { workspace = true }

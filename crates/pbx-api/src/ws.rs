@@ -16,6 +16,7 @@ use pbx_acd::Store;
 use pbx_license::LicenseManager;
 use pbx_media::webrtc::WebRtcSfu;
 use pbx_sip::{ivr::IvrStore, DrainController};
+use pbx_voicemail::VoicemailStore;
 
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
@@ -79,6 +80,7 @@ pub(crate) struct WsState {
     pub(crate) drain: Option<DrainController>,
     pub(crate) license: Option<Arc<LicenseManager>>,
     pub(crate) ivr: Option<Arc<IvrStore>>,
+    pub(crate) voicemail: Option<Arc<VoicemailStore>>,
     pub(crate) event_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -101,6 +103,7 @@ impl WsServer {
                 drain: None,
                 license: None,
                 ivr: None,
+                voicemail: None,
                 event_tx,
             },
         }
@@ -144,6 +147,11 @@ impl WsServer {
 
     pub fn with_ivr(mut self, ivr: Arc<IvrStore>) -> Self {
         self.state.ivr = Some(ivr);
+        self
+    }
+
+    pub fn with_voicemail(mut self, voicemail: Arc<VoicemailStore>) -> Self {
+        self.state.voicemail = Some(voicemail);
         self
     }
 

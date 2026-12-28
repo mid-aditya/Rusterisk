@@ -34,6 +34,7 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/api/v1/admin/drain", post(drain_now))
         .route("/api/v1/license", get(get_license))
         .merge(crate::ivr::routes())
+        .merge(crate::voicemail::routes())
         .route("/api/v1/config", get(get_config).put(update_config))
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/metrics", get(metrics_text))
@@ -154,6 +155,9 @@ fn required_permission(method: &Method, path: &str) -> Option<&'static str> {
     if let Some(permission) = crate::ivr::permission(write, path) {
         return Some(permission);
     }
+    if let Some(permission) = crate::voicemail::permission(write, path) {
+        return Some(permission);
+    }
     if path.starts_with("/api/v1/calls") {
         return Some(if write { "calls:write" } else { "calls:read" });
     }
@@ -231,8 +235,10 @@ fn metric_path(path: &str) -> &'static str {
         "/api/v1/ivr" => "/api/v1/ivr",
         "/api/v1/ivr/simulate" => "/api/v1/ivr/simulate",
         "/api/v1/ivr/rollback" => "/api/v1/ivr/rollback",
+        "/api/v1/voicemail" => "/api/v1/voicemail",
         "/api/v1/webrtc/offer" => "/api/v1/webrtc/offer",
         _ if path.starts_with("/api/v1/webrtc/") => "/api/v1/webrtc/:peer_id",
+        _ if path.starts_with("/api/v1/voicemail") => "/api/v1/voicemail",
         _ if path.starts_with("/api/v1/calls") => "/api/v1/calls",
         _ if path.starts_with("/api/v1/queues") => "/api/v1/queues",
         _ if path.starts_with("/api/v1/agents") => "/api/v1/agents",

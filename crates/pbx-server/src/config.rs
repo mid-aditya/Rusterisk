@@ -19,6 +19,8 @@ pub struct Config {
     #[serde(default)]
     pub dialplan: DialplanConfig,
     #[serde(default)]
+    pub voicemail: VoicemailConfig,
+    #[serde(default)]
     pub router: RouterConfig,
     #[serde(default)]
     pub ws: WsConfig,
@@ -492,6 +494,79 @@ impl Default for DialplanConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct VoicemailConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_voicemail_dir")]
+    pub dir: String,
+    #[serde(default = "default_voicemail_max_message_secs")]
+    pub max_message_secs: u64,
+    #[serde(default = "default_voicemail_smtp_host")]
+    pub smtp_host: String,
+    #[serde(default = "default_voicemail_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default)]
+    pub smtp_password: Option<String>,
+    #[serde(default = "default_voicemail_smtp_from")]
+    pub smtp_from: String,
+    #[serde(default)]
+    pub email_subject: Option<String>,
+    #[serde(default)]
+    pub email_body: Option<String>,
+    #[serde(default, rename = "mailbox")]
+    pub mailboxes: Vec<VoicemailMailboxConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VoicemailMailboxConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+fn default_voicemail_dir() -> String {
+    "voicemail".to_string()
+}
+
+fn default_voicemail_max_message_secs() -> u64 {
+    180
+}
+
+fn default_voicemail_smtp_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_voicemail_smtp_port() -> u16 {
+    25
+}
+
+fn default_voicemail_smtp_from() -> String {
+    "voicemail@localhost".to_string()
+}
+
+impl Default for VoicemailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: default_voicemail_dir(),
+            max_message_secs: default_voicemail_max_message_secs(),
+            smtp_host: default_voicemail_smtp_host(),
+            smtp_port: default_voicemail_smtp_port(),
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: default_voicemail_smtp_from(),
+            email_subject: None,
+            email_body: None,
+            mailboxes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RouterConfig {
     #[serde(default)]
@@ -738,6 +813,7 @@ impl Default for Config {
             webrtc: WebRtcConfig::default(),
             turn: TurnConfig::default(),
             dialplan: DialplanConfig::default(),
+            voicemail: VoicemailConfig::default(),
             router: RouterConfig::default(),
             ws: WsConfig::default(),
             webhook: WebhookServerConfig::default(),
@@ -939,6 +1015,57 @@ field_encryption_key = "field-secret"
     }
 
     #[test]
+    fn voicemail_config_parses() {
+        let config: Config = toml::from_str(
+            r#"
+[sip]
+bind = "0.0.0.0:5060"
+
+[voicemail]
+enabled = true
+dir = "vmdata"
+max_message_secs = 90
+smtp_host = "smtp.example.test"
+smtp_port = 2525
+smtp_username = "mailer"
+smtp_password = "secret"
+smtp_from = "vm@example.test"
+email_subject = "VM {mailbox}"
+email_body = "From {caller}"
+
+[[voicemail.mailbox]]
+id = "1000"
+name = "Alice"
+email = "alice@example.test"
+"#,
+        )
+        .expect("voicemail config parses");
+        assert!(config.voicemail.enabled);
+        assert_eq!(config.voicemail.dir, "vmdata");
+        assert_eq!(config.voicemail.max_message_secs, 90);
+        assert_eq!(config.voicemail.smtp_host, "smtp.example.test");
+        assert_eq!(config.voicemail.smtp_port, 2525);
+        assert_eq!(config.voicemail.smtp_username.as_deref(), Some("mailer"));
+        assert_eq!(config.voicemail.smtp_password.as_deref(), Some("secret"));
+        assert_eq!(config.voicemail.smtp_from, "vm@example.test");
+        assert_eq!(
+            config.voicemail.email_subject.as_deref(),
+            Some("VM {mailbox}")
+        );
+        assert_eq!(
+            config.voicemail.email_body.as_deref(),
+            Some("From {caller}")
+        );
+        assert_eq!(config.voicemail.mailboxes.len(), 1);
+        assert_eq!(config.voicemail.mailboxes[0].id, "1000");
+        assert_eq!(config.voicemail.mailboxes[0].name, "Alice");
+        assert_eq!(
+            config.voicemail.mailboxes[0].email.as_deref(),
+            Some("alice@example.test")
+        );
+    }
+
+    #[test]
     fn example_config_parses() {
         let text = include_str!("../../../config.toml.example");
         let config: Config = toml::from_str(text).expect("config.toml.example must parse");
@@ -962,6 +1089,17 @@ field_encryption_key = "field-secret"
         assert_eq!(config.dialplan.default_context, "default");
         assert!(config.dialplan.sound_dir.is_none());
         assert!(config.dialplan.recordings_dir.is_none());
+        assert!(!config.voicemail.enabled);
+        assert_eq!(config.voicemail.dir, "voicemail");
+        assert_eq!(config.voicemail.max_message_secs, 180);
+        assert_eq!(config.voicemail.smtp_host, "127.0.0.1");
+        assert_eq!(config.voicemail.smtp_port, 25);
+        assert!(config.voicemail.smtp_username.is_none());
+        assert!(config.voicemail.smtp_password.is_none());
+        assert_eq!(config.voicemail.smtp_from, "voicemail@localhost");
+        assert!(config.voicemail.email_subject.is_none());
+        assert!(config.voicemail.email_body.is_none());
+        assert!(config.voicemail.mailboxes.is_empty());
         assert!(config.router.url.is_none());
         assert_eq!(config.router.timeout_ms, 2_000);
         assert!(!config.ws.enabled);

@@ -257,6 +257,53 @@ activation and license rotation tooling are not implemented, the private key
 must be managed by the vendor, and trial state is a plain file so a determined
 operator can reset it locally.
 
+## Voicemail Pro (MWI, transcription, email)
+
+Enable `[voicemail] enabled = true` and declare owner mailboxes in
+`[[voicemail.mailbox]]` (`id`, `name`, optional `email`), then route calls with
+the dialplan application `Voicemail(mailbox)` (for example
+`exten => 100,1,Voicemail(1000)`). The server answers locally, plays the
+mailbox greeting WAV when one has been uploaded through the console API
+followed by a short beep, and records caller RTP audio into 8 kHz mono PCM
+capped by `max_message_secs` (default 180). Caller hangup finalizes and saves
+the message; DTMF `1` or `#` via SIP INFO saves and stops, `2` discards and
+re-records after a new beep, and `3` or `*` discards. Empty recordings are not
+saved.
+
+Storage lives under `dir` (default `voicemail`): `voicemail.json` is the mailbox
+and message index (written through a temp file and rename), greetings are in
+`greetings/<mailbox>.wav`, and recordings are in `<mailbox>/<message-id>.wav`.
+Keep this directory writable and include it in backups together with config and
+other storage.
+
+MWI follows RFC 3842 `message-summary`: clients `SUBSCRIBE` to the mailbox URI
+with `Event: message-summary` (out-of-dialog) and receive `200 OK` plus an
+immediate `NOTIFY` carrying `Content-Type: application/simple-message-summary`
+with `Messages-Waiting` and `Voice-Message: <new>/<saved> (0/0)`. Subsequent
+save/delete/record changes trigger NOTIFY to active subscribers; refreshing or
+unsubscribing (`Expires: 0`) updates or terminates the subscription and sends
+a `terminated` NOTIFY. Unsupported events get `489`, unknown mailboxes `404`,
+and OPTIONS advertises `SUBSCRIBE, NOTIFY`.
+
+When a message is saved, the server worker transcribes the WAV with the STT
+settings from `[ai]` (`stt_provider`, `stt_api_key`, `stt_endpoint`,
+`stt_model`, `language`; currently the local stub returns `Mock transcript`),
+stores the transcript on the message, and when `[storage] url` is configured
+writes a final `transcripts` row with `source = "voicemail"` and
+`source_path` pointing at the WAV. If the mailbox has an `email` address, a
+multipart email with the transcript and the WAV attachment is sent over SMTP
+(`smtp_host`, `smtp_port`, `smtp_from`, optional `smtp_username` /
+`smtp_password` using AUTH PLAIN); subject/body templates support `{mailbox}`,
+`{caller}`, `{received_at}`, `{duration_ms}`, `{transcript}` and
+`{message_id}` and are configured via `email_subject` / `email_body`.
+Successful delivery sets `email_sent` on the message.
+
+Limitations: SMTP is plain TCP only (no STARTTLS/SMTPS or server auth methods
+other than AUTH PLAIN), delivery is attempted once in-process without a durable
+retry queue, transcription runs per saved message after the call ends, DTMF is
+accepted only through SIP INFO (not RFC 4733 telephone-events or in-band
+tones), and MWI subscriptions are in-memory only (lost on restart).
+
 ## Observability
 
 - Logs: `[logging] format = "json"` emits structured JSON lines with `level`

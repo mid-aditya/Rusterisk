@@ -29,6 +29,7 @@ pbx-license = { path = "../pbx-license" }
 pbx-media = { path = "../pbx-media" }
 pbx-sip = { path = "../pbx-sip" }
 pbx-api = { path = "../pbx-api" }
+pbx-voicemail = { path = "../pbx-voicemail" }
 
 [dev-dependencies]
 hound = { workspace = true }

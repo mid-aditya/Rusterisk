@@ -41,6 +41,7 @@ mod logging;
 mod observability;
 mod storage_bus;
 mod transcribe;
+mod voicemail_worker;
 mod webhook_bus;
 mod ws_bus;
 
@@ -692,6 +693,24 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
             Ok(Arc::new(pbx_sip::ivr::IvrStore::open(path, sound_dir)?))
         })
         .transpose()?;
+    let voicemail: Option<Arc<pbx_voicemail::VoicemailStore>> = if config.voicemail.enabled {
+        let vm_store = Arc::new(pbx_voicemail::VoicemailStore::open(&config.voicemail.dir)?);
+        for mailbox in &config.voicemail.mailboxes {
+            let mut entry = pbx_voicemail::Mailbox::new(mailbox.id.clone(), mailbox.name.clone());
+            if let Some(email) = &mailbox.email {
+                entry = entry.with_email(email.clone());
+            }
+            vm_store.upsert_mailbox(entry)?;
+        }
+        info!(
+            dir = %config.voicemail.dir,
+            mailboxes = config.voicemail.mailboxes.len(),
+            "voicemail enabled"
+        );
+        Some(vm_store)
+    } else {
+        None
+    };
     let drain = DrainController::new();
     let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
         .with_accounts(accounts)
@@ -714,6 +733,11 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
     if let Some(ivr) = &ivr {
         handler_builder = handler_builder.with_ivr(ivr.clone());
+    }
+    if let Some(voicemail) = &voicemail {
+        handler_builder = handler_builder
+            .with_voicemail(voicemail.clone())
+            .with_voicemail_max_message_secs(config.voicemail.max_message_secs);
     }
     if let Some(acd) = build_acd(&config)? {
         handler_builder = handler_builder.with_acd(acd);
@@ -778,6 +802,41 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     handler_builder = handler_builder.with_outbound_tx(control_tx.clone());
     let handler = Arc::new(handler_builder);
 
+    if let Some(vm_store) = voicemail.clone() {
+        let mut template = pbx_voicemail::EmailTemplate::default();
+        if let Some(subject) = &config.voicemail.email_subject {
+            template.subject = subject.clone();
+        }
+        if let Some(body) = &config.voicemail.email_body {
+            template.body = body.clone();
+        }
+        let delivery = voicemail_worker::DeliveryConfig {
+            stt: pbx_voicemail::SttSettings {
+                provider: config.ai.stt_provider.clone(),
+                api_key: config.ai.stt_api_key.clone(),
+                endpoint: config.ai.stt_endpoint.clone(),
+                model: config.ai.stt_model.clone(),
+                language: config.ai.language.clone(),
+            },
+            smtp: pbx_voicemail::SmtpConfig {
+                host: config.voicemail.smtp_host.clone(),
+                port: config.voicemail.smtp_port,
+                username: config.voicemail.smtp_username.clone(),
+                password: config.voicemail.smtp_password.clone(),
+                from: config.voicemail.smtp_from.clone(),
+                timeout_secs: 10,
+            },
+            template,
+            acd_store: store.clone(),
+        };
+        voicemail_worker::spawn_worker(voicemail_worker::WorkerConfig {
+            store: vm_store,
+            handler: handler.clone(),
+            outbound: control_tx.clone(),
+            delivery,
+        });
+    }
+
     let _ws_handle = if config.ws.enabled {
         let auth = if config.ws.users.is_empty() {
             None
@@ -833,6 +892,9 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         ws = ws.with_license(license_manager.clone());
         if let Some(ivr) = &ivr {
             ws = ws.with_ivr(ivr.clone());
+        }
+        if let Some(voicemail) = &voicemail {
+            ws = ws.with_voicemail(voicemail.clone());
         }
         ws_bus::spawn_ws_event_pump(ws.event_sender(), registry.subscribe());
         info!(

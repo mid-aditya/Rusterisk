@@ -49,6 +49,17 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | PUT | `/api/v1/ivr` | `config:write` | Publish `{base_version, menu}` and return the updated history |
 | POST | `/api/v1/ivr/simulate` | `config:read` | Trace `{menu, digit}` without publishing, playing audio, or placing a call |
 | POST | `/api/v1/ivr/rollback` | `config:write` | Restore `{base_version, version}` as a new revision |
+| GET/POST | `/api/v1/voicemail/mailboxes` | `voicemail:read` / `voicemail:write` | List mailboxes / create `{id, name, email?}` |
+| GET | `/api/v1/voicemail/mailboxes/:mailbox` | `voicemail:read` | Mailbox metadata plus MWI summary |
+| GET/PUT/DELETE | `/api/v1/voicemail/mailboxes/:mailbox/greeting` | `voicemail:read` / `voicemail:write` | Download greeting WAV / upload `{wav_base64}` (8 kHz mono WAV) / clear greeting |
+| GET | `/api/v1/voicemail/mailboxes/:mailbox/mwi` | `voicemail:read` | MWI summary (`mailbox`, `new_messages`, `saved_messages`, `waiting`, `body`) |
+| GET | `/api/v1/voicemail/mailboxes/:mailbox/messages` | `voicemail:read` | List messages; `include_deleted=true` includes soft-deleted rows |
+| GET/DELETE | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id` | `voicemail:read` / `voicemail:write` | Message metadata / soft delete (`?permanent=true` removes metadata and WAV) |
+| GET | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id/recording` | `voicemail:read` | Download the message WAV |
+| POST | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id/play` | `voicemail:write` | Mark the message heard and return metadata plus MWI |
+| POST | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id/save` | `voicemail:write` | Mark the message saved and return metadata plus MWI |
+| POST | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id/forward` | `voicemail:write` | Copy the message to `{mailbox}` |
+| POST | `/api/v1/voicemail/mailboxes/:mailbox/messages/:id/reply` | `voicemail:write` | Create a linked reply from `{mailbox?, transcript?, wav_base64?}` |
 | GET/PUT | `/api/v1/config` | `config:read` / `config:write` | Placeholder |
 | GET/POST | `/api/v1/webhooks` | `webhooks:read` / `webhooks:write` | Placeholder |
 | GET | `/metrics` | `metrics:read` | Prometheus text exposition |
@@ -63,6 +74,15 @@ entrance only. Publish and rollback require the currently active revision ID as
 `base_version` (`null` for the first publish); if it has changed, the API returns
 `409` instead of overwriting someone else's work. IVR routes require configured
 console authentication and return `503` if no IVR store is configured.
+
+Voicemail routes are permission-gated with `voicemail:read` (viewer, agent,
+supervisor, admin) and `voicemail:write` (agent, supervisor, admin) and return
+`503` when `[voicemail] enabled = false`. Message ids are UUIDs; malformed ids
+return `400` and unknown mailboxes/messages `404`. Greetings and replies accept
+`wav_base64` containing an 8 kHz mono 16-bit WAV. `play` marks a message heard
+and `save` moves it out of the MWI "new" bucket, both returning the updated
+message plus the mailbox MWI summary; the MWI summary body matches the SIP
+`message-summary` NOTIFY body.
 
 ## WebSocket call control (`/ws`)
 

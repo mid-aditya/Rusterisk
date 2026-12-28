@@ -156,6 +156,29 @@ advertise_ip = "127.0.0.1"
 # same => n,Hangup()
 # exten => 500,1,Queue(support)
 
+[voicemail]
+# Voicemail Pro: dialplan `Voicemail(mailbox)` answers locally, plays the
+# mailbox greeting WAV followed by a beep, records caller audio, and saves on
+# DTMF 1/# (SIP INFO) or hangup. Saved messages trigger STT transcription
+# (reuses `[ai]` STT settings), transcript persistence when `[storage] url` is
+# set, SMTP email to the mailbox owner when `email` is configured, and RFC 3842
+# MWI `message-summary` NOTIFY to SUBSCRIBE watchers.
+# enabled = false
+# dir = "voicemail"
+# max_message_secs = 180
+# smtp_host = "127.0.0.1"
+# smtp_port = 25
+# smtp_username = ""
+# smtp_password = ""
+# smtp_from = "voicemail@localhost"
+# email_subject = "New voicemail for {mailbox} from {caller}"
+# email_body = "You have a new voicemail.\n\nMailbox: {mailbox}\nFrom: {caller}\nReceived: {received_at}\nDuration: {duration_ms} ms\n\nTranscript:\n{transcript}\n"
+#
+# [[voicemail.mailbox]]
+# id = "1000"
+# name = "Alice"
+# email = "alice@example.com"
+
 [router]
 # Optional HTTP routing webhook consulted for initial INVITEs before the dialplan.
 # POST JSON {"call_id","from","to","context"}; respond with an action object:

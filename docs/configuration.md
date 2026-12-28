@@ -230,8 +230,8 @@ or losing the key makes encrypted rows unreadable.
 | `ivr_state_path` | none | JSON history for the visual IVR menu. Its parent directory must exist and be writable by the server. |
 
 Supported applications: `Dial(SIP/...)`, `Answer`, `Playback`, `Background`,
-`Record`, `Queue`, `Hangup(cause)`, `Goto`, `GotoIf`, `ExecIf`, `Gosub`,
-`Return`, `Set`, `NoOp`, `Wait`. Patterns support `_X.`, `_NXXNXXXXXX`,
+`Record`, `Queue`, `Voicemail(mailbox)`, `Hangup(cause)`, `Goto`, `GotoIf`,
+`ExecIf`, `Gosub`, `Return`, `Set`, `NoOp`, `Wait`. Patterns support `_X.`, `_NXXNXXXXXX`,
 `_+1X.`, character sets and `.` wildcards.
 
 To manage an IVR menu, set `ivr_state_path` and `sound_dir`, enable the web console, and configure console authentication. Use the IVR editor to map an exact context and numeric extension to a greeting and optional keypad prompts. Put the WAV files in `sound_dir` before simulating or publishing. Use filenames such as `welcome.wav` and `hours.wav` (no paths, spaces or uppercase `.WAV`; 2 MiB per file).
@@ -239,6 +239,31 @@ To manage an IVR menu, set `ivr_state_path` and `sound_dir`, enable the web cons
 A published menu takes precedence over the file-based dialplan for its exact context and extension. Explicit routing webhook decisions still take precedence over the menu. Publishing or rolling back affects new calls only. The menu accepts SIP INFO DTMF; it does not accept RTP telephone-events or in-band tones, transfer calls, or open submenus. An unmapped key leaves playback unchanged.
 
 The server retains the latest 32 publishes and restores. A rollback creates a new revision and reloads the referenced WAV files. History tracks the menu definition, not copies of WAV files. Back up the history file and WAV files together, and do not share the history file between server processes.
+
+## `[voicemail]`
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Build `VoicemailStore`, enable `Voicemail(mailbox)` dialplan routing, MWI SUBSCRIBE/NOTIFY and console API |
+| `dir` | `voicemail` | Data directory for `voicemail.json`, greetings and message WAV files |
+| `max_message_secs` | `180` | Maximum recorded message length |
+| `smtp_host` | `127.0.0.1` | SMTP server for voicemail notification email |
+| `smtp_port` | `25` | SMTP server port |
+| `smtp_username` | none | Optional SMTP username (AUTH PLAIN when set) |
+| `smtp_password` | none | Optional SMTP password |
+| `smtp_from` | `voicemail@localhost` | Envelope/header sender address |
+| `email_subject` | built-in template | Optional subject template; placeholders `{mailbox}`, `{caller}`, `{received_at}`, `{duration_ms}`, `{transcript}`, `{message_id}` |
+| `email_body` | built-in template | Optional body template with the same placeholders |
+| `[[voicemail.mailbox]]` | — | Mailbox entries with `id`, `name`, optional `email`; synced into the store at startup (existing greetings are preserved) |
+
+Mailbox ids are 1-64 characters of `[A-Za-z0-9._-]` without `..` because they
+become directory names. `Voicemail(mailbox)` answers with a greeting WAV plus
+beep, records caller audio, and saves on DTMF `1`/`#` via SIP INFO or hangup
+(`2` re-records, `3`/`*` discards). Saved messages are transcribed with the
+`[ai]` STT settings, persisted to `transcripts` when `[storage] url` is set,
+emailed to the mailbox owner when `email` is present, and announced via RFC
+3842 `message-summary` NOTIFY. SMTP is plain TCP with optional AUTH PLAIN; see
+`docs/operations.md` for details and limitations.
 
 ## `[router]`
 

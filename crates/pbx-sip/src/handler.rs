@@ -46,6 +46,7 @@ use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
 use crate::trunk::{TrunkLimitError, TrunkLimits};
 
 mod control;
+mod voicemail;
 pub use control::{CallControlError, OriginateOutcome};
 
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
@@ -107,6 +108,9 @@ enum DialplanRoute {
     Local {
         playback: Vec<String>,
         record: Option<String>,
+    },
+    Voicemail {
+        mailbox: String,
     },
     Ai {
         greeting: Option<String>,
@@ -304,6 +308,12 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
     if !playback.is_empty() {
         return DialplanRoute::Local { playback, record };
     }
+    if let Some(mailbox) = flow.actions.iter().find_map(|action| match action {
+        DialplanAction::Voicemail { mailbox } => Some(mailbox.clone()),
+        _ => None,
+    }) {
+        return DialplanRoute::Voicemail { mailbox };
+    }
     if let Some(cause) = flow.actions.iter().find_map(|action| match action {
         DialplanAction::Hangup { cause } => Some(*cause),
         _ => None,
@@ -334,16 +344,6 @@ fn classify_flow(flow: &CallFlow) -> DialplanRoute {
         _ => None,
     }) {
         return DialplanRoute::Queue { queue, record };
-    }
-    if flow
-        .actions
-        .iter()
-        .any(|action| matches!(action, DialplanAction::Voicemail { .. }))
-    {
-        return DialplanRoute::Reject {
-            code: 503,
-            reason: "Service Unavailable".to_string(),
-        };
     }
     DialplanRoute::Reject {
         code: 404,
@@ -589,6 +589,11 @@ pub struct SipHandler {
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
     ivr: Option<Arc<IvrStore>>,
+    voicemail: Option<Arc<pbx_voicemail::VoicemailStore>>,
+    voicemail_sessions: DashMap<String, voicemail::VoicemailSession>,
+    mwi_subscriptions: DashMap<String, voicemail::MwiSubscription>,
+    voicemail_max_secs: u64,
+    notify_cseq: std::sync::atomic::AtomicU32,
     dialplan_options: DialplanOptions,
     acd: Option<Arc<AcEngine>>,
     webhook_router: Option<WebhookRouter>,
@@ -623,6 +628,11 @@ impl SipHandler {
             security: None,
             dialplan: None,
             ivr: None,
+            voicemail: None,
+            voicemail_sessions: DashMap::new(),
+            mwi_subscriptions: DashMap::new(),
+            voicemail_max_secs: 180,
+            notify_cseq: std::sync::atomic::AtomicU32::new(0),
             dialplan_options: DialplanOptions::default(),
             acd: None,
             webhook_router: None,
@@ -2007,6 +2017,7 @@ impl SipHandler {
             )
             .await;
         }
+        self.begin_voicemail_answer(call_id, &relay, audio_payload, &caller_leg.playback_handles);
         let mut resp = dialog_response(msg, 200, "OK", &caller_leg.dialog.local_tag);
         resp.set_header("Contact", &b2bua_contact(self.bind_addr));
         resp.set_header("Server", "Rusterisk/0.1");
@@ -2419,7 +2430,7 @@ impl SipHandler {
                 let mut resp = response_to(&msg, 200, "OK");
                 resp.set_header(
                     "Allow",
-                    "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER, INFO, UPDATE, PRACK, REFER",
+                    "INVITE, ACK, BYE, CANCEL, OPTIONS, REGISTER, INFO, UPDATE, PRACK, REFER, SUBSCRIBE, NOTIFY",
                 );
                 resp.set_header("Server", "Rusterisk/0.1");
                 vec![Outbound {
@@ -2441,6 +2452,7 @@ impl SipHandler {
             | Method::Info
             | Method::Update
             | Method::Prack => self.handle_in_dialog_request(&msg, peer),
+            Method::Subscribe => self.handle_subscribe(&msg, peer),
             _ => self.reject(&msg, peer, 501, "Not Implemented"),
         }
     }
@@ -2613,6 +2625,9 @@ impl SipHandler {
                 return self.handle_local_invite(
                     msg, peer, call_id, &target, playback, record, None, None,
                 );
+            }
+            Ok(DialplanRoute::Voicemail { mailbox }) => {
+                return self.route_voicemail_invite(msg, peer, call_id, &target, &mailbox);
             }
             Ok(DialplanRoute::Ai {
                 greeting,
@@ -3532,6 +3547,7 @@ impl SipHandler {
                         self.stop_leg_ai(&removed);
                     }
                 }
+                self.finish_voicemail_call(call_id);
                 self.trunk_routes.remove(call_id);
                 self.trunk_limits.release_call(call_id);
                 debug!(call_id = %call_id, new_state = ?CallState::Terminated, "dialog terminated by BYE");
@@ -3594,6 +3610,7 @@ impl SipHandler {
                             self.stop_leg_ai(&removed);
                         }
                     }
+                    self.finish_voicemail_call(call_id);
                     self.trunk_routes.remove(call_id);
                     self.trunk_limits.release_call(call_id);
                 }
@@ -3606,6 +3623,8 @@ impl SipHandler {
                     out.extend(self.handle_info(&source_leg, msg, peer, call_id, peer_leg));
                 } else if let Some(ivr) = &source_leg.local_ivr {
                     out.extend(self.handle_ivr_info(&source_leg, ivr, msg, peer));
+                } else if self.voicemail_sessions.contains_key(call_id) {
+                    out.extend(self.handle_voicemail_info(&source_leg, call_id, msg, peer));
                 }
             }
             Method::Update => {

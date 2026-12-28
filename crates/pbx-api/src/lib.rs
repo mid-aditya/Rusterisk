@@ -14,6 +14,7 @@ mod ivr;
 pub mod metrics;
 pub mod rest;
 pub mod telemetry;
+mod voicemail;
 pub mod webhook;
 pub mod ws;
 

@@ -19,6 +19,7 @@ pbx-core = { path = "../pbx-core" }
 pbx-license = { path = "../pbx-license" }
 pbx-dialplan = { path = "../pbx-dialplan" }
 pbx-media = { path = "../pbx-media" }
+pbx-voicemail = { path = "../pbx-voicemail" }
 uuid = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
