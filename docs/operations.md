@@ -257,6 +257,16 @@ activation and license rotation tooling are not implemented, the private key
 must be managed by the vendor, and trial state is a plain file so a determined
 operator can reset it locally.
 
+## L2 acceptance checklist
+
+Use a disposable PBX instance and a test extension. Do not change production DHCP or reset a deployed phone for this check.
+
+1. **Trial to licensed.** Leave `[license] token` and `file` unset for the trial. Start the PBX, check `status = trial` through `GET /api/v1/license` as a console administrator, and restart to confirm the trial expiry does not move. A configured but missing token file prevents startup. Install a signed token with `pbx-server license activate --config config.toml --file incoming.license --out license.token`, then set `[license] file = "license.token"` and restart. Expect `status = licensed` and the expected license ID.
+2. **IVR editor.** Configure `[dialplan] ivr_state_path` and `sound_dir` as described in [Configuration](configuration.md#dialplan). Sign in, create an IVR menu on the test extension, and simulate a configured key before publishing. Check that simulation leaves the active revision unchanged. Publish, make and publish a second change, then restore the first revision. Check that rollback adds a new active revision with the original menu. For a call-path check, dial the test extension from a client that sends DTMF via SIP INFO and verify the greeting and key prompt.
+3. **IP phone at boot.** Follow the [provisioning configuration](configuration.md#provisioning) for one supported model and firmware on a lab network. Set the HTTPS provisioning URL (or supply it via the lab network's vendor-supported discovery mechanism) and enroll the device-specific HTTP Basic credential separately. Do not enter the SIP account manually. Reboot and verify that the phone fetches its assigned profile (`200` in proxy logs, without logging credentials or the body), imports the SIP line, and registers the expected AOR (`REGISTER` gets `200 OK` after the Digest challenge). Record the model, firmware, and how the phone obtained the provisioning URL. A repeat fetch after reboot is useful, but start with an unconfigured SIP line to prove the profile was applied.
+
+Rusterisk serves profiles; it does not run a DHCP discovery service. A profile download or a simulated SIP registration alone does not prove that a physical phone discovered and applied the profile at boot.
+
 ## Voicemail Pro (MWI, transcription, email)
 
 Enable `[voicemail] enabled = true` and declare owner mailboxes in

@@ -483,7 +483,11 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - `[tenancy]` menyimpan tenant dan keanggotaan di SQLite. Platform subject di-allowlist eksplisit dan tetap tunduk pada RBAC console. Tenant admin bisa mengganti nama tenant sendiri; viewer hanya membaca; pengelolaan anggota dipegang platform. Akun tenant tidak bisa mengakses REST global, WebSocket call control, atau WebRTC. Isolasi resource PBX tetap R-1001.
   - Validasi MSVC: `tenant_rbac` (2 tes), `console_rbac` (4 tes), dan `cargo check --offline -p pbx-server` lulus. Smoke Chrome desktop/mobile memakai API stub: daftar, create, rename, set/revoke member, retry, dan logout. Belum diuji end-to-end di deployment PBX nyata.
 
-Gerbang L2: trial teraktivasi lisensi, IVR editor jalan, IP phone ter-provision otomatis.
+### Gerbang L2 (belum ditutup)
+
+- [x] **Trial dan aktivasi lisensi:** binary MSVC baru menulis state trial 14 hari saat startup; restart mempertahankan tanggal kedaluwarsa. Token uji dipasang lewat CLI; setelah restart API melaporkan `licensed`, edisi `pro`.
+- [x] **IVR editor:** Chrome memakai console dan API PBX nyata. Simulasi draf tidak memublikasikan perubahan; publish dua revisi dan rollback berhasil, menghasilkan revisi aktif ketiga. Audio/DTMF melalui panggilan fisik tidak diuji pada smoke ini.
+- [ ] **Auto-provision IP phone saat boot:** server lokal mengembalikan empat profil vendor dengan autentikasi yang benar; token salah dan lintas MAC ditolak. Klien simulasi Yealink memakai kredensial dari profil dan menerima SIP `200 OK` setelah Digest. Perangkat fisik, HTTPS reverse proxy, dan discovery DHCP belum diuji. Ikuti [checklist operasional](../docs/operations.md#l2-acceptance-checklist) untuk menutup gerbang.
 
 ## Epic 10 — Wholesale (L3)
 
