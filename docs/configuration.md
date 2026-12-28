@@ -282,16 +282,40 @@ the dialplan.
 |---|---|---|
 | `enabled` | `false` | Serve the embedded console and `/ws` control on `bind_addr` |
 | `bind_addr` | `0.0.0.0:8081` | Console/WebSocket listener |
-| `jwt_secret` | none | Required when `[[ws.user]]` entries exist |
+| `jwt_secret` | none | Required with console authentication. Use at least 32 random bytes with OIDC or SAML |
 | `jwt_expiry_secs` | `3600` | JWT lifetime |
 | `audit_log_path` | none | Append-only JSON Lines file for console audit events |
 | `[[ws.user]]` | — | `username`, `password`, `name`, `role` (`admin`, `supervisor`, `agent`, `viewer`) |
+| `[ws.ldap]` | none | Direct LDAP authentication. Set `url` to `ldaps://host[:port]` |
+| `[[ws.ldap.user]]` | — | Explicit `username`, `bind_dn`, `role`, and optional `name` |
+| `[ws.mfa]` | none | Optional TOTP. Set `state_path` to a private, persistent SQLite file |
+| `[[ws.mfa.user]]` | — | Existing local or LDAP `username`, and `secret_env` naming its Base32 seed environment variable |
+| `[ws.oidc]` | none | Direct OIDC: `issuer`, `client_id`, `client_secret_env`, `redirect_uri`, optional `required_acr` |
+| `[[ws.oidc.user]]` | — | Exact provider `subject`, display `name`, and console `role` |
+| `[ws.saml]` | none | Direct SAML: `entity_id`, HTTPS `acs_url`, `idp_metadata_path`, `replay_path`, optional `required_authn_context` |
+| `[[ws.saml.user]]` | — | Exact persistent `name_id`, display `name`, and console `role` |
 
 The audit log records login outcomes, access denials for known console routes, and the HTTP status of requests to known REST routes that use `POST`, `PUT`, `PATCH`, or `DELETE`. Records include a UTC timestamp, action, HTTP method, route category, status, and the authenticated subject when known. Failed login attempts do not record the submitted username. Headers, query strings, and request bodies are not recorded. WebSocket commands are not covered.
 
 Use a log path in a private directory, one file per server process. The server refuses to start the enabled console if it cannot open the configured file. Once running, it warns on write errors without changing API outcomes. Monitor disk usage and rotate the file with the service stopped; the server does not rotate files itself. The file is not tamper-evident and records are not individually synced to disk.
 
-With no `[[ws.user]]` entries the console/API runs without authentication.
+The console/API runs without authentication only when local accounts, LDAP, OIDC, and SAML are all unconfigured.
+
+For LDAP, add an entry for each account you want to grant console access. The `username` is the exact console login, `bind_dn` is the account DN (or UPN for Active Directory), and `role` is one of `admin`, `supervisor`, `agent`, or `viewer`. Console usernames must not be duplicated between LDAP and local accounts. Rusterisk verifies the password with a direct bind to the configured server; it does not search the directory, follow referrals, or derive permissions from groups. If the bind fails, Rusterisk does not try a local password for that account. The existing console JWT lifetime applies after a successful bind.
+
+Install the issuing CA in the server's OS trust store and use the LDAP server's certificate hostname. There is no plaintext LDAP or TLS verification override. Serve the console over HTTPS using a trusted TLS terminator; LDAPS protects the connection from Rusterisk to LDAP, not the connection from the browser to Rusterisk.
+
+For each MFA account, provision a different random Base32 seed of at least 20 decoded bytes through the service environment. Enroll the same seed in an authenticator using TOTP with SHA-1, six digits, and a 30-second period. Use a synchronized server clock: Rusterisk accepts only the current time step. The console accepts a code with the password and does not offer email codes, self-enrollment, or recovery codes.
+
+Five well-formed code attempts are allowed per account per minute after password verification. The SQLite file stores only counters and the last accepted step, not seeds or codes. Keep it across restarts; do not delete or share it across cluster nodes. Replay protection is local to each database, so alternate console nodes with separate databases are not supported for strict replay prevention. API keys and sessions already issued are not retroactively subject to MFA. Rotate the console JWT signing secret if enabling MFA must invalidate previously issued tokens.
+
+For OIDC, register a confidential web client with your provider. Use Authorization Code with S256 PKCE, client-secret HTTP Basic authentication, RS256 ID tokens, and query-mode callbacks. Register the exact HTTPS callback `https://<console-host>/api/v1/auth/oidc/callback`. Configure the HTTPS issuer URL, not the discovery document URL, and put the client secret in the service environment. The console fetches discovery and signing keys at startup; restart after provider signing-key rotation. The reverse proxy should not log callback query strings.
+
+Map each allowed account by its exact immutable `sub` claim; email and provider groups do not grant access. OIDC accounts use an `oidc:` subject prefix and do not use the local TOTP configuration. To require provider MFA, set `required_acr` to an exact assurance value that the provider documents and enforces for MFA. Rusterisk requests and checks that value; without it, Rusterisk does not require MFA for OIDC. The browser must reach the same console instance throughout the handshake and one-time session exchange. Console sign-out does not sign out the identity provider.
+
+For direct SAML, obtain a single-IdP metadata XML file from a trusted administrator and place it in `idp_metadata_path`. Register the SP `entity_id` and exact HTTPS ACS URL (path `/api/v1/auth/saml/acs`) at your IdP, or import the SP descriptor served at `/api/v1/auth/saml/metadata`. Configure the IdP to accept an unsigned HTTP-Redirect AuthnRequest that originates in the console, and return a signed Response containing a signed, unencrypted bearer Assertion over HTTP-POST. SAML verifies those signatures against the configured IdP signing certificates and checks issuer, destination, audience, timestamps, and request correlation. Unsolicited IdP-initiated sign-in and SAML Single Logout are not supported.
+
+Configure a persistent NameID and map it explicitly in `[[ws.saml.user]]`; provider attributes do not grant roles. Accounts use the reserved `saml:` subject prefix. Optional `required_authn_context` is an exact class value the provider must enforce (for example, an IdP-specific MFA policy); local TOTP does not apply to SAML accounts. Use a private directory for the persistent SQLite `replay_path`. The console instance that starts the SAML request must also receive the callback and session exchange. Reload the server after updating IdP metadata or rotating signing certificates, and do not log SAML form bodies at the reverse proxy.
 
 ## `[webhook]` and `[[webhook.endpoint]]`
 

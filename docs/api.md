@@ -5,7 +5,7 @@ the embedded console, REST endpoints, WebRTC signaling and `/ws` call control.
 
 ## Authentication and RBAC
 
-`POST /api/v1/auth/login` with `{"username":"admin","password":"..."}` returns:
+`POST /api/v1/auth/login` with `{"username":"admin","password":"..."}` returns the session below. Accounts configured for MFA must also send `"code"` as a six-digit string. Failed password and MFA checks return the same `401` response.
 
 ```json
 {
@@ -38,6 +38,15 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | POST | `/api/v1/admin/drain` | `config:write` | Start graceful drain: reject new INVITEs/originates (503), keep active calls, exit when drained. `503` when drain control is not wired |
 | POST | `/api/v1/auth/login` | public | JWT login |
 | GET | `/api/v1/auth/me` | authenticated | Current claims |
+| GET | `/api/v1/auth/oidc` | public | Reports whether direct OIDC is enabled |
+| GET | `/api/v1/auth/oidc/start` | public | Starts the browser authorization redirect |
+| GET | `/api/v1/auth/oidc/callback` | public | Validates the provider response and redirects to the console |
+| POST | `/api/v1/auth/oidc/session` | configured console origin + one-time cookie | Exchanges the browser receipt for the normal console JWT |
+| GET | `/api/v1/auth/saml` | public | Reports whether direct SAML is enabled |
+| GET | `/api/v1/auth/saml/metadata` | public | SP metadata XML for IdP registration |
+| GET | `/api/v1/auth/saml/start` | public | Starts the browser SAML AuthnRequest redirect |
+| POST | `/api/v1/auth/saml/acs` | correlated browser session + signed IdP response | Accepts the IdP's form POST and redirects back to the console |
+| POST | `/api/v1/auth/saml/session` | configured console origin + one-time cookie | Exchanges the browser receipt for the normal console JWT |
 | GET | `/api/v1/calls` | `calls:read` | Placeholder list |
 | POST | `/api/v1/calls` | `calls:write` | Forwards JSON to `CallController` (defaults to `originate`) |
 | GET | `/api/v1/queues` | `queues:read` | Placeholder list |

@@ -196,8 +196,8 @@ advertise_ip = "127.0.0.1"
 # enabled = false
 # bind_addr = "0.0.0.0:8081"
 # RBAC: configure users and a JWT secret to require login + permissions
-# (roles: admin, supervisor, agent, viewer). With no [[ws.user]] entries the
-# server runs without authentication.
+# (roles: admin, supervisor, agent, viewer). Without [[ws.user]], [ws.ldap],
+# [ws.oidc], or [ws.saml], the server runs without authentication.
 # jwt_secret = "change-me"
 # jwt_expiry_secs = 3600
 # Optional JSON Lines audit log. Use a private directory writable by the server.
@@ -208,6 +208,46 @@ advertise_ip = "127.0.0.1"
 # password = "change-me"
 # name = "Administrator"
 # role = "admin" # admin | supervisor | agent | viewer
+#
+# [ws.ldap]
+# url = "ldaps://directory.example.org:636"
+#
+# [[ws.ldap.user]]
+# username = "directory-operator"
+# bind_dn = "uid=directory-operator,ou=people,dc=example,dc=org"
+# name = "Directory operator"
+# role = "supervisor"
+#
+# [ws.mfa]
+# state_path = "console-mfa.sqlite"
+#
+# [[ws.mfa.user]]
+# username = "admin"
+# secret_env = "RUSTERISK_MFA_ADMIN_SECRET"
+#
+# [ws.oidc]
+# issuer = "https://identity.example.org/realms/company"
+# client_id = "rusterisk-console"
+# client_secret_env = "RUSTERISK_OIDC_CLIENT_SECRET"
+# redirect_uri = "https://pbx.example.org/api/v1/auth/oidc/callback"
+# required_acr = "urn:example:mfa" # Optional, use a value defined by your provider
+#
+# [[ws.oidc.user]]
+# subject = "immutable-provider-subject"
+# name = "Console operator"
+# role = "supervisor"
+#
+# [ws.saml]
+# entity_id = "https://pbx.example.org/api/v1/auth/saml/metadata"
+# acs_url = "https://pbx.example.org/api/v1/auth/saml/acs"
+# idp_metadata_path = "idp-metadata.xml"
+# replay_path = "console-saml-replay.sqlite"
+# required_authn_context = "urn:example:mfa" # Optional, value defined by your provider
+#
+# [[ws.saml.user]]
+# name_id = "persistent-provider-name-id"
+# name = "Console operator"
+# role = "supervisor"
 
 [webhook]
 # Optional outbound webhooks for core call events and CDR push. Deliveries are

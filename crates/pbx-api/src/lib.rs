@@ -10,10 +10,15 @@ mod audit;
 pub mod auth;
 mod console;
 pub mod control;
+mod federation;
 pub mod grpc;
 mod ivr;
+mod ldap;
 pub mod metrics;
+mod mfa;
+mod oidc;
 pub mod rest;
+mod saml;
 pub mod telemetry;
 mod voicemail;
 pub mod webhook;
@@ -23,8 +28,12 @@ pub use audit::AuditLog;
 pub use auth::{ApiKeyConfig, AuthConfig, AuthError, AuthManager, Claims, Role, UserConfig};
 pub use control::{CallController, ControlError, ControlResponse};
 pub use grpc::{GrpcConfig, GrpcServer};
+pub use ldap::{LdapAuthConfig, LdapConfigError, LdapUserConfig};
 pub use metrics::{MetricsConfig, MetricsExporter};
+pub use mfa::{MfaConfig, MfaConfigError, MfaUserConfig};
+pub use oidc::{Oidc, OidcConfig, OidcConfigError, OidcUserConfig};
 pub use rest::{RestApi, RestConfig};
+pub use saml::{Saml, SamlConfig, SamlConfigError, SamlUserConfig};
 pub use telemetry::Telemetry;
 pub use webhook::{
     sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,

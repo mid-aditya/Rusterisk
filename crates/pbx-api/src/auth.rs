@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
+use crate::ldap::{LdapAuth, LdapAuthConfig, LdapConfigError};
+use crate::mfa::{Mfa, MfaConfig, MfaConfigError};
+
 const WILDCARD_PERMISSION: &str = "*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -160,6 +163,8 @@ pub struct AuthManager {
     decoding_key: DecodingKey,
     api_keys: Arc<RwLock<HashMap<String, ApiKeyConfig>>>,
     users: Arc<RwLock<HashMap<String, UserConfig>>>,
+    ldap: Option<LdapAuth>,
+    mfa: Option<Mfa>,
 }
 
 impl AuthManager {
@@ -175,7 +180,30 @@ impl AuthManager {
             decoding_key,
             api_keys,
             users,
+            ldap: None,
+            mfa: None,
         }
+    }
+
+    pub fn with_ldap(mut self, config: LdapAuthConfig) -> Result<Self, LdapConfigError> {
+        self.ldap = Some(LdapAuth::new(config, |username| {
+            self.config.users.contains_key(username)
+        })?);
+        Ok(self)
+    }
+
+    pub async fn with_mfa(mut self, config: MfaConfig) -> Result<Self, MfaConfigError> {
+        self.mfa = Some(
+            Mfa::open(config, |username| {
+                self.config.users.contains_key(username)
+                    || self
+                        .ldap
+                        .as_ref()
+                        .is_some_and(|ldap| ldap.user(username).is_some())
+            })
+            .await?,
+        );
+        Ok(self)
     }
 
     fn unix_now() -> u64 {
@@ -240,6 +268,27 @@ impl AuthManager {
         username: &str,
         password: &str,
     ) -> Result<(String, Claims), AuthError> {
+        self.login_with_code(username, password, None).await
+    }
+
+    pub async fn login_with_code(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<(String, Claims), AuthError> {
+        if let Some((ldap, user)) = self
+            .ldap
+            .as_ref()
+            .and_then(|ldap| ldap.user(username).map(|user| (ldap, user)))
+        {
+            if !ldap.verify(user, password).await {
+                return Err(AuthError::InvalidCredentials);
+            }
+            return self
+                .issue_login(&user.username, &user.name, user.role, code)
+                .await;
+        }
         let user = {
             let users = self.users.read().await;
             users.get(username).cloned()
@@ -248,12 +297,28 @@ impl AuthManager {
         if !constant_time_eq(user.password.as_bytes(), password.as_bytes()) {
             return Err(AuthError::InvalidCredentials);
         }
-        let claims = self.build_claims(
-            &user.username,
-            &user.name,
-            user.role.permissions(),
-            Some(user.role),
-        );
+        self.issue_login(&user.username, &user.name, user.role, code)
+            .await
+    }
+
+    async fn issue_login(
+        &self,
+        username: &str,
+        name: &str,
+        role: Role,
+        code: Option<&str>,
+    ) -> Result<(String, Claims), AuthError> {
+        if let Some(mfa) = &self.mfa {
+            match mfa.verify(username, code, Self::unix_now()).await {
+                Ok(true) => {}
+                Ok(false) => return Err(AuthError::InvalidCredentials),
+                Err(_) => {
+                    tracing::warn!("console MFA state unavailable");
+                    return Err(AuthError::InvalidCredentials);
+                }
+            }
+        }
+        let claims = self.build_claims(username, name, role.permissions(), Some(role));
         let token = self
             .encode_claims(&claims)
             .map_err(|error| AuthError::Token(error.to_string()))?;
@@ -418,6 +483,36 @@ mod tests {
             auth.login("missing", "s3cret").await,
             Err(AuthError::InvalidCredentials)
         ));
+    }
+
+    #[tokio::test]
+    async fn ldap_account_does_not_fall_back_to_local_password() {
+        let auth = manager_with_users()
+            .with_ldap(LdapAuthConfig {
+                url: "ldaps://directory.example.org:636".into(),
+                users: vec![crate::LdapUserConfig {
+                    username: "ldap-user".into(),
+                    bind_dn: "uid=ldap-user,dc=example,dc=org".into(),
+                    name: String::new(),
+                    role: Role::Viewer,
+                }],
+            })
+            .unwrap();
+        auth.add_user(UserConfig {
+            username: "ldap-user".into(),
+            password: String::new(),
+            name: "Local shadow account".into(),
+            role: Role::Admin,
+        })
+        .await;
+        assert!(matches!(
+            auth.login("ldap-user", "").await,
+            Err(AuthError::InvalidCredentials)
+        ));
+        assert_eq!(
+            auth.login("alice", "s3cret").await.unwrap().1.role,
+            Some(Role::Agent)
+        );
     }
 
     #[tokio::test]

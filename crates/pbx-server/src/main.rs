@@ -838,12 +838,27 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     }
 
     let _ws_handle = if config.ws.enabled {
-        let auth = if config.ws.users.is_empty() {
+        let federation = config.ws.oidc.is_some() || config.ws.saml.is_some();
+        let auth = if config.ws.users.is_empty() && config.ws.ldap.is_none() && !federation {
+            if config.ws.mfa.is_some() {
+                return Err(anyhow::anyhow!(
+                    "ws.mfa requires configured local or LDAP console accounts"
+                )
+                .into());
+            }
             None
         } else {
             let secret = config.ws.jwt_secret.clone().ok_or_else(|| {
-                anyhow::anyhow!("ws.jwt_secret is required when [[ws.user]] is configured")
+                anyhow::anyhow!(
+                    "ws.jwt_secret is required when console authentication is configured"
+                )
             })?;
+            if federation && secret.len() < 32 {
+                return Err(anyhow::anyhow!(
+                    "ws.jwt_secret must be at least 32 bytes when OIDC or SAML is enabled"
+                )
+                .into());
+            }
             let mut auth_config = AuthConfig::default();
             auth_config.jwt_secret = secret;
             auth_config.jwt_expiry_secs = config.ws.jwt_expiry_secs;
@@ -865,8 +880,19 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                     },
                 );
             }
-            info!(users = config.ws.users.len(), "console RBAC enabled");
-            Some(Arc::new(AuthManager::new(auth_config)))
+            let mut auth = AuthManager::new(auth_config);
+            if let Some(ldap) = &config.ws.ldap {
+                auth = auth.with_ldap(ldap.clone())?;
+            }
+            if let Some(mfa) = &config.ws.mfa {
+                auth = auth.with_mfa(mfa.clone()).await?;
+            }
+            info!(
+                users = config.ws.users.len(),
+                ldap = config.ws.ldap.is_some(),
+                "console RBAC enabled"
+            );
+            Some(Arc::new(auth))
         };
         let controller = Arc::new(CallController::new(handler.clone(), control_tx.clone()));
         let mut ws = WsServer::with_controller(
@@ -878,6 +904,30 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         );
         if let Some(auth) = auth {
             ws = ws.with_auth(auth);
+        }
+        if federation {
+            let reserved = |username: &str| {
+                (config.ws.oidc.is_some() && username.starts_with("oidc:"))
+                    || (config.ws.saml.is_some() && username.starts_with("saml:"))
+            };
+            if config.ws.users.iter().any(|user| reserved(&user.username))
+                || config
+                    .ws
+                    .ldap
+                    .as_ref()
+                    .is_some_and(|ldap| ldap.users.iter().any(|user| reserved(&user.username)))
+            {
+                return Err(anyhow::anyhow!(
+                    "local and LDAP accounts cannot use a configured SSO provider's reserved subject prefix"
+                )
+                .into());
+            }
+        }
+        if let Some(oidc) = &config.ws.oidc {
+            ws = ws.with_oidc(Arc::new(pbx_api::Oidc::discover(oidc.clone()).await?));
+        }
+        if let Some(saml) = &config.ws.saml {
+            ws = ws.with_saml(Arc::new(pbx_api::Saml::open(saml.clone()).await?));
         }
         if let Some(path) = &config.ws.audit_log_path {
             let audit = pbx_api::AuditLog::open(path).map_err(|error| {

@@ -30,6 +30,11 @@
   .session { display: flex; align-items: center; gap: 12px; color: var(--muted); }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
   .login { max-width: 360px; margin: 48px auto; }
+  #login-code { min-height: 44px; }
+  .federated-login:not([hidden]) { display: flex; align-items: center; min-height: 44px; margin-top: 8px; color: var(--text); cursor: pointer; }
+  .federated-login:hover { color: var(--accent); }
+  .federated-login:active { text-decoration-thickness: 2px; }
+  .federated-login:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   h1 { font-size: 20px; margin: 0 0 16px; }
   h2 { font-size: 15px; margin: 0 0 8px; }
   .hint { color: var(--muted); margin: 0 0 14px; font-size: 13px; }
@@ -152,9 +157,14 @@
       <label>Password
         <input id="password" type="password" autocomplete="current-password" required>
       </label>
+      <label>Authenticator code (if enabled)
+        <input id="login-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+      </label>
       <button type="submit">Sign in</button>
       <p id="login-error" class="error" role="alert"></p>
     </form>
+    <a id="login-oidc" class="federated-login" href="/api/v1/auth/oidc/start" hidden>Sign in with OIDC</a>
+    <a id="login-saml" class="federated-login" href="/api/v1/auth/saml/start" hidden>Sign in with SAML</a>
   </section>
 
   <div id="workspace" hidden>
@@ -648,21 +658,57 @@
     $("login-error").textContent = "";
     const res = await api("/api/v1/auth/login", {
       method: "POST",
-      body: JSON.stringify({ username: $("username").value, password: $("password").value })
+      body: JSON.stringify({ username: $("username").value, password: $("password").value, code: $("login-code").value || null })
     });
     if (!res.ok) {
       $("login-error").textContent = (res.data && res.data.error) || ("Sign-in failed (" + res.status + ")");
       return;
     }
-    state.token = res.data.token;
-    state.user = res.data.user;
-    $("who").textContent = res.data.user.name + " (" + res.data.user.role + ")";
+    completeSignIn(res.data);
+  });
+
+  function completeSignIn(data) {
+    $("login-code").value = "";
+    state.token = data.token;
+    state.user = data.user;
+    $("who").textContent = data.user.name + " (" + data.user.role + ")";
     show("session", true);
     show("login", false);
     show("workspace", true);
     ivr.reset();
-    appendLog("api-log", "Signed in", res.data.user);
-  });
+    appendLog("api-log", "Signed in", data.user);
+  }
+
+  async function initIdentitySignIn() {
+    const params = new URLSearchParams(location.search);
+    const provider = params.has("saml") ? "saml" : "oidc";
+    const outcome = params.get(provider);
+    if (outcome) history.replaceState(null, "", location.pathname + location.hash);
+    try {
+      if (outcome === "ok") {
+        $("login-error").textContent = "Completing identity-provider sign-in…";
+        const session = await api("/api/v1/auth/" + provider + "/session", { method: "POST" });
+        if (session.ok) {
+          $("login-error").textContent = "";
+          completeSignIn(session.data);
+        } else {
+          $("login-error").textContent = "Identity-provider sign-in expired. Start again.";
+        }
+      } else if (outcome === "failed") {
+        $("login-error").textContent = "Identity-provider sign-in failed. Start again or contact your administrator.";
+      }
+      await Promise.all(["oidc", "saml"].map(async (method) => {
+        const config = await api("/api/v1/auth/" + method);
+        show("login-" + method, config.ok && config.data?.enabled === true);
+      }));
+    } catch (_) {
+      if (outcome === "ok" && !state.token) {
+        $("login-error").textContent = "Could not complete identity-provider sign-in. Start again.";
+      }
+    }
+  }
+
+  void initIdentitySignIn();
 
   $("logout").addEventListener("click", () => {
     stopPhone();

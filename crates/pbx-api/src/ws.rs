@@ -22,6 +22,8 @@ use crate::audit::AuditLog;
 use crate::auth::AuthManager;
 use crate::control::{CallController, ControlResponse};
 use crate::metrics::MetricsExporter;
+use crate::oidc::Oidc;
+use crate::saml::Saml;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WsConfig {
@@ -76,6 +78,8 @@ pub(crate) struct WsState {
     pub(crate) controller: Option<Arc<CallController>>,
     pub(crate) auth: Option<Arc<AuthManager>>,
     pub(crate) audit: Option<Arc<AuditLog>>,
+    pub(crate) oidc: Option<Arc<Oidc>>,
+    pub(crate) saml: Option<Arc<Saml>>,
     pub(crate) webrtc: Option<Arc<WebRtcSfu>>,
     pub(crate) metrics: Option<Arc<MetricsExporter>>,
     pub(crate) store: Option<Arc<Store>>,
@@ -100,6 +104,8 @@ impl WsServer {
                 controller: None,
                 auth: None,
                 audit: None,
+                oidc: None,
+                saml: None,
                 webrtc: None,
                 metrics: None,
                 store: None,
@@ -125,6 +131,16 @@ impl WsServer {
 
     pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self {
         self.state.audit = Some(audit);
+        self
+    }
+
+    pub fn with_oidc(mut self, oidc: Arc<Oidc>) -> Self {
+        self.state.oidc = Some(oidc);
+        self
+    }
+
+    pub fn with_saml(mut self, saml: Arc<Saml>) -> Self {
+        self.state.saml = Some(saml);
         self
     }
 

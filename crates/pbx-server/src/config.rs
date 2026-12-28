@@ -600,6 +600,14 @@ pub struct WsConfig {
     pub jwt_expiry_secs: u64,
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ldap: Option<pbx_api::LdapAuthConfig>,
+    #[serde(default)]
+    pub mfa: Option<pbx_api::MfaConfig>,
+    #[serde(default)]
+    pub oidc: Option<pbx_api::OidcConfig>,
+    #[serde(default)]
+    pub saml: Option<pbx_api::SamlConfig>,
     #[serde(default, rename = "user")]
     pub users: Vec<WsUserConfig>,
 }
@@ -634,6 +642,10 @@ impl Default for WsConfig {
             jwt_secret: None,
             jwt_expiry_secs: default_ws_jwt_expiry_secs(),
             audit_log_path: None,
+            ldap: None,
+            mfa: None,
+            oidc: None,
+            saml: None,
             users: Vec::new(),
         }
     }
@@ -1453,6 +1465,34 @@ email = "alice@example.test"
         assert_eq!(config.ws.users[0].name, "Administrator");
         assert_eq!(config.ws.users[1].username, "viewer");
         assert_eq!(config.ws.users[1].role, "viewer");
+    }
+
+    #[test]
+    fn ws_ldap_config_parses_without_local_users() {
+        let text = r#"
+            [sip]
+            bind = "0.0.0.0:5060"
+
+            [ws]
+            enabled = true
+            jwt_secret = "test-only"
+
+            [ws.ldap]
+            url = "ldaps://directory.example.org:636"
+
+            [[ws.ldap.user]]
+            username = "ops"
+            bind_dn = "uid=ops,dc=example,dc=org"
+            role = "supervisor"
+        "#;
+        let config: Config = toml::from_str(text).expect("LDAP-only console config parses");
+        assert!(config.ws.users.is_empty());
+        let ldap = config.ws.ldap.expect("LDAP section");
+        assert_eq!(ldap.url, "ldaps://directory.example.org:636");
+        assert_eq!(ldap.users[0].role, pbx_api::Role::Supervisor);
+        assert!(pbx_api::AuthManager::new(pbx_api::AuthConfig::default())
+            .with_ldap(ldap)
+            .is_ok());
     }
 
     #[test]

@@ -23,6 +23,10 @@ pbx-ai-bridge = { path = "../pbx-ai-bridge" }
 pbx-voicemail = { path = "../pbx-voicemail" }
 base64 = { workspace = true }
 jsonwebtoken = { workspace = true }
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-native"] }
+totp-rs = { version = "5.7.2", default-features = false, features = ["zeroize"] }
+openidconnect = { version = "4.0.1", features = ["timing-resistant-secret-traits"] }
+samael = { version = "=0.1.0", default-features = false, features = ["sp"] }
 reqwest = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }

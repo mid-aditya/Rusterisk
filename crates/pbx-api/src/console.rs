@@ -23,6 +23,8 @@ pub(crate) fn app(state: WsState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/v1/auth/login", post(login))
+        .merge(crate::oidc::routes())
+        .merge(crate::saml::routes())
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/webrtc/offer", post(webrtc_offer))
         .route("/api/v1/webrtc/:peer_id", delete(webrtc_close))
@@ -106,10 +108,12 @@ async fn drain_now(State(state): State<WsState>) -> Response {
 }
 
 fn is_public(path: &str) -> bool {
-    matches!(
-        path,
-        "/" | "/health" | "/ready" | "/favicon.ico" | "/api/v1/auth/login"
-    )
+    crate::oidc::public_route(path).is_some()
+        || crate::saml::public_route(path).is_some()
+        || matches!(
+            path,
+            "/" | "/health" | "/ready" | "/favicon.ico" | "/api/v1/auth/login"
+        )
 }
 
 fn auth_header(headers: &HeaderMap) -> Option<String> {
@@ -223,6 +227,10 @@ fn claims_json(claims: &Claims) -> Value {
 }
 
 fn metric_path(path: &str) -> &'static str {
+    if let Some(path) = crate::oidc::public_route(path).or_else(|| crate::saml::public_route(path))
+    {
+        return path;
+    }
     match path {
         "/" => "/",
         "/health" => "/health",
@@ -386,10 +394,11 @@ async fn authorize_request(
     response
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct LoginRequest {
     username: String,
     password: String,
+    code: Option<String>,
 }
 
 async fn login(State(state): State<WsState>, Json(payload): Json<LoginRequest>) -> Response {
@@ -400,7 +409,13 @@ async fn login(State(state): State<WsState>, Json(payload): Json<LoginRequest>) 
         )
             .into_response();
     };
-    let result = auth.login(&payload.username, &payload.password).await;
+    let result = auth
+        .login_with_code(
+            &payload.username,
+            &payload.password,
+            payload.code.as_deref(),
+        )
+        .await;
     if let Some(audit) = &state.audit {
         let (actor, status) = match &result {
             Ok((_, claims)) => (Some(claims.sub.as_str()), StatusCode::OK),
@@ -426,7 +441,7 @@ async fn login(State(state): State<WsState>, Json(payload): Json<LoginRequest>) 
         .into_response(),
         Err(_) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid username or password" })),
+            Json(json!({ "error": "Invalid username, password, or authentication code." })),
         )
             .into_response(),
     }
