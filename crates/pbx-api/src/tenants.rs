@@ -74,6 +74,17 @@ impl Tenancy {
         Ok(Self { platform, db })
     }
 
+    pub async fn contains_tenant(&self, id: &str) -> Result<bool, TenancyConfigError> {
+        if !valid_id(id) {
+            return Ok(false);
+        }
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM console_tenants WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.db)
+            .await?;
+        Ok(found.is_some())
+    }
+
     pub(crate) fn is_platform(&self, claims: &Claims) -> bool {
         claims.role.is_some() && self.platform.contains(&claims.sub)
     }

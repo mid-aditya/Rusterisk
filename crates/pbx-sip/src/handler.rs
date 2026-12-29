@@ -586,6 +586,7 @@ pub struct SipHandler {
     /// Active dialogs, keyed by Call-ID + local tag
     dialogs: Arc<DashMap<String, CallLeg>>,
     accounts: Option<EndpointStore>,
+    require_account_auth: bool,
     security: Option<SecurityPolicy>,
     dialplan: Option<Dialplan>,
     ivr: Option<Arc<IvrStore>>,
@@ -625,6 +626,7 @@ impl SipHandler {
             registry,
             dialogs: Arc::new(DashMap::new()),
             accounts: None,
+            require_account_auth: false,
             security: None,
             dialplan: None,
             ivr: None,
@@ -732,6 +734,11 @@ impl SipHandler {
 
     pub fn with_accounts(mut self, accounts: EndpointStore) -> Self {
         self.accounts = Some(accounts);
+        self
+    }
+
+    pub(crate) fn require_account_auth(mut self) -> Self {
+        self.require_account_auth = true;
         self
     }
 
@@ -1219,9 +1226,13 @@ impl SipHandler {
         let Some(accounts) = &self.accounts else {
             return Vec::new();
         };
-        let endpoint = accounts
-            .endpoint_for_aor(aor)
-            .or_else(|| accounts.identify_endpoint(peer, transport));
+        let endpoint = accounts.endpoint_for_aor(aor).or_else(|| {
+            if self.require_account_auth {
+                None
+            } else {
+                accounts.identify_endpoint(peer, transport)
+            }
+        });
         endpoint
             .map(|endpoint| accounts.auths_for_endpoint(&endpoint.id))
             .unwrap_or_default()
@@ -1306,7 +1317,11 @@ impl SipHandler {
         auths: &[pbx_core::Auth],
     ) -> Result<(), Vec<Outbound>> {
         if auths.is_empty() {
-            return Ok(());
+            return if self.require_account_auth {
+                Err(self.reject(msg, peer, 403, "Forbidden"))
+            } else {
+                Ok(())
+            };
         }
         let method = msg
             .method()

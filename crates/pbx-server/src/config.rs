@@ -28,6 +28,8 @@ pub struct Config {
     pub ws: WsConfig,
     #[serde(default)]
     pub tenancy: Option<pbx_api::TenancyConfig>,
+    #[serde(default, rename = "sip_lab_tenant")]
+    pub sip_lab_tenants: Vec<crate::tenant_sip_lab::TenantConfig>,
     #[serde(default)]
     pub webhook: WebhookServerConfig,
     #[serde(default)]
@@ -840,6 +842,7 @@ impl Default for Config {
             router: RouterConfig::default(),
             ws: WsConfig::default(),
             tenancy: None,
+            sip_lab_tenants: Vec::new(),
             webhook: WebhookServerConfig::default(),
             storage: StorageConfig::default(),
             logging: LoggingConfig::default(),

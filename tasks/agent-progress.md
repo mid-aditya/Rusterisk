@@ -492,6 +492,10 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
 ## Epic 10 — Wholesale (L3)
 
 - [ ] **R-1001** Multi-tenant isolasi penuh
+  - Fondasi SIP: `pbx_sip::tenant::TenantSip` membuat account store, registrasi, dialog, dan challenge Digest terpisah per tenant. REGISTER/INVITE awal tanpa akun terkonfigurasi ditolak.
+  - `[[sip_lab_tenant]]` memasang listener UDP loopback dan transaction layer terpisah di `pbx-server`. ID tenant divalidasi terhadap registry konsol. Mode lab tidak menerima SDP/media dan tidak terhubung ke storage, voicemail, atau API global. Tidak untuk deployment tenant produksi.
+  - Validasi MSVC: `digest_auth` 6 lulus. `sip_lab_keeps_identical_transactions_on_their_own_listener` lulus lewat dua socket UDP nyata: challenge berbeda untuk transaksi identik, kredensial tenant A ditolak di B, kedua tenant mendaftarkan `1001`, dan INVITE dari `1002` sampai ke `1001` di listener masing-masing. INVITE dengan SDP ditolak `488`. Ini menguji listener lab, bukan startup binary PBX penuh.
+  - Berikutnya: perluas isolasi ke media, storage/CDR, voicemail, dan API, lalu uji panggilan end-to-end sebelum menutup R-1001.
 - [ ] **R-1002** Rate deck prefix terpanjang/effective date/multi-currency
 - [ ] **R-1003** Routing profile + LCR + number rewriting + header manipulation
 - [ ] **R-1004** Circuit breaker ASR/ACD + failover

@@ -40,6 +40,7 @@ mod license;
 mod logging;
 mod observability;
 mod storage_bus;
+mod tenant_sip_lab;
 mod transcribe;
 mod voicemail_worker;
 mod webhook_bus;
@@ -757,6 +758,13 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         None
     };
     let drain = DrainController::new();
+    let tenant_listeners = tenant_sip_lab::TenantListeners::start(
+        &config.sip_lab_tenants,
+        tenancy.as_deref(),
+        drain.clone(),
+        license_manager.clone(),
+    )
+    .await?;
     let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
         .with_accounts(accounts)
         .with_security(security)
@@ -1064,6 +1072,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     });
 
     let mut transactions = TransactionLayer::new();
+    let active_calls = || handler.active_calls() + tenant_listeners.active_calls();
     let drain_timeout_secs = config.upgrade.drain_timeout_secs.max(1);
     let mut drain_tracker = drain::DrainTracker::new(Duration::from_secs(drain_timeout_secs));
     let mut drain_tick = tokio::time::interval(Duration::from_millis(200));
@@ -1080,7 +1089,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                 if drain.trigger() {
                     info!(
                         drain_timeout_secs,
-                        active_calls = handler.active_calls(),
+                        active_calls = active_calls(),
                         "shutdown signal received: draining active calls"
                     );
                 }
@@ -1094,11 +1103,11 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
                         }
                         info!(
                             drain_timeout_secs,
-                            active_calls = handler.active_calls(),
+                            active_calls = active_calls(),
                             "drain started: rejecting new INVITEs until active calls finish"
                         );
                     }
-                    match drain_tracker.check(std::time::Instant::now(), handler.active_calls()) {
+                    match drain_tracker.check(std::time::Instant::now(), active_calls()) {
                         drain::DrainStatus::Draining { remaining } => {
                             debug!(remaining, "drain waiting for active calls");
                         }

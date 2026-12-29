@@ -320,6 +320,30 @@ For direct SAML, obtain a single-IdP metadata XML file from a trusted administra
 
 Configure a persistent NameID and map it explicitly in `[[ws.saml.user]]`; provider attributes do not grant roles. Accounts use the reserved `saml:` subject prefix. Optional `required_authn_context` is an exact class value the provider must enforce (for example, an IdP-specific MFA policy); local TOTP does not apply to SAML accounts. Use a private directory for the persistent SQLite `replay_path`. The console instance that starts the SAML request must also receive the callback and session exchange. Reload the server after updating IdP metadata or rotating signing certificates, and do not log SAML form bodies at the reverse proxy.
 
+## `[[sip_lab_tenant]]` (experimental, signaling only)
+
+Use distinct UDP listeners to exercise same-extension tenant routing in one PBX process. Each `id` must already exist in the authenticated `[tenancy]` console. Bind addresses must be loopback with distinct, explicit ports. Each account has a numeric extension and its own password from an environment variable. Set a different password of at least 16 non-whitespace characters for every lab account. SIP Digest uses SHA-256 and a separate realm per tenant.
+
+```toml
+[[sip_lab_tenant]]
+id = "lab-a"
+bind = "127.0.0.1:5160"
+
+[[sip_lab_tenant.account]]
+extension = "1001"
+password_env = "LAB_A_1001_PASSWORD"
+
+[[sip_lab_tenant]]
+id = "lab-b"
+bind = "127.0.0.1:5260"
+
+[[sip_lab_tenant.account]]
+extension = "1001"
+password_env = "LAB_B_1001_PASSWORD"
+```
+
+The listener selects the tenant before SIP parsing. Registrations, transactions, and dialogs are in memory and are not connected to the global registry, call control, or persistence. Requests carrying an INVITE body are rejected; the lab supports bodyless signaling tests, not media. The listeners do not support a shared license concurrency limit; startup rejects that combination when the limit is enforced. Do not forward these ports or use this mode for tenant production traffic. Tenant media, storage, voicemail, and API isolation are not implemented by this setting.
+
 ## `[provisioning]`
 
 The optional endpoint inventory serves one SIP line per phone. Configure `sip_host` (hostname or IPv4), `sip_port` (default `5060`), and `transport` (`udp`, `tcp`, or `tls`; default `udp`). These are the SIP settings delivered to the phone, not the HTTPS provisioning listener. Match the target endpoint and the PBX transport listener. Use SIP TLS when the device and deployment support it.

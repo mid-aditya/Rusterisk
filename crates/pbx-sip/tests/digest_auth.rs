@@ -4,6 +4,7 @@ use pbx_core::accounts::{Aor, Auth, AuthScheme, Endpoint, EndpointStore};
 use pbx_core::registry::Registry;
 use pbx_sip::digest::parse_challenge;
 use pbx_sip::message::{new_branch, parse_message, Method};
+use pbx_sip::tenant::TenantSip;
 use pbx_sip::{Outbound, SipHandler, SipMessage};
 use sha2::Digest as _;
 
@@ -178,6 +179,104 @@ fn invite_request(
         Some(&contact),
         &extra,
     )
+}
+
+#[test]
+fn tenant_registrations_and_routes_are_independent_with_overlapping_extensions() {
+    fn tenant(port: u16, password: &str) -> TenantSip {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        TenantSip::new(
+            loopback(port),
+            ip,
+            ip,
+            ["1001", "1002"].map(|extension| {
+                (
+                    extension.to_string(),
+                    Auth::new(extension, extension, password).with_scheme(AuthScheme::Sha256),
+                )
+            }),
+        )
+        .expect("tenant accounts")
+    }
+
+    fn register(tenant: &TenantSip, peer: SocketAddr, password: &str) -> u16 {
+        let response = parse_outbound(&tenant.handle_udp(
+            &register_request(peer, "1001", "same-registration", 1, None),
+            peer,
+        ));
+        let challenge = challenge_from_response(&response[0].1);
+        let header = digest_header(
+            AuthScheme::Sha256,
+            "1001",
+            password,
+            &challenge.realm,
+            &challenge.nonce,
+            "REGISTER",
+            "sip:127.0.0.1:5060",
+        );
+        parse_outbound(&tenant.handle_udp(
+            &register_request(peer, "1001", "same-registration", 2, Some(&header)),
+            peer,
+        ))[0]
+            .1
+            .status_code()
+            .unwrap()
+    }
+
+    fn invite(
+        tenant: &TenantSip,
+        peer: SocketAddr,
+        password: &str,
+    ) -> Vec<(SocketAddr, SipMessage)> {
+        let response = parse_outbound(&tenant.handle_udp(
+            &invite_request(peer, "1002", "1001", "same-call", 1, None),
+            peer,
+        ));
+        let challenge = challenge_from_response(&response[0].1);
+        let header = digest_header(
+            AuthScheme::Sha256,
+            "1002",
+            password,
+            &challenge.realm,
+            &challenge.nonce,
+            "INVITE",
+            "sip:1001@localhost",
+        );
+        parse_outbound(&tenant.handle_udp(
+            &invite_request(peer, "1002", "1001", "same-call", 2, Some(&header)),
+            peer,
+        ))
+    }
+
+    let a = tenant(5060, "tenant-a-test");
+    let b = tenant(5061, "tenant-b-test");
+    let (peer_a, peer_b, caller) = (loopback(5201), loopback(5202), loopback(5203));
+    assert_eq!(register(&a, peer_a, "tenant-a-test"), 200);
+    assert_eq!(register(&b, peer_b, "tenant-a-test"), 401);
+    let not_found = invite(&b, caller, "tenant-b-test");
+    assert_eq!(not_found.len(), 1);
+    assert_eq!(not_found[0].0, caller);
+    assert_eq!(not_found[0].1.status_code(), Some(404));
+    assert_eq!(register(&b, peer_b, "tenant-b-test"), 200);
+
+    for (tenant, password, expected_peer) in
+        [(&a, "tenant-a-test", peer_a), (&b, "tenant-b-test", peer_b)]
+    {
+        let invites: Vec<_> = invite(tenant, caller, password)
+            .into_iter()
+            .filter_map(|(addr, sip)| (sip.method() == Some(&Method::Invite)).then_some(addr))
+            .collect();
+        assert_eq!(invites, vec![expected_peer]);
+    }
+
+    for request in [
+        register_request(caller, "9999", "unknown-registration", 1, None),
+        invite_request(caller, "9999", "1001", "unknown-call", 1, None),
+    ] {
+        let rejected = parse_outbound(&a.handle_udp(&request, caller));
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].1.status_code(), Some(403));
+    }
 }
 
 #[test]

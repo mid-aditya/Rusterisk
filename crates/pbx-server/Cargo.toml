@@ -33,3 +33,4 @@ pbx-voicemail = { path = "../pbx-voicemail" }
 
 [dev-dependencies]
 hound = { workspace = true }
+sha2 = { workspace = true }

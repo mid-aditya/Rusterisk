@@ -11,6 +11,7 @@ pub mod message;
 pub mod negotiation;
 pub mod router;
 pub mod security;
+pub mod tenant;
 pub mod tls;
 pub mod transaction;
 pub mod transport;
