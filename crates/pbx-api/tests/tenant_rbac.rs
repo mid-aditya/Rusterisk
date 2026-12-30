@@ -94,6 +94,30 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
         )
         .await;
     }
+    let a_deck = format!("{a}/rate-decks/carrier");
+    let b_deck = format!("{b}/rate-decks/carrier");
+    let rate = |prefix: &str, currency: &str, micros, from: &str| {
+        json!({
+            "prefix": prefix, "currency": currency, "micros_per_minute": micros, "effective_from": from,
+        })
+    };
+    let default_start = "2026-01-01T00:00:00Z";
+    let alpha = json!({"rates": [rate("62", "USD", 7500, default_start), rate("622", "USD", 9000, "2026-02-01T00:00:00Z")]});
+    let beta = json!({"rates": [rate("622", "USD", 1000, default_start)]});
+    for (url, input) in [(&a_deck, &alpha), (&b_deck, &beta)] {
+        expect(client.put(url).bearer_auth(&root).json(input), 200).await;
+    }
+    expect(client.get(&a_deck).bearer_auth(&tenant_user), 404).await;
+    expect(client.get(&a_deck), 401).await;
+    let duplicate = json!({"rates":[rate("+62", "usd", 10, default_start), rate("62", "USD", 20, default_start)]});
+    expect(client.put(&a_deck).bearer_auth(&root).json(&duplicate), 422).await;
+    assert_eq!(
+        expect(client.get(&a_deck).bearer_auth(&root), 200).await["rates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     for (tenant, source) in [("alpha", "1001"), ("beta", "2001")] {
         tenancy
             .save_cdr(
@@ -151,6 +175,35 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
             .json(&json!({"name":"Renamed"}))
     };
     expect(assign("viewer"), 200).await;
+    let quote = |deck: &str, token: &str, currency: &str, at: &str| {
+        client
+            .post(format!("{deck}/quote"))
+            .bearer_auth(token)
+            .json(&json!({"number":"+6221234", "currency":currency, "at":at}))
+    };
+    assert_eq!(
+        expect(quote(&a_deck, &tenant_user, "USD", default_start), 200).await["rate"]
+            ["micros_per_minute"],
+        7500
+    );
+    assert_eq!(
+        expect(
+            quote(&a_deck, &tenant_user, "USD", "2026-02-01T00:00:00Z"),
+            200
+        )
+        .await["rate"]["micros_per_minute"],
+        9000
+    );
+    assert_eq!(
+        expect(quote(&a_deck, &tenant_user, "IDR", default_start), 200).await["rate"],
+        Value::Null
+    );
+    expect(quote(&b_deck, &tenant_user, "USD", default_start), 404).await;
+    expect(
+        client.put(&a_deck).bearer_auth(&tenant_user).json(&beta),
+        403,
+    )
+    .await;
     let calls = expect(client.get(&a_cdrs).bearer_auth(&tenant_user), 200).await;
     assert_eq!(calls["cdrs"].as_array().unwrap().len(), 1);
     assert_eq!(calls["cdrs"][0]["source"], "1001");
@@ -246,6 +299,7 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     expect(client.get(&a_cdrs).bearer_auth(&tenant_user), 404).await;
     expect(client.get(&a_messages).bearer_auth(&tenant_user), 404).await;
     expect(rename(&a), 404).await;
+    expect(quote(&a_deck, &tenant_user, "USD", default_start), 404).await;
     task.abort();
     let _ = task.await;
 
@@ -257,6 +311,14 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     )
     .await;
     let list = format!("{base}/api/v1/tenants");
+    for (tenant, amount) in [("alpha", 7500), ("beta", 1000)] {
+        let deck = format!("{list}/{tenant}/rate-decks/carrier");
+        assert_eq!(
+            expect(quote(&deck, &root, "USD", default_start), 200).await["rate"]
+                ["micros_per_minute"],
+            amount
+        );
+    }
     assert_eq!(
         expect(client.get(&list).bearer_auth(&root), 200).await["tenants"]
             .as_array()

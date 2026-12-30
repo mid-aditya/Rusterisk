@@ -103,6 +103,34 @@ Provisioning routes:
 | GET | `/provision/:filename` | Device HTTP Basic credentials | One generated profile, with `Cache-Control: no-store` |
 | GET | `/api/v1/provisioning/devices` | Console `config:read` | Array of `mac`, `vendor`, `endpoint`, and `filename`, with no credentials |
 
+## Tenant rate decks
+
+The console stores one deck per tenant and carrier key. Carrier keys are local identifiers (1 to 48 lowercase letters, digits, or hyphens; no leading or trailing hyphen). They do not create trunks or choose routes.
+
+- `GET /api/v1/tenants/:id/rate-decks/:carrier` returns `{ "rates": [...] }`.
+- `PUT /api/v1/tenants/:id/rate-decks/:carrier` replaces the entire deck atomically. Only a platform user with `config:write` may replace it. An empty `rates` array clears the rates. Invalid or ambiguous rates return `422` without changing the saved deck. Limits: 4,096 rows and 1 MiB per replacement.
+- `POST /api/v1/tenants/:id/rate-decks/:carrier/quote` previews a lookup without making a call or changing the deck. For example: `{ "number": "+6221234", "currency": "IDR", "at": "2026-02-01T00:00:00Z" }`. The response is `{ "rate": null }` when no rate matches, or `{ "rate": { ... } }` with the matched row.
+
+Tenant members may read and quote their own decks. Platform reads require `config:read`. A missing deck or one belonging to a tenant the caller cannot access returns `404`.
+
+Example replacement:
+
+```json
+{
+  "rates": [
+    {
+      "prefix": "62",
+      "currency": "IDR",
+      "micros_per_minute": 500000000,
+      "effective_from": "2026-02-01T00:00:00Z",
+      "effective_until": null
+    }
+  ]
+}
+```
+
+Rates are integers in millionths of the named currency per minute. Lookup picks the longest active prefix for the requested currency, then the most recent effective start at that prefix. The start is inclusive and the end is exclusive. The engine does not convert currencies or fall back to a different currency. Carrier selection is handled separately from rate lookup.
+
 ## WebSocket call control (`/ws`)
 
 Connect to `ws://host:8081/ws?token=<jwt>`. Send one JSON object per message;

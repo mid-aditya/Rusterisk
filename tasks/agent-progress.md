@@ -503,7 +503,9 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Batas panggilan lisensi dibagi di dalam satu proses untuk listener default dan semua tenant. `license_enforcement` lulus: dua scope berebut satu slot, satu ditolak `503`, dan slot tersedia kembali setelah BYE. Call-ID sama tidak membuat dua scope berbagi dialog.
   - Pemulihan: satu proses writer per database; registrasi UDP yang belum kedaluwarsa dipulihkan pada tenant/listener asal, klien TLS harus REGISTER ulang. Panggilan yang masih terbuka di jurnal ditutup saat startup dengan `interrupted: true`. Tidak memulihkan dialog aktif, koneksi TLS, atau sesi SRTP; continuity HA di luar scope.
   - Smoke restart binary MSVC lulus pada dua tenant dengan extension dan Call-ID sama: kontak UDP pulih tanpa REGISTER ulang, CDR terputus terpisah, panggilan baru berhasil, dan akses lintas tenant tetap `404`. Regresi `tenant_rbac`, `license_enforcement`, dan `sip_lab` lulus. Pilot tetap terbatas pada konfigurasi privat yang didokumentasikan, bukan klaim HA atau validasi produksi.
-- [ ] **R-1002** Rate deck prefix terpanjang/effective date/multi-currency
+- [x] **R-1002** Rate deck prefix terpanjang/effective date/multi-currency
+  - Engine `pbx_acd::rate_deck` memilih prefix aktif terpanjang dalam mata uang yang diminta, lalu versi aktif dengan waktu mulai terbaru. Tarif disimpan dalam sepersejuta unit mata uang per menit; tidak ada konversi implisit. Tiga tes unit MSVC lulus (`cargo test --offline -p pbx-acd --lib rate_deck`).
+    - Deck disimpan atomik di SQLite dengan kunci tenant/carrier, dan bisa dibaca atau diuji melalui API console. Penulisan khusus operator platform dengan `config:write`; pembacaan tenant dibatasi keanggotaan. Regresi MSVC `tenant_rbac` lulus, termasuk lookup tanggal/mata uang, penolakan duplikat, isolasi carrier dengan nama sama lintas tenant, pencabutan akses, dan pemuatan ulang database. Pemilihan carrier dan LCR tetap R-1003.
 - [ ] **R-1003** Routing profile + LCR + number rewriting + header manipulation
 - [ ] **R-1004** Circuit breaker ASR/ACD + failover
 - [ ] **R-1005** Billing prepaid real-time + suspend

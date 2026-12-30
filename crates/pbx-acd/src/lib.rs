@@ -12,6 +12,7 @@ pub mod cluster;
 pub mod field_crypto;
 pub mod moh;
 pub mod queue;
+pub mod rate_deck;
 pub mod router;
 pub mod store;
 

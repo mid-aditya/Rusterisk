@@ -20,6 +20,8 @@ use sqlx::SqlitePool;
 use crate::auth::Claims;
 use crate::ws::WsState;
 
+mod rates;
+
 pub(crate) const COLLECTION: &str = "/api/v1/tenants";
 const DETAIL: &str = "/api/v1/tenants/:id";
 const MEMBERS: &str = "/api/v1/tenants/:id/members";
@@ -119,6 +121,7 @@ impl Tenancy {
         )
         .execute(&db)
         .await?;
+        rates::migrate(&db).await?;
         Ok(Self {
             platform,
             db,
@@ -333,12 +336,13 @@ pub(crate) fn routes() -> Router<WsState> {
         .route(MESSAGES, get(voicemail_messages))
         .route(RECORDING, get(voicemail_recording))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .merge(rates::routes())
 }
 
 pub(crate) fn is_tenant_route(matched: &str) -> bool {
     matches!(
         matched,
-        COLLECTION | DETAIL | MEMBERS | CDRS | MESSAGES | RECORDING
+        COLLECTION | DETAIL | MEMBERS | CDRS | MESSAGES | RECORDING | rates::DECK | rates::QUOTE
     )
 }
 
@@ -347,6 +351,13 @@ pub(crate) fn metric_path(path: &str) -> Option<&'static str> {
         return Some(COLLECTION);
     }
     let rest = path.strip_prefix("/api/v1/tenants/")?;
+    if let Some((_, carrier_path)) = rest.split_once("/rate-decks/") {
+        return Some(if carrier_path.ends_with("/quote") {
+            rates::QUOTE
+        } else {
+            rates::DECK
+        });
+    }
     Some(if rest.ends_with("/members") {
         MEMBERS
     } else if rest.ends_with("/cdrs") {
