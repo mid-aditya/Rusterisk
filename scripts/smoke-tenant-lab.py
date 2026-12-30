@@ -62,9 +62,13 @@ def authenticated(sock, port, method, uri, headers, ext, password, expected):
         f'Digest username="{ext}", realm="{realm}", nonce="{nonce}", uri="{uri}", '
         f'response="{response}", algorithm=SHA-256, qop=auth, nc=00000001, cnonce="{cnonce}"'
     )
-    send(sock, port, start, {**headers, "Via": fresh_via(sock), "CSeq": f"2 {method}", "Authorization": authorization})
-    actual, _ = receive(sock, port)
+    retry_via = fresh_via(sock)
+    send(sock, port, start, {**headers, "Via": retry_via, "CSeq": f"2 {method}", "Authorization": authorization})
+    actual, reply = receive(sock, port)
     assert actual.startswith(f"SIP/2.0 {expected} "), (method, actual)
+    if method == "INVITE" and expected >= 300:
+        send(sock, port, f"ACK {uri} SIP/2.0", {**headers, "Via": retry_via, "To": reply["to"], "CSeq": "2 ACK"})
+    return retry_via
 
 
 def call(port, source, password, phone, phone_password=None, hang_up=True):
@@ -95,7 +99,7 @@ def call(port, source, password, phone, phone_password=None, hang_up=True):
             phone.recvfrom(4096)  # BYE
 
 
-def ranked_call(port, source, password, carriers, expected=100):
+def ranked_call(port, source, password, carriers, expected=100, cutoff=False, busy=False):
     with socket.socket(type=socket.SOCK_DGRAM) as caller:
         caller.bind(("127.0.0.1", 0))
         caller.settimeout(3)
@@ -103,29 +107,50 @@ def ranked_call(port, source, password, carriers, expected=100):
         headers = {
             "From": f"<sip:{source}@localhost>;tag=caller",
             "To": f"<{target}>",
-            "Call-ID": "ranked-smoke",
+            "Call-ID": "ranked-busy" if busy else "ranked-smoke",
             "Max-Forwards": "70",
             "X-Rusterisk-Route-Carrier": "caller-supplied",
         }
-        authenticated(caller, port, "INVITE", target, headers, source, password, expected)
+        via = authenticated(caller, port, "INVITE", target, headers, source, password, expected)
         if expected != 100:
             return
-        for carrier, rewrite, status in [
+        attempts = [("carrier-a", "55234", "486 Busy Here")] if busy else [
             ("carrier-a", "55234", "503 Service Unavailable"),
             ("carrier-b", "66234", "200 OK"),
-        ]:
+        ]
+        for carrier, rewrite, status in attempts:
             sock = carriers[carrier]
             invite, forwarded = receive(sock, port)
+            if invite.startswith("ACK ") and forwarded.get("call-id") == "ranked-busy":
+                invite, forwarded = receive(sock, port)
             assert invite.startswith(f"INVITE sip:{rewrite}@"), invite
+            assert forwarded["call-id"] == headers["Call-ID"], forwarded
             assert forwarded["x-rusterisk-route-carrier"] == carrier, forwarded
             answer = {name: forwarded[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")}
             answer["To"] += f";tag={carrier}"
             send(sock, port, f"SIP/2.0 {status}", answer)
-            if status.startswith("503"):
+            if not status.startswith("200"):
                 ack, _ = receive(sock, port)
                 assert ack.startswith(f"ACK sip:{rewrite}@"), ack
-        result, _ = receive(caller, port)
+        result, reply = receive(caller, port)
+        if busy:
+            assert result.startswith("SIP/2.0 486 "), result
+            send(caller, port, f"ACK {target} SIP/2.0", {**headers, "Via": via, "To": reply["to"], "CSeq": "2 ACK"})
+            return
         assert result.startswith("SIP/2.0 200 "), result
+        if cutoff:
+            send(caller, port, f"ACK {target} SIP/2.0", {
+                **headers, "To": reply["to"], "Via": fresh_via(caller), "CSeq": "2 ACK",
+            })
+            ack, _ = receive(carriers["carrier-b"], port)
+            assert ack.startswith("ACK "), ack
+            for endpoint in (caller, carriers["carrier-b"]):
+                bye, bye_headers = receive(endpoint, port)
+                assert bye.startswith("BYE "), bye
+                assert bye_headers["call-id"] == headers["Call-ID"], bye_headers
+                send(endpoint, port, "SIP/2.0 200 OK", {
+                    name: bye_headers[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")
+                })
 
 
 def wait_for_journal(path):
@@ -244,6 +269,12 @@ platform_subjects = ["operator"]
                     targets = ", ".join(f'{key} = "127.0.0.1:{sock.getsockname()[1]}"' for key, sock in carriers.items())
                     config += f'[sip_lab_tenant.routing]\nprofile = "wholesale"\ntargets = {{ {targets} }}\n'
                     config += '[sip_lab_tenant.routing.breaker]\nsample_window = 2\nmin_samples = 2\ncooldown_secs = 30\nmax_failure_percent = 30\n'
+                    config += '''[sip_lab_tenant.routing.prepaid]
+currency = "USD"
+credit_reference = "74c69348-41af-4215-ba60-fc95f5afc0f9"
+credit_micros = 600
+rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_from = "1970-01-01T00:00:00Z" }]
+'''
                 for ext in ("1001", source):
                     name = f"SMOKE_{tenant.replace('-', '_').upper()}_{ext}"
                     secret = secrets.token_hex(24)
@@ -275,9 +306,45 @@ platform_subjects = ["operator"]
                 assert req("/api/v1/tenants/lab-a/cdrs", token=tester)["cdrs"][0]["source"] == "1002"
                 req("/api/v1/tenants/lab-b/cdrs", token=tester, expected=404)
                 ranked_call(b_port, "1003", passwords["lab-b", "1003"], carriers, expected=404)
+                ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, busy=True)
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    def wait_balance(expected):
+                        for _ in range(20):
+                            balance = db.execute("SELECT balance_micros, reserved_micros FROM console_prepaid_accounts WHERE tenant_id = ?", ("lab-a",)).fetchone()
+                            if balance == expected:
+                                return
+                            time.sleep(0.05)
+                        raise AssertionError((balance, expected))
+
+                    wait_balance((600, 0))
+                    ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, cutoff=True)
+                    ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, expected=402)
+                    wait_balance((0, 0))
+
+            recovery_config = config.replace("74c69348-41af-4215-ba60-fc95f5afc0f9", "b144e5e6-6244-4ae8-9bd6-1ddb866128ac").replace("credit_micros = 600\n", "credit_micros = 5000\n")
+            with boot(root, recovery_config, env):
                 ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers)
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    for _ in range(20):
+                        checkpoint = db.execute("SELECT u.checkpoint_ms FROM console_prepaid_usage u JOIN console_prepaid_reservations r USING (tenant_id, reference) WHERE u.tenant_id = ? AND r.charged_micros IS NULL", ("lab-a",)).fetchone()
+                        if checkpoint and checkpoint[0] > 0:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError("active prepaid call did not reach its first checkpoint")
+            with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                reference, checkpoint_ms = db.execute("SELECT u.reference, u.checkpoint_ms FROM console_prepaid_usage u JOIN console_prepaid_reservations r USING (tenant_id, reference) WHERE u.tenant_id = ? AND r.charged_micros IS NULL", ("lab-a",)).fetchone()
+            with boot(root, recovery_config, env):
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    charge = db.execute("SELECT charged_micros FROM console_prepaid_reservations WHERE tenant_id = ? AND reference = ?", ("lab-a", reference)).fetchone()
+                    balance = db.execute("SELECT balance_micros, reserved_micros FROM console_prepaid_accounts WHERE tenant_id = ?", ("lab-a",)).fetchone()
+                    assert charge == (checkpoint_ms,), charge
+                    assert balance == (5000 - checkpoint_ms, 0), balance
+                    cdr = db.execute("SELECT c.call_id, c.ended_ms FROM console_tenant_cdrs c JOIN console_tenant_interrupted_calls i USING (tenant_id, id) WHERE c.tenant_id = ? AND c.id = ?", ("lab-a", reference)).fetchone()
+                    assert cdr and cdr[0] == "ranked-smoke" and cdr[1] > 0, cdr
     print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
     print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")
+    print("PASS: prepaid released unanswered credit, ended both legs at the credit limit, blocked new outbound calls, and settled only saved usage after restart")
 
 
 if __name__ == "__main__":

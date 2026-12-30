@@ -161,6 +161,16 @@ Scope: extend R-1003's bodyless UDP loopback routing. Keep health in-process and
 
 Checkpoints: targeted policy and SIP tests after each slice; finish with the binary smoke test using loopback carrier sockets. Treat thresholds as lab policy, not production defaults. ASR and ACD are affected by traffic mix; busy, no-answer and short answered calls are not individually evidence of a carrier outage.
 
+## Wholesale: R-1005 Real-time prepaid billing
+
+Proposed pilot: opt-in for tenant outbound UDP loopback calls only, with test credit in one currency per tenant. A separately configured retail rate deck prices the original normalized destination; carrier decks remain wholesale costs for LCR. Pin the retail quote when the call is admitted so retrying another carrier cannot change what the tenant pays. This pilot does not accept payments or enable external trunks, conversion, tax, or invoicing.
+
+1. **Persist test credit and reservations.** Add a tenant-scoped SQLite ledger with currency-bound integer micro-units. Make test credits, reservations, and settlements atomic and idempotent using server-generated references. Keep balance writes platform-only and reject missing or mismatched pricing, overflow, and concurrent attempts to spend the same balance. Verify transaction races, replay, and tenant isolation against a disposable database.
+2. **Enforce prepaid at call admission and during the call.** Reserve spend after SIP authentication and local destination lookup, before sending an outbound INVITE. Charge answered time only using the pinned rate, with cumulative rounding up to one micro-unit rather than rounding every tick. Cancelled and unanswered attempts release the reservation; retries share the reservation. Before continuing past an authorized interval, extend it atomically or end the call and block further prepaid outbound calls until credit is restored. Verify that registered local calls remain unaffected and no path falls back to global trunks.
+3. **Recover and reconcile.** Record durable billing checkpoints independently of the asynchronous CDR journal. On restart settle only provable elapsed cost and release the remainder once; do not bill time while the process was down. Verify restart, repeated callbacks, and cost reconciliation. Run a binary smoke test with two tenants and concurrent calls, including one cut off when its credit runs out.
+
+Decision to confirm: use a separate retail deck and cumulative micro-unit rounding for the lab pilot, rather than charging the carrier purchase rate. The cutoff should be enforced by live signaling, not by a later CDR report.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |

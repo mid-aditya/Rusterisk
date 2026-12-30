@@ -17,7 +17,7 @@ use crate::{auth::Claims, ws::WsState};
 
 pub(super) const DECK: &str = "/api/v1/tenants/:id/rate-decks/:carrier";
 pub(super) const QUOTE: &str = "/api/v1/tenants/:id/rate-decks/:carrier/quote";
-const MAX_RATES: usize = 4096;
+pub(super) const MAX_RATES: usize = 4096;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

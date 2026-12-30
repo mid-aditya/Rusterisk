@@ -13,7 +13,50 @@ use pbx_core::{ContactBinding, CoreError, Event, Transport};
 use tokio::sync::broadcast;
 
 pub use crate::handler::{CarrierBreakerConfig, CarrierMetrics};
-use crate::{parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler};
+use crate::handler::{WholesaleAdmission, WholesaleHop};
+use crate::{
+    parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler, SipMessage,
+};
+
+pub enum PrepaidDispatch<'a> {
+    Immediate(Vec<Outbound>),
+    Reserve(PendingPrepaidInvite<'a>),
+}
+
+/// An authenticated outbound INVITE that has not yet allocated or emitted a carrier leg.
+pub struct PendingPrepaidInvite<'a> {
+    handler: &'a SipHandler,
+    request: SipMessage,
+    peer: SocketAddr,
+    hops: std::collections::VecDeque<WholesaleHop>,
+    number: String,
+    call_id: String,
+}
+
+impl PendingPrepaidInvite<'_> {
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    pub fn admit(self, reference: uuid::Uuid) -> Vec<Outbound> {
+        self.handler.handle_wholesale_udp(
+            &self.request.into_bytes(),
+            self.peer,
+            self.hops,
+            WholesaleAdmission::Reserved(reference),
+        )
+    }
+
+    pub fn reject(self, status: u16, reason: &str) -> Vec<Outbound> {
+        vec![Outbound {
+            bytes: crate::message::response_to(&self.request, status, reason).into_bytes(),
+            addr: self.peer,
+        }]
+    }
+}
 
 /// In-memory SIP state for an already-selected tenant. The transport must select
 /// the tenant before delivering a message and send responses in the same scope.
@@ -148,7 +191,66 @@ impl TenantSip {
         if !message.body.is_empty() || !peer.ip().is_loopback() {
             return Vec::new();
         }
-        let hops = candidates
+        self.handler.handle_wholesale_udp(
+            datagram,
+            peer,
+            Self::wholesale_hops(candidates, targets),
+            WholesaleAdmission::Ungated,
+        )
+    }
+
+    pub fn prepare_prepaid_udp(
+        &self,
+        datagram: &[u8],
+        peer: SocketAddr,
+        candidates: &[RouteCandidate<'_>],
+        targets: &HashMap<String, SocketAddr>,
+    ) -> PrepaidDispatch<'_> {
+        let Ok(request) = parse_message(datagram) else {
+            return PrepaidDispatch::Immediate(Vec::new());
+        };
+        if !request.body.is_empty() || !peer.ip().is_loopback() {
+            return PrepaidDispatch::Immediate(Vec::new());
+        }
+        let hops = Self::wholesale_hops(candidates, targets);
+        let mut required = false;
+        let outbound = self.handler.handle_wholesale_udp(
+            datagram,
+            peer,
+            hops.clone(),
+            WholesaleAdmission::Check(&mut required),
+        );
+        if required {
+            if let (Some(call_id), Some(number)) = (
+                request.header("Call-ID").map(str::to_owned),
+                request.request_uri().and_then(crate::uri_user),
+            ) {
+                return PrepaidDispatch::Reserve(PendingPrepaidInvite {
+                    handler: &self.handler,
+                    request,
+                    peer,
+                    hops,
+                    number,
+                    call_id,
+                });
+            }
+        }
+        PrepaidDispatch::Immediate(outbound)
+    }
+
+    pub fn ranked_call_state(&self, call_id: &str) -> Option<pbx_core::model::CallState> {
+        self.handler.ranked_call_state(call_id)
+    }
+
+    pub fn end_ranked_call(&self, call_id: &str) -> Vec<Outbound> {
+        self.handler.end_ranked_call(call_id)
+    }
+
+    fn wholesale_hops(
+        candidates: &[RouteCandidate<'_>],
+        targets: &HashMap<String, SocketAddr>,
+    ) -> std::collections::VecDeque<WholesaleHop> {
+        candidates
             .iter()
             .filter_map(|candidate| {
                 let target = *targets.get(candidate.carrier)?;
@@ -162,8 +264,7 @@ impl TenantSip {
                     headers: candidate.headers.to_vec(),
                 })
             })
-            .collect();
-        self.handler.handle_wholesale_udp(datagram, peer, hops)
+            .collect()
     }
 
     pub fn handle_carrier_timeout(&self, timeout: &crate::TimedOut, now: Instant) -> Vec<Outbound> {

@@ -20,8 +20,10 @@ use sqlx::SqlitePool;
 use crate::auth::Claims;
 use crate::ws::WsState;
 
+mod prepaid;
 mod rates;
 mod routing;
+pub use prepaid::{prepaid_charge_micros, PrepaidBalance, PrepaidError, PrepaidQuote};
 
 pub(crate) const COLLECTION: &str = "/api/v1/tenants";
 const DETAIL: &str = "/api/v1/tenants/:id";
@@ -126,6 +128,7 @@ impl Tenancy {
         .await?;
         rates::migrate(&db).await?;
         routing::migrate(&db).await?;
+        prepaid::migrate(&db).await?;
         Ok(Self {
             platform,
             db,

@@ -378,7 +378,21 @@ Set at least one threshold. `sample_window` is the maximum number of recent obse
 
 The lab skips open carriers on the first attempt and on retry. After `cooldown_secs` (1–3600), the next eligible call can probe the carrier. A final response other than `5xx` closes the breaker. A `5xx`, INVITE timeout, or cancellation during a probe restarts the cooldown. If all matching carriers are blocked, the lab returns `503`. Breaker state is local to the tenant listener and resets on restart.
 
-To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, and carrier routing from the profile and rate decks saved before startup.
+For prepaid test credit on the ranked UDP listener, add a separate retail deck under the same routing configuration:
+
+```toml
+[sip_lab_tenant.routing.prepaid]
+currency = "USD"
+credit_reference = "74c69348-41af-4215-ba60-fc95f5afc0f9"
+credit_micros = 60000
+rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_from = "1970-01-01T00:00:00Z" }]
+```
+
+Use a fresh UUID for each lab top-up. A restart with the same UUID and amount does not add credit again. The account and its retail rates use one currency; use positive rates and integer micro-units. Changing the retail deck does not change charges for an already reserved call. Credit and pricing come from the trusted local configuration, not SIP headers. No payment provider or real-money top-up is configured.
+
+The listener reserves credit before sending the first carrier INVITE and reuses that reservation during failover. It charges answered time only. An unanswered call releases its reservation; an answered call receives BYE on both legs when its authorized duration runs out. New outbound calls without enough credit return `402`; registered local calls are unaffected. After a restart, the listener charges only the last saved usage checkpoint of an interrupted call. The reservation reference is the tenant CDR ID. Timing and recovery are for the loopback signaling lab, not production billing or media.
+
+To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, prepaid cutoff, and recovery from a saved usage checkpoint.
 
 ## `[provisioning]`
 

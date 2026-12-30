@@ -78,6 +78,12 @@ struct PendingTrunkRoute {
     wholesale: VecDeque<WholesaleHop>,
 }
 
+pub(crate) enum WholesaleAdmission<'a> {
+    Ungated,
+    Check(&'a mut bool),
+    Reserved(Uuid),
+}
+
 /// A carrier selected from a tenant's configured egress targets.
 #[derive(Clone)]
 pub(crate) struct WholesaleHop {
@@ -1289,6 +1295,75 @@ impl SipHandler {
         self.remove_dialog(caller_key);
         self.trunk_limits.release_call(&expired.call_id);
         vec![outbound]
+    }
+
+    pub(crate) fn ranked_call_state(&self, call_id: &str) -> Option<CallState> {
+        let key = self.find_caller_key(call_id)?;
+        self.dialogs.get(&key).map(|leg| leg.dialog.state)
+    }
+
+    pub(crate) fn end_ranked_call(&self, call_id: &str) -> Vec<Outbound> {
+        let Some(key) = self.find_caller_key(call_id) else {
+            return Vec::new();
+        };
+        let Some(caller) = self.dialogs.get(&key).map(|leg| leg.clone()) else {
+            return Vec::new();
+        };
+        let Some(carrier) = self.dialogs.get(&caller.peer_key).map(|leg| leg.clone()) else {
+            return Vec::new();
+        };
+        let Some(invite) = carrier.invite_request.as_ref() else {
+            return Vec::new();
+        };
+        if carrier.dialog.state != CallState::Established
+            || !self
+                .carrier_accounting()
+                .is_some_and(|accounting| accounting.is_answered(&caller.peer_key))
+        {
+            return Vec::new();
+        }
+        let from = invite.header("From").unwrap_or_default();
+        let to = invite.header("To").unwrap_or_default();
+        let invite_cseq = invite
+            .header("CSeq")
+            .and_then(|it| it.split_whitespace().next())
+            .and_then(|it| it.parse::<u32>().ok())
+            .unwrap_or_default();
+        let outbound = [(&caller, to, from, 0), (&carrier, from, to, invite_cseq)]
+            .into_iter()
+            .map(|(leg, from, to, cseq)| {
+                let uri = sip_uri_for_target(
+                    &uri_user(to).unwrap_or_else(|| "remote".into()),
+                    leg.remote_addr,
+                );
+                let mut bye = SipMessage::new_request(Method::Bye, &uri);
+                bye.set_header(
+                    "Via",
+                    &format!("SIP/2.0/UDP {};branch={}", self.bind_addr, new_branch()),
+                );
+                bye.set_header("From", &replace_tag(from, &leg.dialog.local_tag));
+                bye.set_header(
+                    "To",
+                    &replace_tag(to, leg.dialog.remote_tag.as_deref().unwrap_or_default()),
+                );
+                bye.set_header("Call-ID", call_id);
+                bye.set_header(
+                    "CSeq",
+                    &format!("{} BYE", leg.dialog.local_cseq.max(cseq).saturating_add(1)),
+                );
+                bye.set_header("Max-Forwards", "70");
+                Outbound {
+                    bytes: bye.into_bytes(),
+                    addr: leg.remote_addr,
+                }
+            })
+            .collect();
+        self.registry
+            .set_call_state(call_id.to_owned(), CallState::Terminated);
+        self.remove_dialog(&caller.peer_key);
+        self.remove_dialog(&key);
+        self.trunk_limits.release_call(call_id);
+        outbound
     }
 
     fn try_trunk_failover(
@@ -2660,13 +2735,14 @@ impl SipHandler {
         bytes: &[u8],
         peer: SocketAddr,
         hops: VecDeque<WholesaleHop>,
+        admission: WholesaleAdmission<'_>,
     ) -> Vec<Outbound> {
         apply_nat_to_responses(self.handle_transport_inner_checked(
             bytes,
             peer,
             Transport::Udp,
             true,
-            Some(hops),
+            Some((hops, admission)),
         ))
     }
 
@@ -2713,7 +2789,7 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
         check_security: bool,
-        wholesale: Option<VecDeque<WholesaleHop>>,
+        wholesale: Option<(VecDeque<WholesaleHop>, WholesaleAdmission<'_>)>,
     ) -> Vec<Outbound> {
         let msg = match parse_message(bytes) {
             Ok(m) => m,
@@ -2888,8 +2964,12 @@ impl SipHandler {
         msg: &SipMessage,
         peer: SocketAddr,
         transport: Transport,
-        mut wholesale: Option<VecDeque<WholesaleHop>>,
+        wholesale: Option<(VecDeque<WholesaleHop>, WholesaleAdmission<'_>)>,
     ) -> Vec<Outbound> {
+        let (mut wholesale, gate) = match wholesale {
+            Some((hops, gate)) => (Some(hops), gate),
+            None => (None, WholesaleAdmission::Ungated),
+        };
         let Some(call_id) = msg.header("Call-ID") else {
             return self.reject(msg, peer, 400, "Bad Request");
         };
@@ -2901,10 +2981,16 @@ impl SipHandler {
         };
         let pending_webhook = self.pending_routes.remove(call_id).map(|(_, route)| route);
 
-        let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
-        let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
-        if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
-            return challenge;
+        let prepaid_reference = match &gate {
+            WholesaleAdmission::Reserved(reference) => Some(*reference),
+            _ => None,
+        };
+        if prepaid_reference.is_none() {
+            let caller_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
+            let auths = self.auths_for_aor_or_peer(&caller_aor, peer, transport);
+            if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
+                return challenge;
+            }
         }
         let admission = self.lock_admission();
         if self.license.is_some() {
@@ -3044,6 +3130,10 @@ impl SipHandler {
             debug!(target = %route_target, "callee not registered and no trunk route");
             return self.reject(msg, peer, 404, "Not Found");
         }
+        if let (Some(_), WholesaleAdmission::Check(required)) = (&hop, gate) {
+            *required = true;
+            return Vec::new();
+        }
         let active_trunk = outbound_trunk.as_ref().or(inbound_trunk.as_ref());
         if let Some(trunk) = active_trunk {
             if let Err(error) = self.trunk_limits.reserve(trunk, call_id, Instant::now()) {
@@ -3119,7 +3209,10 @@ impl SipHandler {
         debug!(call_id = %call_id, from = %peer, "invite received, sending 100 Trying");
 
         let from_aor = msg.header("From").and_then(uri_user).unwrap_or_default();
-        let session = CallSession::new(call_id.to_string(), from_aor, target.clone());
+        let mut session = CallSession::new(call_id.to_string(), from_aor, target.clone());
+        if let Some(reference) = prepaid_reference.filter(|_| hop.is_some()) {
+            session.id = reference;
+        }
         self.registry.create_call(session);
         self.registry
             .set_call_state(call_id.to_string(), CallState::Trying);

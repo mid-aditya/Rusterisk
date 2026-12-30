@@ -13,7 +13,7 @@ use pbx_license::LicenseManager;
 use pbx_media::sdp::SdpSession;
 use pbx_media::srtp::SrtpCryptoSuite;
 use pbx_sip::message::response_to;
-use pbx_sip::tenant::{CarrierBreakerConfig, TenantSip};
+use pbx_sip::tenant::{CarrierBreakerConfig, PrepaidDispatch, TenantSip};
 use pbx_sip::{
     cseq_method, parameter, parse_message, uri_user, DrainController, InboundMessage, Method,
     Outbound, SharedCallAdmission, SipMessage, TransactionLayer, TransportHub, UdpTransport,
@@ -22,6 +22,9 @@ use pbx_voicemail::VoicemailStore;
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
+
+mod prepaid;
+use prepaid::{Prepaid, PrepaidConfig};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,23 +62,42 @@ struct RoutingConfig {
     profile: String,
     targets: HashMap<String, SocketAddr>,
     breaker: Option<CarrierBreakerConfig>,
+    prepaid: Option<PrepaidConfig>,
 }
 
 struct UdpRouting {
     profile: RoutingProfile,
     targets: HashMap<String, SocketAddr>,
+    prepaid: Option<Prepaid>,
 }
 
 impl UdpRouting {
-    fn handle(&self, handler: &TenantSip, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
-        let number = parse_message(bytes)
-            .ok()
-            .filter(|message| message.method() == Some(&Method::Invite))
-            .and_then(|message| message.request_uri().and_then(uri_user));
+    async fn handle(
+        &mut self,
+        handler: &TenantSip,
+        bytes: &[u8],
+        peer: SocketAddr,
+    ) -> Vec<Outbound> {
+        let Ok(message) = parse_message(bytes) else {
+            return Vec::new();
+        };
+        let number = (message.method() == Some(&Method::Invite))
+            .then(|| message.request_uri().and_then(uri_user))
+            .flatten();
         let routes = number
             .and_then(|number| self.profile.rank(&number, SystemTime::now().into()).ok())
             .unwrap_or_default();
-        handler.handle_ranked_udp(bytes, peer, &routes, &self.targets)
+        let Some(prepaid) = &mut self.prepaid else {
+            return handler.handle_ranked_udp(bytes, peer, &routes, &self.targets);
+        };
+        let mut outbound = match handler.prepare_prepaid_udp(bytes, peer, &routes, &self.targets) {
+            PrepaidDispatch::Immediate(outbound) => outbound,
+            PrepaidDispatch::Reserve(invite) => prepaid.admit(invite, handler).await,
+        };
+        if let Some(id) = message.header("Call-ID") {
+            outbound.extend(prepaid.observe(handler, id, false).await);
+        }
+        outbound
     }
 }
 
@@ -319,9 +341,20 @@ impl TenantListeners {
                         bail!("tenant trunk targets must be unique loopback endpoints outside the default SIP listener");
                     }
                 }
+                let prepaid = match &config.prepaid {
+                    Some(settings) => Some(
+                        Prepaid::load(tenancy.clone(), &cfg.id, settings)
+                            .await
+                            .with_context(|| {
+                                format!("cannot initialize lab prepaid for tenant '{}'", cfg.id)
+                            })?,
+                    ),
+                    None => None,
+                };
                 Some(UdpRouting {
                     profile,
                     targets: config.targets.clone(),
+                    prepaid,
                 })
             } else {
                 None
@@ -634,13 +667,29 @@ async fn serve_udp(
     socket: UdpTransport,
     handler: Arc<TenantSip>,
     media: MediaPeers,
-    routing: Option<UdpRouting>,
+    mut routing: Option<UdpRouting>,
     mut transactions: TransactionLayer,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let deadline = routing
+            .as_ref()
+            .and_then(|route| route.prepaid.as_ref())
+            .and_then(Prepaid::deadline);
         let outbound = tokio::select! {
+            biased;
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = Instant::now();
+                let expired = routing.as_mut().and_then(|route| route.prepaid.as_mut())
+                    .map_or_else(Vec::new, |prepaid| prepaid.expire(&handler, now));
+                transactions.send(expired, now)
+            }
             _ = tick.tick() => {
                 let now = Instant::now();
                 let mut expired = transactions.tick(now);
@@ -649,6 +698,10 @@ async fn serve_udp(
                         let handled = handler.handle_carrier_timeout(timeout, now);
                         expired.outbound.extend(transactions.send(handled, now));
                     }
+                }
+                if let Some(prepaid) = routing.as_mut().and_then(|route| route.prepaid.as_mut()) {
+                    let handled = prepaid.checkpoint(&handler).await;
+                    expired.outbound.extend(transactions.send(handled, Instant::now()));
                 }
                 expired.outbound
             },
@@ -689,8 +742,8 @@ async fn serve_udp(
                 if let Some(bytes) = received.deliver {
                     let handled = if has_media {
                         handler.handle_validated_media_udp(&bytes, peer).await
-                    } else if let Some(routing) = &routing {
-                        routing.handle(&handler, &bytes, peer)
+                    } else if let Some(routing) = &mut routing {
+                        routing.handle(&handler, &bytes, peer).await
                     } else {
                         handler.handle_udp(&bytes, peer)
                     };
@@ -704,6 +757,9 @@ async fn serve_udp(
             if addr.ip().is_loopback() {
                 let _ = socket.send(&bytes, addr).await;
             }
+        }
+        if let Some(prepaid) = routing.as_mut().and_then(|route| route.prepaid.as_mut()) {
+            prepaid.settle().await;
         }
     }
 }
@@ -1368,6 +1424,7 @@ mod tests {
                 ("cheap".into(), cheap.local_addr().unwrap()),
                 ("alternate".into(), alternate.local_addr().unwrap()),
             ]),
+            prepaid: None,
         };
         let handler = TenantSip::new(
             bind,
@@ -1508,6 +1565,7 @@ mod tests {
                 ("cheap".into(), cheap.local_addr().unwrap()),
                 ("alternate".into(), alternate.local_addr().unwrap()),
             ]),
+            prepaid: None,
         };
         let handler = Arc::new(
             TenantSip::new(

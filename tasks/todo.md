@@ -82,6 +82,15 @@
 - [x] Connect outbound INVITE timeouts to failover; verify late responses and call-admission release.
 - [x] Run targeted tests and the binary loopback smoke test; document the lab configuration and limitations.
 
+## Wholesale: R-1005
+
+- [x] Decide the lab pricing policy: separate retail deck, cumulative charge rounded up to one micro-unit.
+- [x] Persist tenant credit, reservations, and settlement in SQLite; test concurrent spend, idempotency, and tenant isolation.
+- [x] Persist a separate retail rate deck per tenant and pin the selected retail rate to the reservation.
+- [x] Extend paid time atomically up to available funds, checkpoint usage, and recover interrupted reservations once.
+- [x] Enforce reservation, charging from answer, release on failure, and live cutoff on the ranked UDP route.
+- [x] Verify lab restart recovery, linkage to the interrupted CDR, and tenant separation in the binary smoke test.
+
 ## Roadmap 3: Advanced Features & Operations
 
 ### Phase 3.1: Voicemail (`pbx-voicemail` — new crate)

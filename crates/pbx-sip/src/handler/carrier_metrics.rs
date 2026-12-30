@@ -120,6 +120,12 @@ impl CarrierAccounting {
         }
     }
 
+    pub(super) fn is_answered(&self, key: &str) -> bool {
+        self.active
+            .get(key)
+            .is_some_and(|attempt| attempt.answered_at.is_some())
+    }
+
     pub(super) fn snapshot(&self, carrier: &str) -> Option<CarrierMetrics> {
         self.metrics.get(carrier).copied()
     }
