@@ -392,7 +392,20 @@ Use a fresh UUID for each lab top-up. A restart with the same UUID and amount do
 
 The listener reserves credit before sending the first carrier INVITE and reuses that reservation during failover. It charges answered time only. An unanswered call releases its reservation; an answered call receives BYE on both legs when its authorized duration runs out. New outbound calls without enough credit return `402`; registered local calls are unaffected. After a restart, the listener charges only the last saved usage checkpoint of an interrupted call. The reservation reference is the tenant CDR ID. Timing and recovery are for the loopback signaling lab, not production billing or media.
 
-To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, prepaid cutoff, and recovery from a saved usage checkpoint.
+For postpaid instead of prepaid, configure a tax-inclusive credit limit in the billing minor unit:
+
+```toml
+[sip_lab_tenant.routing.postpaid]
+currency = "USD"
+minor_digits = 2
+limit_minor = 10000
+tax_basis_points = 0
+rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_from = "1970-01-01T00:00:00Z" }]
+```
+
+With `minor_digits = 2`, `limit_minor = 10000` is USD 100.00. The tax rate is exclusive and explicit, in basis points (`0` is 0%; `1000` is 10%). Choose only one billing mode per tenant listener. Postpaid reserves against the gross credit limit before carrier egress, pins the matched retail rate for the call, and uses the same SIP cutoff and `402` behavior as prepaid. Settled usage is linked to the closed tenant CDR; interrupted calls use the last durable usage checkpoint. The account currency and tax policy cannot be changed through this lab configuration once provisioned. Monthly invoice issuance and full settlement are internal APIs, not public HTTP or payment integrations. These are test invoices, not production tax documents.
+
+To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, prepaid and postpaid cutoff, and recovery from saved usage checkpoints.
 
 ## `[provisioning]`
 

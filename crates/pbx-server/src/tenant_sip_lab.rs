@@ -23,8 +23,8 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
-mod prepaid;
-use prepaid::{Prepaid, PrepaidConfig};
+mod billing;
+use billing::{Billing, PostpaidConfig, PrepaidConfig};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,12 +63,13 @@ struct RoutingConfig {
     targets: HashMap<String, SocketAddr>,
     breaker: Option<CarrierBreakerConfig>,
     prepaid: Option<PrepaidConfig>,
+    postpaid: Option<PostpaidConfig>,
 }
 
 struct UdpRouting {
     profile: RoutingProfile,
     targets: HashMap<String, SocketAddr>,
-    prepaid: Option<Prepaid>,
+    billing: Option<Billing>,
 }
 
 impl UdpRouting {
@@ -87,15 +88,15 @@ impl UdpRouting {
         let routes = number
             .and_then(|number| self.profile.rank(&number, SystemTime::now().into()).ok())
             .unwrap_or_default();
-        let Some(prepaid) = &mut self.prepaid else {
+        let Some(billing) = &mut self.billing else {
             return handler.handle_ranked_udp(bytes, peer, &routes, &self.targets);
         };
         let mut outbound = match handler.prepare_prepaid_udp(bytes, peer, &routes, &self.targets) {
             PrepaidDispatch::Immediate(outbound) => outbound,
-            PrepaidDispatch::Reserve(invite) => prepaid.admit(invite, handler).await,
+            PrepaidDispatch::Reserve(invite) => billing.admit(invite, handler).await,
         };
         if let Some(id) = message.header("Call-ID") {
-            outbound.extend(prepaid.observe(handler, id, false).await);
+            outbound.extend(billing.observe(handler, id, false).await);
         }
         outbound
     }
@@ -341,20 +342,31 @@ impl TenantListeners {
                         bail!("tenant trunk targets must be unique loopback endpoints outside the default SIP listener");
                     }
                 }
-                let prepaid = match &config.prepaid {
-                    Some(settings) => Some(
-                        Prepaid::load(tenancy.clone(), &cfg.id, settings)
+                let billing = match (&config.prepaid, &config.postpaid) {
+                    (Some(_), Some(_)) => bail!(
+                        "tenant '{}' cannot enable prepaid and postpaid together",
+                        cfg.id
+                    ),
+                    (Some(settings), None) => Some(
+                        Billing::load_prepaid(tenancy.clone(), &cfg.id, settings)
                             .await
                             .with_context(|| {
                                 format!("cannot initialize lab prepaid for tenant '{}'", cfg.id)
                             })?,
                     ),
-                    None => None,
+                    (None, Some(settings)) => Some(
+                        Billing::load_postpaid(tenancy.clone(), &cfg.id, settings)
+                            .await
+                            .with_context(|| {
+                                format!("cannot initialize lab postpaid for tenant '{}'", cfg.id)
+                            })?,
+                    ),
+                    (None, None) => None,
                 };
                 Some(UdpRouting {
                     profile,
                     targets: config.targets.clone(),
-                    prepaid,
+                    billing,
                 })
             } else {
                 None
@@ -365,8 +377,14 @@ impl TenantListeners {
             bail!("SIP lab peer endpoints cannot overlap a SIP lab listener");
         }
 
-        for (id, ..) in &prepared {
+        for (id, _, _, _, _, routing) in &prepared {
             tenancy.recover_calls(id, unix_ms()).await?;
+            if let Some(billing) = routing.as_ref().and_then(|route| route.billing.as_ref()) {
+                billing
+                    .recover()
+                    .await
+                    .with_context(|| format!("cannot recover lab billing for tenant '{id}'"))?;
+            }
         }
         let listeners = prepared
             .into_iter()
@@ -675,8 +693,8 @@ async fn serve_udp(
     loop {
         let deadline = routing
             .as_ref()
-            .and_then(|route| route.prepaid.as_ref())
-            .and_then(Prepaid::deadline);
+            .and_then(|route| route.billing.as_ref())
+            .and_then(Billing::deadline);
         let outbound = tokio::select! {
             biased;
             _ = async {
@@ -686,8 +704,8 @@ async fn serve_udp(
                 }
             } => {
                 let now = Instant::now();
-                let expired = routing.as_mut().and_then(|route| route.prepaid.as_mut())
-                    .map_or_else(Vec::new, |prepaid| prepaid.expire(&handler, now));
+                let expired = routing.as_mut().and_then(|route| route.billing.as_mut())
+                    .map_or_else(Vec::new, |billing| billing.expire(&handler, now));
                 transactions.send(expired, now)
             }
             _ = tick.tick() => {
@@ -699,8 +717,8 @@ async fn serve_udp(
                         expired.outbound.extend(transactions.send(handled, now));
                     }
                 }
-                if let Some(prepaid) = routing.as_mut().and_then(|route| route.prepaid.as_mut()) {
-                    let handled = prepaid.checkpoint(&handler).await;
+                if let Some(billing) = routing.as_mut().and_then(|route| route.billing.as_mut()) {
+                    let handled = billing.checkpoint(&handler).await;
                     expired.outbound.extend(transactions.send(handled, Instant::now()));
                 }
                 expired.outbound
@@ -758,8 +776,8 @@ async fn serve_udp(
                 let _ = socket.send(&bytes, addr).await;
             }
         }
-        if let Some(prepaid) = routing.as_mut().and_then(|route| route.prepaid.as_mut()) {
-            prepaid.settle().await;
+        if let Some(billing) = routing.as_mut().and_then(|route| route.billing.as_mut()) {
+            billing.settle().await;
         }
     }
 }
@@ -1424,7 +1442,7 @@ mod tests {
                 ("cheap".into(), cheap.local_addr().unwrap()),
                 ("alternate".into(), alternate.local_addr().unwrap()),
             ]),
-            prepaid: None,
+            billing: None,
         };
         let handler = TenantSip::new(
             bind,
@@ -1565,7 +1583,7 @@ mod tests {
                 ("cheap".into(), cheap.local_addr().unwrap()),
                 ("alternate".into(), alternate.local_addr().unwrap()),
             ]),
-            prepaid: None,
+            billing: None,
         };
         let handler = Arc::new(
             TenantSip::new(

@@ -41,8 +41,9 @@ pub use rest::{RestApi, RestConfig};
 pub use saml::{Saml, SamlConfig, SamlConfigError, SamlUserConfig};
 pub use telemetry::Telemetry;
 pub use tenants::{
-    prepaid_charge_micros, PrepaidBalance, PrepaidError, PrepaidQuote, Tenancy, TenancyConfig,
-    TenancyConfigError, TenantCdr,
+    prepaid_charge_micros, PostpaidCredit, PostpaidError, PostpaidInvoice, PostpaidInvoiceItem,
+    PostpaidPolicy, PostpaidTotals, PrepaidBalance, PrepaidError, PrepaidQuote, Tenancy,
+    TenancyConfig, TenancyConfigError, TenantCdr,
 };
 pub use webhook::{
     sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,

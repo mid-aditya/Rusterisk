@@ -99,7 +99,7 @@ def call(port, source, password, phone, phone_password=None, hang_up=True):
             phone.recvfrom(4096)  # BYE
 
 
-def ranked_call(port, source, password, carriers, expected=100, cutoff=False, busy=False):
+def ranked_call(port, source, password, carriers, expected=100, cutoff=False, busy=False, single=False):
     with socket.socket(type=socket.SOCK_DGRAM) as caller:
         caller.bind(("127.0.0.1", 0))
         caller.settimeout(3)
@@ -114,10 +114,12 @@ def ranked_call(port, source, password, carriers, expected=100, cutoff=False, bu
         via = authenticated(caller, port, "INVITE", target, headers, source, password, expected)
         if expected != 100:
             return
-        attempts = [("carrier-a", "55234", "486 Busy Here")] if busy else [
-            ("carrier-a", "55234", "503 Service Unavailable"),
-            ("carrier-b", "66234", "200 OK"),
-        ]
+        if busy:
+            attempts = [("carrier-a", "55234", "486 Busy Here")]
+        elif single:
+            attempts = [("carrier-a", "55234", "200 OK")]
+        else:
+            attempts = [("carrier-a", "55234", "503 Service Unavailable"), ("carrier-b", "66234", "200 OK")]
         for carrier, rewrite, status in attempts:
             sock = carriers[carrier]
             invite, forwarded = receive(sock, port)
@@ -142,9 +144,9 @@ def ranked_call(port, source, password, carriers, expected=100, cutoff=False, bu
             send(caller, port, f"ACK {target} SIP/2.0", {
                 **headers, "To": reply["to"], "Via": fresh_via(caller), "CSeq": "2 ACK",
             })
-            ack, _ = receive(carriers["carrier-b"], port)
+            ack, _ = receive(sock, port)
             assert ack.startswith("ACK "), ack
-            for endpoint in (caller, carriers["carrier-b"]):
+            for endpoint in (caller, sock):
                 bye, bye_headers = receive(endpoint, port)
                 assert bye.startswith("BYE "), bye
                 assert bye_headers["call-id"] == headers["Call-ID"], bye_headers
@@ -257,6 +259,13 @@ platform_subjects = ["operator"]
                     "headers": [{"action": "set", "name": "X-Rusterisk-Route-Carrier", "value": carrier}],
                 })
             req("/api/v1/tenants/lab-a/routing-profiles/wholesale", "PUT", operator, profile)
+            req("/api/v1/tenants/lab-b/rate-decks/carrier-a", "PUT", operator, {"rates": [{
+                "prefix": "1", "currency": "USD", "micros_per_minute": 200,
+                "effective_from": "1970-01-01T00:00:00Z",
+            }]})
+            req("/api/v1/tenants/lab-b/routing-profiles/wholesale", "PUT", operator, {
+                "currency": "USD", "carriers": [c for c in profile["carriers"] if c["id"] == "carrier-a"],
+            })
         passwords = {}
         with contextlib.ExitStack() as clients:
             carriers = {key: clients.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for key in ("carrier-a", "carrier-b")}
@@ -342,9 +351,64 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
                     assert balance == (5000 - checkpoint_ms, 0), balance
                     cdr = db.execute("SELECT c.call_id, c.ended_ms FROM console_tenant_cdrs c JOIN console_tenant_interrupted_calls i USING (tenant_id, id) WHERE c.tenant_id = ? AND c.id = ?", ("lab-a", reference)).fetchone()
                     assert cdr and cdr[0] == "ranked-smoke" and cdr[1] > 0, cdr
+
+            postpaid_carrier = clients.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+            postpaid_carrier.bind(("127.0.0.1", 0))
+            postpaid_carrier.settimeout(3)
+            postpaid = {"carrier-a": postpaid_carrier}
+            postpaid_config = recovery_config + f'''
+[sip_lab_tenant.routing]
+profile = "wholesale"
+targets = {{ carrier-a = "127.0.0.1:{postpaid_carrier.getsockname()[1]}" }}
+[sip_lab_tenant.routing.postpaid]
+currency = "USD"
+minor_digits = 6
+tax_basis_points = 1000
+limit_minor = 660
+rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_from = "1970-01-01T00:00:00Z" }}]
+'''
+            with boot(root, postpaid_config, env):
+                ranked_call(b_port, "1003", passwords["lab-b", "1003"], postpaid, single=True, cutoff=True)
+                ranked_call(b_port, "1003", passwords["lab-b", "1003"], postpaid, expected=402)
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    for _ in range(40):
+                        usage = db.execute('''SELECT u.net_micros, p.authorized_ms, c.answered_ms
+                            FROM console_postpaid_items u
+                            JOIN console_postpaid_call_pricing p ON p.tenant_id = u.tenant_id AND p.reference = u.cdr_id
+                            JOIN console_tenant_cdrs c ON c.tenant_id = u.tenant_id AND c.id = u.cdr_id
+                            WHERE u.tenant_id = ?''', ("lab-b",)).fetchone()
+                        if usage:
+                            break
+                        time.sleep(0.05)
+                    assert usage and usage[:2] == (600, 600) and usage[2] is not None, usage
+            postpaid_config = postpaid_config.replace("limit_minor = 660\n", "limit_minor = 5500\n")
+            with boot(root, postpaid_config, env):
+                ranked_call(b_port, "1003", passwords["lab-b", "1003"], postpaid, single=True)
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    for _ in range(20):
+                        checkpoint = db.execute('''SELECT p.checkpoint_ms FROM console_postpaid_call_pricing p
+                            JOIN console_postpaid_reservations r USING (tenant_id, reference)
+                            WHERE p.tenant_id = ? AND r.charged_micros IS NULL''', ("lab-b",)).fetchone()
+                        if checkpoint and checkpoint[0] > 0:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError("active postpaid call did not reach its first checkpoint")
+            with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                reference, checkpoint_ms = db.execute('''SELECT p.reference, p.checkpoint_ms FROM console_postpaid_call_pricing p
+                    JOIN console_postpaid_reservations r USING (tenant_id, reference)
+                    WHERE p.tenant_id = ? AND r.charged_micros IS NULL''', ("lab-b",)).fetchone()
+            with boot(root, postpaid_config, env):
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
+                    item = db.execute('''SELECT u.net_micros FROM console_postpaid_items u
+                        JOIN console_tenant_interrupted_calls i ON i.tenant_id = u.tenant_id AND i.id = u.cdr_id
+                        WHERE u.tenant_id = ? AND u.cdr_id = ?''', ("lab-b", reference)).fetchone()
+                    assert item == (checkpoint_ms,), item
+                    assert db.execute("SELECT reserved_minor FROM console_postpaid_accounts WHERE tenant_id = ?", ("lab-b",)).fetchone() == (0,)
     print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
     print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")
     print("PASS: prepaid released unanswered credit, ended both legs at the credit limit, blocked new outbound calls, and settled only saved usage after restart")
+    print("PASS: postpaid enforced the tax-inclusive limit, linked usage to its tenant CDR, and recovered the interrupted charge")
 
 
 if __name__ == "__main__":

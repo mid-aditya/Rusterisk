@@ -171,6 +171,16 @@ Proposed pilot: opt-in for tenant outbound UDP loopback calls only, with test cr
 
 Decision to confirm: use a separate retail deck and cumulative micro-unit rounding for the lab pilot, rather than charging the carrier purchase rate. The cutoff should be enforced by live signaling, not by a later CDR report.
 
+## Wholesale: R-1006 Postpaid credit limits and invoices
+
+Proposed pilot: opt-in postpaid accounts for ranked tenant UDP loopback calls, separate from prepaid accounts. Reuse the pinned retail rate and tenant CDR reference. Keep one currency per account; no conversion, payment integration, or legally compliant tax invoice is claimed.
+
+1. **Credit limit and live exposure.** Reserve credit before sending the first ranked INVITE. Include active reservations, settled but unbilled usage, and unpaid invoice amounts in exposure. Move charges between those buckets atomically so issuing an invoice never releases credit or counts the same usage twice. Include estimated tax in the admission check. Verify concurrent calls, exhausted credit, retry under one reservation, and tenant separation.
+2. **Invoice and tax snapshot.** Issue an immutable lab invoice for a closed UTC calendar month with one item per settled CDR, unique per tenant and call. Calculate unbilled exposure per posting month so issuance transfers exactly the same amount. Repeating invoice creation for the same month must not issue a duplicate or re-invoice usage. Post late usage to the next month with no issued invoice, keeping the original CDR end timestamp. Store the tax rate, currency precision, subtotal, tax, and total with the invoice. Proposed rounding: sum usage in micro-units, round the subtotal to the configured billing unit, then apply the explicitly configured tax rate to that subtotal and round once. Use integer arithmetic throughout.
+3. **Reconciliation and recovery.** Reconcile all issued lines to the CDR UUID and pinned rate, including interrupted calls settled at the last durable checkpoint. Verify period boundaries, rounding, restart, and that an idempotent operator settlement releases credit only once. Run a lab smoke test with two tenants before calling the pilot complete.
+
+Lab tax policy: configure one flat, exclusive tax rate explicitly for each account, including `0%`. Round the subtotal and then tax half up in the configured minor unit. The admission hold rounds upward to cover the maximum increase in the rounded subtotal and tax. This is a test invoice policy, not a default for any jurisdiction or a production tax document.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |

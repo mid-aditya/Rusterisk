@@ -91,6 +91,14 @@
 - [x] Enforce reservation, charging from answer, release on failure, and live cutoff on the ranked UDP route.
 - [x] Verify lab restart recovery, linkage to the interrupted CDR, and tenant separation in the binary smoke test.
 
+## Wholesale: R-1006
+
+- [x] Define the lab tax and invoice rounding policy: explicit flat tax, subtotal and tax rounded half up in billing minor units.
+- [x] Persist postpaid credit limits and move tax-aware holds to unbilled exposure atomically.
+- [x] Move invoiced usage into unpaid exposure atomically and apply trusted settlement idempotently.
+- [x] Issue immutable, idempotent monthly lab invoices with tax snapshots and CDR-linked items.
+- [x] Connect postpaid credit admission, pinned pricing, and recovery to the ranked UDP listener; verify tenant CDR reconciliation in the binary smoke test.
+
 ## Roadmap 3: Advanced Features & Operations
 
 ### Phase 3.1: Voicemail (`pbx-voicemail` — new crate)
