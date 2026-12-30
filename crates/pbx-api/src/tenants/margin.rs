@@ -1,4 +1,6 @@
-use sqlx::SqlitePool;
+use std::time::Duration;
+
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::{valid_id, Tenancy};
@@ -14,6 +16,8 @@ pub struct WholesaleCostBasis {
 pub enum WholesaleCostError {
     #[error("invalid wholesale cost basis")]
     Invalid,
+    #[error("too many calls for a complete margin report; narrow the time range")]
+    ReportLimit,
     #[error("no billing reservation for this tenant and call")]
     Unreserved,
     #[error("the answering carrier's cost basis is already pinned")]
@@ -21,6 +25,9 @@ pub enum WholesaleCostError {
     #[error("wholesale cost store unavailable: {0}")]
     Database(#[from] sqlx::Error),
 }
+
+mod report;
+pub use report::{BilledDuration, MarginLine, MarginReport, MarginStatus, MarginTotals};
 
 pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -32,6 +39,32 @@ pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS console_wholesale_billed_duration (
+            tenant_id TEXT NOT NULL REFERENCES console_tenants(id), reference TEXT NOT NULL,
+            seconds INTEGER NOT NULL CHECK (seconds >= 0),
+            nanos INTEGER NOT NULL CHECK (nanos BETWEEN 0 AND 999999999),
+            from_checkpoint INTEGER NOT NULL CHECK (from_checkpoint IN (0, 1)),
+            PRIMARY KEY (tenant_id, reference))",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn save_billed_duration(
+    tx: &mut Transaction<'_, Sqlite>,
+    tenant: &str,
+    reference: &str,
+    elapsed: Duration,
+    from_checkpoint: bool,
+) -> Result<(), sqlx::Error> {
+    let seconds =
+        i64::try_from(elapsed.as_secs()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    sqlx::query("INSERT INTO console_wholesale_billed_duration (tenant_id, reference, seconds, nanos, from_checkpoint)
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant_id, reference) DO NOTHING")
+        .bind(tenant).bind(reference).bind(seconds).bind(i64::from(elapsed.subsec_nanos())).bind(from_checkpoint)
+        .execute(&mut **tx).await?;
     Ok(())
 }
 

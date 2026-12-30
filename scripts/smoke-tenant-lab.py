@@ -346,15 +346,16 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
                     ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, expected=402)
                     wait_balance((0, 0))
                     for _ in range(20):
-                        cost = db.execute('''SELECT w.carrier, w.currency, w.micros_per_minute
+                        cost = db.execute('''SELECT w.carrier, w.currency, w.micros_per_minute, d.seconds, d.nanos, d.from_checkpoint
                             FROM console_wholesale_cost_basis w
+                            JOIN console_wholesale_billed_duration d USING (tenant_id, reference)
                             JOIN console_prepaid_reservations r USING (tenant_id, reference)
                             JOIN console_tenant_cdrs c ON c.tenant_id = w.tenant_id AND c.id = w.reference
                             WHERE w.tenant_id = ? AND r.charged_micros = ? AND c.ended_ms > 0''', ("lab-a", 600)).fetchone()
                         if cost:
                             break
                         time.sleep(0.05)
-                    assert cost == ("carrier-b", "USD", 300), cost
+                    assert cost == ("carrier-b", "USD", 300, 0, 600_000_000, 0), cost
 
             recovery_config = config.replace("74c69348-41af-4215-ba60-fc95f5afc0f9", "b144e5e6-6244-4ae8-9bd6-1ddb866128ac").replace("credit_micros = 600\n", "credit_micros = 5000\n")
             with boot(root, recovery_config, env):
@@ -437,6 +438,8 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
                         JOIN console_tenant_interrupted_calls i ON i.tenant_id = u.tenant_id AND i.id = u.cdr_id
                         WHERE u.tenant_id = ? AND u.cdr_id = ?''', ("lab-b", reference)).fetchone()
                     assert item == (checkpoint_ms,), item
+                    duration = db.execute("SELECT seconds, nanos, from_checkpoint FROM console_wholesale_billed_duration WHERE tenant_id = ? AND reference = ?", ("lab-b", reference)).fetchone()
+                    assert duration == (checkpoint_ms // 1000, (checkpoint_ms % 1000) * 1_000_000, 1), duration
                     assert db.execute("SELECT reserved_minor FROM console_postpaid_accounts WHERE tenant_id = ?", ("lab-b",)).fetchone() == (0,)
     print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
     print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")

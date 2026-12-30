@@ -108,8 +108,8 @@
 ## Wholesale: R-1008
 
 - [x] Persist the wholesale rate of the answering carrier for billed lab calls, including after failover.
-- [ ] Reconcile retail charge, measured duration, and wholesale cost by tenant and CDR UUID; retain recovery and missing-data states.
-- [ ] Verify margin totals and reconciliation across multiple carriers and tenants; document the lab scope.
+- [x] Reconcile retail charge, measured duration, and wholesale cost by tenant and CDR UUID; retain recovery and missing-data states.
+- [x] Verify margin totals and reconciliation across multiple carriers and tenants; document the lab scope.
 
 ## Roadmap 3: Advanced Features & Operations
 

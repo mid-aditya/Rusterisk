@@ -25,7 +25,10 @@ mod postpaid;
 mod prepaid;
 mod rates;
 mod routing;
-pub use margin::{WholesaleCostBasis, WholesaleCostError};
+pub use margin::{
+    BilledDuration, MarginLine, MarginReport, MarginStatus, MarginTotals, WholesaleCostBasis,
+    WholesaleCostError,
+};
 pub use postpaid::{
     PostpaidCredit, PostpaidError, PostpaidInvoice, PostpaidInvoiceItem, PostpaidPolicy,
     PostpaidTotals,

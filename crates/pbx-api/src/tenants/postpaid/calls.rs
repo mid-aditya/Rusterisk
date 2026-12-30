@@ -175,6 +175,17 @@ impl Tenancy {
         reference: Uuid,
         elapsed_ms: u64,
     ) -> Result<(), PostpaidError> {
+        self.finish_postpaid_usage(tenant, reference, elapsed_ms, false)
+            .await
+    }
+
+    async fn finish_postpaid_usage(
+        &self,
+        tenant: &str,
+        reference: Uuid,
+        elapsed_ms: u64,
+        from_checkpoint: bool,
+    ) -> Result<(), PostpaidError> {
         let key = reference.to_string();
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let pinned = pricing(&mut tx, tenant, &key).await?;
@@ -190,25 +201,34 @@ impl Tenancy {
         }
         if pinned.final_ms.is_none() {
             sqlx::query("UPDATE console_postpaid_call_pricing SET final_ms = ? WHERE tenant_id = ? AND reference = ?")
-                .bind(elapsed_ms as i64).bind(tenant).bind(key).execute(&mut *tx).await?;
+                .bind(elapsed_ms as i64).bind(tenant).bind(&key).execute(&mut *tx).await?;
         }
+        let elapsed = Duration::from_millis(elapsed_ms);
+        crate::tenants::margin::save_billed_duration(
+            &mut tx,
+            tenant,
+            &key,
+            elapsed,
+            from_checkpoint,
+        )
+        .await?;
         tx.commit().await?;
-        let charge = prepaid_charge_micros(pinned.rate_micros, Duration::from_millis(elapsed_ms))
-            .ok_or(PostpaidError::Invalid)?;
+        let charge =
+            prepaid_charge_micros(pinned.rate_micros, elapsed).ok_or(PostpaidError::Invalid)?;
         self.settle_postpaid(tenant, reference, charge).await
     }
 
     /// Run under the SIP writer lock, after closing interrupted CDRs and before starting listeners.
     pub async fn recover_postpaid_calls(&self, tenant: &str) -> Result<(), PostpaidError> {
-        let calls: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT p.reference, COALESCE(p.final_ms, p.checkpoint_ms)
+        let calls: Vec<(String, i64, bool)> = sqlx::query_as(
+            "SELECT p.reference, COALESCE(p.final_ms, p.checkpoint_ms), p.final_ms IS NULL
              FROM console_postpaid_call_pricing p JOIN console_postpaid_reservations r USING (tenant_id, reference)
              WHERE p.tenant_id = ? AND r.charged_micros IS NULL",
         ).bind(tenant).fetch_all(&self.db).await?;
-        for (reference, millis) in calls {
+        for (reference, millis, from_checkpoint) in calls {
             let reference = Uuid::parse_str(&reference).map_err(|_| PostpaidError::Invalid)?;
             let elapsed = u64::try_from(millis).map_err(|_| PostpaidError::Invalid)?;
-            self.finish_postpaid_call(tenant, reference, elapsed)
+            self.finish_postpaid_usage(tenant, reference, elapsed, from_checkpoint)
                 .await?;
         }
         Ok(())

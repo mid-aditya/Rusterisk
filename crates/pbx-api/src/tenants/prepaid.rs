@@ -524,6 +524,10 @@ impl Tenancy {
         let charge = prepaid_charge_micros(pinned.quote.micros_per_minute, elapsed)
             .ok_or(PrepaidError::Invalid)?;
         settle_funds(&mut tx, tenant, &reference, charge).await?;
+        if !pinned.settled {
+            super::margin::save_billed_duration(&mut tx, tenant, &reference, elapsed, false)
+                .await?;
+        }
         tx.commit().await?;
         Ok(charge)
     }
@@ -541,10 +545,12 @@ impl Tenancy {
         .bind(tenant).fetch_all(&mut *tx).await?;
         for (reference, rate, checkpoint) in &open {
             let rate = u64::try_from(*rate).map_err(|_| PrepaidError::RetailDeck)?;
-            let elapsed = u64::try_from(*checkpoint).map_err(|_| PrepaidError::Invalid)?;
-            let charge = prepaid_charge_micros(rate, Duration::from_millis(elapsed))
-                .ok_or(PrepaidError::Invalid)?;
+            let elapsed = Duration::from_millis(
+                u64::try_from(*checkpoint).map_err(|_| PrepaidError::Invalid)?,
+            );
+            let charge = prepaid_charge_micros(rate, elapsed).ok_or(PrepaidError::Invalid)?;
             settle_funds(&mut tx, tenant, reference, charge).await?;
+            super::margin::save_billed_duration(&mut tx, tenant, reference, elapsed, true).await?;
         }
         tx.commit().await?;
         Ok(open.len())
