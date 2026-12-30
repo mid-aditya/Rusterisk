@@ -532,6 +532,8 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Listener ranked UDP mendukung postpaid sebagai alternatif prepaid. Harga jual dikunci sebelum INVITE pertama; limit bruto termasuk estimasi pajak mengendalikan waktu berbayar. Saat limit habis, kedua leg menerima BYE dan panggilan keluar berikutnya mendapat `402`. Pemakaian final menunggu CDR tertutup; recovery menagih durasi final yang tersimpan atau checkpoint terakhir.
   - MSVC `sip_lab` dan smoke test binary lulus: dua tenant dengan mode billing terpisah, cutoff postpaid pada limit termasuk pajak, penolakan panggilan berikutnya, tautan biaya ke CDR, dan pemulihan charge yang terputus. Invoice dan settlement tetap API internal lab, tanpa pembayaran atau dokumen pajak produksi.
 - [ ] **R-1007** Batas CPS/konkurensi per tenant/trunk
+  - Limit opt-in per listener tenant UDP: `max_cps` untuk INVITE awal terautentikasi dalam jendela satu detik dan `max_concurrent` untuk panggilan hidup. Penolakan mengembalikan `503` dengan `Retry-After: 1`. Panggilan yang dilanjutkan setelah reservasi billing tidak dihitung dua kali; limit lisensi dan trunk global tidak diubah.
+  - Tes MSVC `pbx-sip --lib tenant_admission` dan `pbx-server --bin pbx-server sip_lab` lulus. Tes soket memverifikasi panggilan kedua ditolak saat slot terisi dan panggilan berikutnya diterima setelah BYE. Limit per carrier tenant belum terhubung.
 - [ ] **R-1008** Laporan margin + rekonsiliasi
 - [ ] **R-1009** API wholesale saldo/CDR/rate
 

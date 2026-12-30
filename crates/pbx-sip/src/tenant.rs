@@ -12,7 +12,7 @@ use pbx_core::registry::Registry;
 use pbx_core::{ContactBinding, CoreError, Event, Transport};
 use tokio::sync::broadcast;
 
-pub use crate::handler::{CarrierBreakerConfig, CarrierMetrics};
+pub use crate::handler::{CarrierBreakerConfig, CarrierMetrics, TenantLimits};
 use crate::handler::{WholesaleAdmission, WholesaleHop};
 use crate::{
     parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler, SipMessage,
@@ -163,6 +163,14 @@ impl TenantSip {
 
     pub fn handle_udp(&self, datagram: &[u8], peer: SocketAddr) -> Vec<Outbound> {
         self.handler.handle(datagram, peer)
+    }
+
+    pub fn with_tenant_limits(mut self, config: TenantLimits) -> Result<Self, CoreError> {
+        let config = config
+            .validate()
+            .map_err(|error| CoreError::InvalidConfig(error.into()))?;
+        self.handler = self.handler.with_tenant_limits(config);
+        Ok(self)
     }
 
     pub fn with_carrier_breaker(mut self, config: CarrierBreakerConfig) -> Result<Self, CoreError> {

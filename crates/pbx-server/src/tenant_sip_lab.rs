@@ -13,7 +13,7 @@ use pbx_license::LicenseManager;
 use pbx_media::sdp::SdpSession;
 use pbx_media::srtp::SrtpCryptoSuite;
 use pbx_sip::message::response_to;
-use pbx_sip::tenant::{CarrierBreakerConfig, PrepaidDispatch, TenantSip};
+use pbx_sip::tenant::{CarrierBreakerConfig, PrepaidDispatch, TenantLimits, TenantSip};
 use pbx_sip::{
     cseq_method, parameter, parse_message, uri_user, DrainController, InboundMessage, Method,
     Outbound, SharedCallAdmission, SipMessage, TransactionLayer, TransportHub, UdpTransport,
@@ -34,6 +34,7 @@ pub struct TenantConfig {
     pub account: Vec<AccountConfig>,
     tls: Option<TlsPilot>,
     routing: Option<RoutingConfig>,
+    limits: Option<TenantLimits>,
     voicemail_dir: Option<PathBuf>,
     #[serde(default)]
     voicemail_extensions: Vec<String>,
@@ -242,6 +243,14 @@ impl TenantListeners {
             let mut handler = TenantSip::new(cfg.bind, cfg.bind.ip(), cfg.bind.ip(), accounts)?
                 .with_call_policy(drain.clone(), license.clone())
                 .with_shared_call_admission(admission.clone());
+            if let Some(limits) = cfg.limits {
+                if cfg.tls.is_some() {
+                    bail!("tenant INVITE limits require a UDP loopback listener");
+                }
+                handler = handler
+                    .with_tenant_limits(limits)
+                    .with_context(|| format!("invalid INVITE limits for tenant '{}'", cfg.id))?;
+            }
             match (&cfg.voicemail_dir, cfg.voicemail_extensions.as_slice()) {
                 (None, []) => {}
                 (Some(dir), extensions) if !extensions.is_empty() => {
@@ -1454,6 +1463,11 @@ mod tests {
             )],
         )
         .unwrap()
+        .with_tenant_limits(TenantLimits {
+            max_cps: None,
+            max_concurrent: Some(1),
+        })
+        .unwrap()
         .with_carrier_breaker(CarrierBreakerConfig {
             sample_window: 2,
             min_samples: 1,
@@ -1526,6 +1540,14 @@ mod tests {
         assert_eq!(successful.asr(), Some(1.0));
         assert_eq!(successful.average_call_duration_secs(), None);
         assert!(handler.carrier_metrics("other").is_none());
+
+        let mut limited = invite.clone();
+        limited.set_header("Via", &via(&caller));
+        limited.set_header("Call-ID", "tenant-concurrency-limit");
+        let rejected = authenticate(&caller, bind, limited, "1002", "test-only-password").await;
+        assert_eq!(rejected.status_code(), Some(503));
+        assert_eq!(rejected.header("Retry-After"), Some("1"));
+        assert_eq!(handler.carrier_metrics("alternate").unwrap().attempts, 1);
 
         for (method, cseq) in [(Method::Ack, "2 ACK"), (Method::Bye, "3 BYE")] {
             let mut request = SipMessage::new_request(method.clone(), "sip:1234@localhost");

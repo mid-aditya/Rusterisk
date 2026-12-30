@@ -51,11 +51,14 @@ use crate::trunk::{TrunkLimitError, TrunkLimits};
 mod carrier_breaker;
 mod carrier_metrics;
 mod control;
+mod tenant_admission;
 mod voicemail;
 pub use carrier_breaker::CarrierBreakerConfig;
 use carrier_metrics::CarrierAccounting;
 pub use carrier_metrics::CarrierMetrics;
 pub use control::{CallControlError, OriginateOutcome};
+use tenant_admission::TenantAdmission;
+pub use tenant_admission::TenantLimits;
 
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -660,6 +663,7 @@ pub struct SipHandler {
     drain: DrainController,
     license: Option<Arc<LicenseManager>>,
     shared_admission: Option<Arc<SharedCallAdmission>>,
+    tenant_admission: Option<Mutex<TenantAdmission>>,
 }
 
 type CallScopes = Vec<Weak<DashMap<String, CallLeg>>>;
@@ -719,6 +723,7 @@ impl SipHandler {
             drain: DrainController::new(),
             license: None,
             shared_admission: None,
+            tenant_admission: None,
         }
     }
 
@@ -1216,6 +1221,11 @@ impl SipHandler {
             fwd.set_header("P-Asserted-Identity", &base);
         }
         fwd
+    }
+
+    pub(crate) fn with_tenant_limits(mut self, limits: TenantLimits) -> Self {
+        self.tenant_admission = Some(Mutex::new(TenantAdmission::new(limits)));
+        self
     }
 
     pub(crate) fn with_carrier_accounting(mut self) -> Self {
@@ -3001,8 +3011,34 @@ impl SipHandler {
             }
         }
 
+        let mut tenant_admission = self
+            .tenant_admission
+            .as_ref()
+            .map(|state| state.lock().unwrap_or_else(|error| error.into_inner()));
         if self.require_account_auth && self.find_caller_key(call_id).is_some() {
             return self.reject(msg, peer, 482, "Loop Detected");
+        }
+        if let Some(limits) = tenant_admission.as_mut() {
+            let active = if limits.config.max_concurrent.is_some() {
+                self.dialogs
+                    .iter()
+                    .filter(|leg| {
+                        leg.dialog.role == DialogRole::Uas
+                            && leg.dialog.state != CallState::Terminated
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if let Err(limit) = limits.check(active, prepaid_reference.is_none(), Instant::now()) {
+                debug!(?limit, "tenant INVITE limit reached");
+                let mut response = response_to(msg, 503, "Service Unavailable");
+                response.set_header("Retry-After", "1");
+                return vec![Outbound {
+                    bytes: response.into_bytes(),
+                    addr: peer,
+                }];
+            }
         }
         if self.tenant_mailboxes.contains(&target) {
             return self.route_voicemail_invite(msg, peer, call_id, &target, &target);
