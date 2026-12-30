@@ -20,10 +20,12 @@ use sqlx::SqlitePool;
 use crate::auth::Claims;
 use crate::ws::WsState;
 
+mod margin;
 mod postpaid;
 mod prepaid;
 mod rates;
 mod routing;
+pub use margin::{WholesaleCostBasis, WholesaleCostError};
 pub use postpaid::{
     PostpaidCredit, PostpaidError, PostpaidInvoice, PostpaidInvoiceItem, PostpaidPolicy,
     PostpaidTotals,
@@ -135,6 +137,7 @@ impl Tenancy {
         routing::migrate(&db).await?;
         prepaid::migrate(&db).await?;
         postpaid::migrate(&db).await?;
+        margin::migrate(&db).await?;
         Ok(Self {
             platform,
             db,

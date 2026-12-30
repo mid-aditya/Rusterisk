@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use pbx_acd::rate_deck::{Rate, RateDeck};
-use pbx_api::{PostpaidError, PostpaidPolicy, PrepaidError, Tenancy};
+use pbx_api::{PostpaidError, PostpaidPolicy, PrepaidError, Tenancy, WholesaleCostBasis};
 use pbx_core::model::CallState;
 use pbx_sip::tenant::{PendingPrepaidInvite, TenantSip};
 use pbx_sip::Outbound;
@@ -310,6 +310,33 @@ impl Billing {
                     let outbound = handler.end_ranked_call(id);
                     self.finish(id, now);
                     return outbound;
+                }
+                if call.answered.is_none() {
+                    if let Some(rate) = handler.answered_carrier_rate(id) {
+                        let cost = WholesaleCostBasis {
+                            carrier: rate.carrier,
+                            currency: rate.currency,
+                            micros_per_minute: rate.micros_per_minute,
+                        };
+                        match before_deadline(
+                            self.deadline(),
+                            self.tenancy.pin_wholesale_cost_basis(
+                                &self.tenant,
+                                call.reference,
+                                &cost,
+                            ),
+                        )
+                        .await
+                        {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                warn!(tenant = %self.tenant, %error, "could not pin carrier cost basis")
+                            }
+                            None => {
+                                warn!(tenant = %self.tenant, "carrier cost basis journal exceeded the billing deadline")
+                            }
+                        }
+                    }
                 }
                 let elapsed = call.elapsed(now).as_millis() as u64;
                 let result =

@@ -105,6 +105,12 @@
 - [x] Apply optional limits per mapped tenant carrier to initial selection and failover without changing global trunk policy.
 - [x] Verify carrier slot transfer and release on final failure, CANCEL, timeout, billing cutoff, and BYE using targeted SIP tests and the binary smoke test.
 
+## Wholesale: R-1008
+
+- [x] Persist the wholesale rate of the answering carrier for billed lab calls, including after failover.
+- [ ] Reconcile retail charge, measured duration, and wholesale cost by tenant and CDR UUID; retain recovery and missing-data states.
+- [ ] Verify margin totals and reconciliation across multiple carriers and tenants; document the lab scope.
+
 ## Roadmap 3: Advanced Features & Operations
 
 ### Phase 3.1: Voicemail (`pbx-voicemail` — new crate)

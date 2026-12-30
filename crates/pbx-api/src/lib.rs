@@ -43,7 +43,7 @@ pub use telemetry::Telemetry;
 pub use tenants::{
     prepaid_charge_micros, PostpaidCredit, PostpaidError, PostpaidInvoice, PostpaidInvoiceItem,
     PostpaidPolicy, PostpaidTotals, PrepaidBalance, PrepaidError, PrepaidQuote, Tenancy,
-    TenancyConfig, TenancyConfigError, TenantCdr,
+    TenancyConfig, TenancyConfigError, TenantCdr, WholesaleCostBasis, WholesaleCostError,
 };
 pub use webhook::{
     sign_payload, verify_signature, WebhookConfig, WebhookDelivery, WebhookEndpoint, WebhookEvent,

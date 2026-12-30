@@ -345,6 +345,16 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
                     ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, cutoff=True)
                     ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, expected=402)
                     wait_balance((0, 0))
+                    for _ in range(20):
+                        cost = db.execute('''SELECT w.carrier, w.currency, w.micros_per_minute
+                            FROM console_wholesale_cost_basis w
+                            JOIN console_prepaid_reservations r USING (tenant_id, reference)
+                            JOIN console_tenant_cdrs c ON c.tenant_id = w.tenant_id AND c.id = w.reference
+                            WHERE w.tenant_id = ? AND r.charged_micros = ? AND c.ended_ms > 0''', ("lab-a", 600)).fetchone()
+                        if cost:
+                            break
+                        time.sleep(0.05)
+                    assert cost == ("carrier-b", "USD", 300), cost
 
             recovery_config = config.replace("74c69348-41af-4215-ba60-fc95f5afc0f9", "b144e5e6-6244-4ae8-9bd6-1ddb866128ac").replace("credit_micros = 600\n", "credit_micros = 5000\n")
             with boot(root, recovery_config, env):
@@ -399,6 +409,11 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
                             break
                         time.sleep(0.05)
                     assert usage and usage[:2] == (600, 600) and usage[2] is not None, usage
+                    cost = db.execute('''SELECT w.carrier, w.currency, w.micros_per_minute
+                        FROM console_wholesale_cost_basis w
+                        JOIN console_postpaid_items i ON i.tenant_id = w.tenant_id AND i.cdr_id = w.reference
+                        WHERE w.tenant_id = ?''', ("lab-b",)).fetchone()
+                    assert cost == ("carrier-a", "USD", 200), cost
             postpaid_config = postpaid_config.replace("limit_minor = 660\n", "limit_minor = 5500\n")
             with boot(root, postpaid_config, env):
                 ranked_call(b_port, "1003", passwords["lab-b", "1003"], postpaid, single=True)
@@ -428,6 +443,7 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
     print("PASS: prepaid released unanswered credit, ended both legs at the credit limit, blocked new outbound calls, and settled only saved usage after restart")
     print("PASS: postpaid enforced the tax-inclusive limit, linked usage to its tenant CDR, and recovered the interrupted charge")
     print("PASS: configured carrier limits allowed slot reuse after CANCEL and final failure")
+    print("PASS: billed calls persisted the answering carrier and its wholesale rate, including after failover")
 
 
 if __name__ == "__main__":

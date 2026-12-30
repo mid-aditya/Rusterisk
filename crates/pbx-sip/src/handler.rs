@@ -55,7 +55,7 @@ mod tenant_admission;
 mod voicemail;
 pub use carrier_breaker::CarrierBreakerConfig;
 use carrier_metrics::CarrierAccounting;
-pub use carrier_metrics::CarrierMetrics;
+pub use carrier_metrics::{AnsweredCarrierRate, CarrierMetrics};
 pub use control::{CallControlError, OriginateOutcome};
 use tenant_admission::TenantAdmission;
 pub use tenant_admission::TenantLimits;
@@ -94,6 +94,8 @@ pub(crate) struct WholesaleHop {
     pub(crate) target: SocketAddr,
     pub(crate) number: String,
     pub(crate) headers: Vec<HeaderEdit>,
+    pub(crate) rate_currency: String,
+    pub(crate) rate_micros_per_minute: u64,
 }
 
 impl WholesaleHop {
@@ -1260,7 +1262,13 @@ impl SipHandler {
         let now = Instant::now();
         while let Some(hop) = hops.pop_front() {
             let allowed = accounting.as_mut().is_none_or(|state| match attempt_key {
-                Some(key) => state.start(key, &hop.carrier, now),
+                Some(key) => {
+                    if !state.start(key, &hop.carrier, now) {
+                        return false;
+                    }
+                    state.pin_rate(key, &hop.rate_currency, hop.rate_micros_per_minute);
+                    true
+                }
                 None => state.allows(&hop.carrier, now),
             });
             if allowed {
@@ -1328,6 +1336,12 @@ impl SipHandler {
     pub(crate) fn ranked_call_state(&self, call_id: &str) -> Option<CallState> {
         let key = self.find_caller_key(call_id)?;
         self.dialogs.get(&key).map(|leg| leg.dialog.state)
+    }
+
+    pub(crate) fn answered_carrier_rate(&self, call_id: &str) -> Option<AnsweredCarrierRate> {
+        let key = self.find_caller_key(call_id)?;
+        let carrier_key = self.dialogs.get(&key)?.peer_key.clone();
+        self.carrier_accounting()?.answered_rate(&carrier_key)
     }
 
     pub(crate) fn end_ranked_call(&self, call_id: &str) -> Vec<Outbound> {

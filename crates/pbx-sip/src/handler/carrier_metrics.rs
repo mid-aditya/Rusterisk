@@ -25,8 +25,16 @@ impl CarrierMetrics {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnsweredCarrierRate {
+    pub carrier: String,
+    pub currency: String,
+    pub micros_per_minute: u64,
+}
+
 struct Attempt {
     carrier: String,
+    rate: Option<(String, u64)>,
     answered_at: Option<Instant>,
     generation: Option<u64>,
 }
@@ -97,11 +105,31 @@ impl CarrierAccounting {
             key.to_owned(),
             Attempt {
                 carrier: carrier.to_owned(),
+                rate: None,
                 answered_at: None,
                 generation,
             },
         );
         true
+    }
+
+    pub(super) fn pin_rate(&mut self, key: &str, currency: &str, micros_per_minute: u64) {
+        if let Some(attempt) = self.active.get_mut(key) {
+            attempt
+                .rate
+                .get_or_insert_with(|| (currency.to_owned(), micros_per_minute));
+        }
+    }
+
+    pub(super) fn answered_rate(&self, key: &str) -> Option<AnsweredCarrierRate> {
+        let attempt = self.active.get(key)?;
+        attempt.answered_at?;
+        let (currency, micros_per_minute) = attempt.rate.as_ref()?;
+        Some(AnsweredCarrierRate {
+            carrier: attempt.carrier.clone(),
+            currency: currency.clone(),
+            micros_per_minute: *micros_per_minute,
+        })
     }
 
     pub(super) fn final_response(&mut self, key: &str, status: u16, now: Instant) {
@@ -218,6 +246,8 @@ mod tests {
         let mut b = CarrierAccounting::default();
         a.start("failed", "carrier-a", now);
         a.start("failed", "carrier-a", now);
+        a.pin_rate("failed", "USD", 200);
+        assert!(a.answered_rate("failed").is_none());
         a.final_response("failed", 180, now);
         assert_eq!(a.snapshot("carrier-a").unwrap().asr(), None);
         a.final_response("failed", 503, now);
@@ -238,7 +268,18 @@ mod tests {
             })
         );
         a.start("retry", "carrier-b", now);
+        a.pin_rate("retry", "USD", 300);
         a.final_response("retry", 200, now);
+        a.pin_rate("retry", "USD", 900);
+        assert!(a.answered_rate("failed").is_none());
+        assert_eq!(
+            a.answered_rate("retry"),
+            Some(AnsweredCarrierRate {
+                carrier: "carrier-b".into(),
+                currency: "USD".into(),
+                micros_per_minute: 300,
+            })
+        );
         a.final_response("retry", 200, now + Duration::from_secs(3));
         assert!(!a.timeout("retry", now));
         assert_eq!(a.snapshot("carrier-b").unwrap().asr(), Some(1.0));

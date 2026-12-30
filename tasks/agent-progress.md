@@ -537,6 +537,8 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Limit carrier opt-in di `[sip_lab_tenant.routing.carrier_limits]`; carrier yang penuh dilewati saat pemilihan awal dan failover. CPS dihitung per percobaan keluar, bukan retransmisi atau preflight billing. Slot mengikuti leg carrier dan dilepas saat gagal, timeout, CANCEL, BYE, atau cutoff billing. Tidak mengubah limit trunk global.
   - Validasi MSVC: 54 tes unit SIP, 6 regresi `trunk_routing`, tes `sip_lab`, dan smoke test binary lulus. Skenario mencakup carrier termurah terisi, semua carrier penuh, slot dipakai ulang setelah final failure atau CANCEL, serta regresi cutoff prepaid/postpaid.
 - [ ] **R-1008** Laporan margin + rekonsiliasi
+  - Panggilan lab dengan billing menyimpan snapshot carrier yang menjawab, mata uang, dan tarif wholesale per menit dengan tenant serta UUID CDR. Tarif dari leg yang gagal tidak dipakai. Snapshot tidak dapat ditimpa dan hanya dapat dicatat untuk reservasi billing tenant tersebut. Penyimpanan bersifat best-effort; kegagalan penyimpanan bukan biaya nol.
+  - Tes MSVC `pbx-api --lib wholesale_cost_basis`, `pbx-sip --lib carrier_metrics`, dan smoke test binary lulus. Smoke test mencocokkan prepaid setelah failover ke `carrier-b` dengan tarifnya, dan pemakaian postpaid ke `carrier-a`. Berikutnya: durasi biaya, penanganan snapshot yang hilang atau mata uang berbeda, dan laporan margin.
 - [ ] **R-1009** API wholesale saldo/CDR/rate
 
 Gerbang L3: dua tenant dua carrier, LCR benar, prepaid berhenti tepat saat saldo habis, invoice cocok CDR sampai sen terakhir.

@@ -12,7 +12,7 @@ use pbx_core::registry::Registry;
 use pbx_core::{ContactBinding, CoreError, Event, Transport};
 use tokio::sync::broadcast;
 
-pub use crate::handler::{CarrierBreakerConfig, CarrierMetrics, TenantLimits};
+pub use crate::handler::{AnsweredCarrierRate, CarrierBreakerConfig, CarrierMetrics, TenantLimits};
 use crate::handler::{WholesaleAdmission, WholesaleHop};
 use crate::{
     parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler, SipMessage,
@@ -263,6 +263,10 @@ impl TenantSip {
         self.handler.ranked_call_state(call_id)
     }
 
+    pub fn answered_carrier_rate(&self, call_id: &str) -> Option<AnsweredCarrierRate> {
+        self.handler.answered_carrier_rate(call_id)
+    }
+
     pub fn end_ranked_call(&self, call_id: &str) -> Vec<Outbound> {
         self.handler.end_ranked_call(call_id)
     }
@@ -283,6 +287,8 @@ impl TenantSip {
                     target,
                     number: candidate.outgoing_number.clone(),
                     headers: candidate.headers.to_vec(),
+                    rate_currency: candidate.rate.currency.clone(),
+                    rate_micros_per_minute: candidate.rate.micros_per_minute,
                 })
             })
             .collect()

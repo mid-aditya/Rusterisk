@@ -181,6 +181,12 @@ Proposed pilot: opt-in postpaid accounts for ranked tenant UDP loopback calls, s
 
 Lab tax policy: configure one flat, exclusive tax rate explicitly for each account, including `0%`. Round the subtotal and then tax half up in the configured minor unit. The admission hold rounds upward to cover the maximum increase in the rounded subtotal and tax. This is a test invoice policy, not a default for any jurisdiction or a production tax document.
 
+## Wholesale: R-1008 Margin and reconciliation
+
+1. Pin the active wholesale rate of the carrier that answered each billed lab call, keyed by tenant and CDR UUID. Never infer the winning carrier from the initial LCR rank or the current rate deck.
+2. Record the measured billed duration for the same reference and retain the checkpoint distinction on recovery. Reconcile actual retail charges and wholesale cost separately; show missing facts and incompatible currencies instead of treating either as zero.
+3. Provide a tenant-scoped margin report over a bounded period. Separate postpaid invoice tax from retail revenue. Verify failover attribution, tenant isolation, interrupted calls, and reconciliation to invoice and ledger fixtures before enabling a public reporting API.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
