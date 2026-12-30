@@ -147,6 +147,23 @@ impl RtpRelay {
     }
 
     pub async fn bind_streams(bind_ip: IpAddr, stream_count: usize) -> std::io::Result<Self> {
+        Self::bind_streams_with_peer_learning(bind_ip, stream_count, true).await
+    }
+
+    /// Receive only from peers explicitly set for each leg. The caller is
+    /// responsible for validating those addresses before setting them.
+    pub async fn bind_pinned_streams(
+        bind_ip: IpAddr,
+        stream_count: usize,
+    ) -> std::io::Result<Self> {
+        Self::bind_streams_with_peer_learning(bind_ip, stream_count, false).await
+    }
+
+    async fn bind_streams_with_peer_learning(
+        bind_ip: IpAddr,
+        stream_count: usize,
+        learn_peer: bool,
+    ) -> std::io::Result<Self> {
         let stream_count = stream_count.max(1);
         let mut streams = Vec::with_capacity(stream_count);
         for _ in 0..stream_count {
@@ -181,6 +198,7 @@ impl RtpRelay {
                 caller_tap.clone(),
                 capture.clone(),
                 Direction::Caller,
+                learn_peer,
             );
             let callee_task = relay(
                 callee_socket.clone(),
@@ -196,6 +214,7 @@ impl RtpRelay {
                 callee_tap.clone(),
                 capture.clone(),
                 Direction::Callee,
+                learn_peer,
             );
 
             streams.push(RelayStream {
@@ -317,6 +336,29 @@ impl RtpRelay {
         *stream.callee_tx_srtp.lock().expect("callee tx lock") = callee_tx;
         *stream.caller_crypto.lock().expect("caller crypto lock") = caller.cloned();
         *stream.callee_crypto.lock().expect("callee crypto lock") = callee.cloned();
+        Ok(())
+    }
+
+    /// Configure independent sender and receiver keys on the two SDES legs.
+    pub fn set_sdes_directions_at(
+        &self,
+        index: usize,
+        caller_rx: &CryptoAttribute,
+        caller_tx: &CryptoAttribute,
+        callee_rx: &CryptoAttribute,
+        callee_tx: &CryptoAttribute,
+    ) -> Result<(), SrtpError> {
+        let Some(stream) = self.streams.get(index) else {
+            return Err(SrtpError::Invalid("relay stream index".into()));
+        };
+        let caller_rx = SrtpContext::from_sdes(caller_rx)?;
+        let caller_tx = SrtpContext::from_sdes(caller_tx)?;
+        let callee_rx = SrtpContext::from_sdes(callee_rx)?;
+        let callee_tx = SrtpContext::from_sdes(callee_tx)?;
+        *stream.caller_rx_srtp.lock().expect("caller rx lock") = Some(caller_rx);
+        *stream.caller_tx_srtp.lock().expect("caller tx lock") = Some(caller_tx);
+        *stream.callee_rx_srtp.lock().expect("callee rx lock") = Some(callee_rx);
+        *stream.callee_tx_srtp.lock().expect("callee tx lock") = Some(callee_tx);
         Ok(())
     }
 
@@ -802,6 +844,7 @@ fn relay(
     tap: Arc<Mutex<Option<AudioTap>>>,
     capture: Arc<Mutex<Option<CaptureSink>>>,
     direction: Direction,
+    learn_peer: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
@@ -814,6 +857,10 @@ fn relay(
                     continue;
                 }
             };
+            let expected = *own_peer_rx.borrow_and_update();
+            if !learn_peer && expected != Some(source) {
+                continue;
+            }
             let packet = &buf[..len];
             if crate::stun::is_stun_packet(packet) {
                 if let Some(response) = crate::stun::binding_response(packet, source) {
@@ -821,7 +868,6 @@ fn relay(
                 }
                 continue;
             }
-            let expected = *own_peer_rx.borrow_and_update();
             if expected != Some(source) {
                 if !looks_like_rtp(packet) {
                     continue;
@@ -1464,6 +1510,73 @@ mod tests {
         packet.extend_from_slice(&[0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78]);
         packet.extend_from_slice(payload);
         packet
+    }
+
+    #[tokio::test]
+    async fn pinned_relays_accept_only_the_configured_peer_on_each_leg() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let caller_a = UdpSocket::bind((ip, 0)).await.unwrap();
+        let callee_a = UdpSocket::bind((ip, 0)).await.unwrap();
+        let caller_b = UdpSocket::bind((ip, 0)).await.unwrap();
+        let callee_b = UdpSocket::bind((ip, 0)).await.unwrap();
+        let relay_a = RtpRelay::bind_pinned_streams(ip.into(), 1).await.unwrap();
+        let relay_b = RtpRelay::bind_pinned_streams(ip.into(), 1).await.unwrap();
+        let to_a = relay_a.caller_addr(ip.into()).unwrap();
+        let to_b = relay_b.caller_addr(ip.into()).unwrap();
+        let mut buffer = [0; 64];
+        let short = Duration::from_millis(50);
+        let packet = rtp_packet(1, b"A");
+
+        relay_a.set_peer(false, callee_a.local_addr().unwrap());
+        caller_a.send_to(&packet, to_a).await.unwrap();
+        assert!(timeout(short, callee_a.recv_from(&mut buffer))
+            .await
+            .is_err());
+
+        relay_a.set_peer(true, caller_a.local_addr().unwrap());
+        relay_b.set_peer(true, caller_b.local_addr().unwrap());
+        relay_b.set_peer(false, callee_b.local_addr().unwrap());
+        caller_b
+            .send_to(&rtp_packet(2, b"B on A"), to_a)
+            .await
+            .unwrap();
+        callee_a
+            .send_to(
+                &rtp_packet(2, b"A on B"),
+                relay_b.callee_addr(ip.into()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(timeout(short, callee_a.recv_from(&mut buffer))
+            .await
+            .is_err());
+        assert!(timeout(short, caller_b.recv_from(&mut buffer))
+            .await
+            .is_err());
+
+        caller_a.send_to(&packet, to_a).await.unwrap();
+        let (size, _) = timeout(Duration::from_secs(1), callee_a.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..size], packet.as_slice());
+        let packet_b = rtp_packet(3, b"B");
+        caller_b.send_to(&packet_b, to_b).await.unwrap();
+        let (size, _) = timeout(Duration::from_secs(1), callee_b.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..size], packet_b.as_slice());
+        let reply = rtp_packet(4, b"B reply");
+        callee_b
+            .send_to(&reply, relay_b.callee_addr(ip.into()).unwrap())
+            .await
+            .unwrap();
+        let (size, _) = timeout(Duration::from_secs(1), caller_b.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..size], reply.as_slice());
     }
 
     #[tokio::test]

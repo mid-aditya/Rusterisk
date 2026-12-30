@@ -1,0 +1,230 @@
+"""Smoke-test a locally built Rusterisk binary on temporary loopback listeners."""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+def fresh_via(sock):
+    return f"SIP/2.0/UDP 127.0.0.1:{sock.getsockname()[1]};branch=z9hG4bK{secrets.token_hex(8)}"
+
+
+def send(sock, port, start, headers):
+    payload = start + "\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    sock.sendto((payload + "Content-Length: 0\r\n\r\n").encode(), ("127.0.0.1", port))
+
+
+def receive(sock, port):
+    raw, peer = sock.recvfrom(4096)
+    assert peer == ("127.0.0.1", port), (peer, port)
+    start, *lines = raw.decode().split("\r\n")
+    headers = {}
+    for line in lines:
+        if not line:
+            break
+        name, _, value = line.partition(":")
+        headers.setdefault(name.lower(), value.strip())
+    return start, headers
+
+
+def authenticated(sock, port, method, uri, headers, ext, password, expected):
+    start = f"{method} {uri} SIP/2.0"
+    via = fresh_via(sock)
+    send(sock, port, start, {**headers, "Via": via, "CSeq": f"1 {method}"})
+    challenge, reply = receive(sock, port)
+    assert challenge.startswith("SIP/2.0 401 "), challenge
+    if method == "INVITE":
+        send(sock, port, f"ACK {uri} SIP/2.0", {**headers, "Via": via, "To": reply["to"], "CSeq": "1 ACK"})
+    digest = reply["www-authenticate"]
+    realm = re.search(r'realm="([^"]+)"', digest)[1]
+    nonce = re.search(r'nonce="([^"]+)"', digest)[1]
+
+    def sha(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    cnonce = secrets.token_hex(8)
+    ha1 = sha(f"{ext}:{realm}:{password}")
+    ha2 = sha(f"{method}:{uri}")
+    response = sha(f"{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}")
+    authorization = (
+        f'Digest username="{ext}", realm="{realm}", nonce="{nonce}", uri="{uri}", '
+        f'response="{response}", algorithm=SHA-256, qop=auth, nc=00000001, cnonce="{cnonce}"'
+    )
+    send(sock, port, start, {**headers, "Via": fresh_via(sock), "CSeq": f"2 {method}", "Authorization": authorization})
+    actual, _ = receive(sock, port)
+    assert actual.startswith(f"SIP/2.0 {expected} "), (method, actual)
+
+
+def call(port, source, password, phone, phone_password=None, hang_up=True):
+    with socket.socket(type=socket.SOCK_DGRAM) as caller:
+        caller.bind(("127.0.0.1", 0))
+        caller.settimeout(3)
+        target = "sip:1001@localhost"
+        contact = f"<sip:1001@127.0.0.1:{phone.getsockname()[1]}>"
+        if phone_password is not None:
+            register = {"From": f"<{target}>;tag=registrar", "To": f"<{target}>", "Contact": contact, "Call-ID": "shared-register"}
+            authenticated(phone, port, "REGISTER", f"sip:127.0.0.1:{port}", register, "1001", phone_password, 200)
+        headers = {"From": f"<sip:{source}@localhost>;tag=caller", "To": f"<{target}>", "Call-ID": "shared-call", "Max-Forwards": "70"}
+        authenticated(caller, port, "INVITE", target, headers, source, password, 100)
+        invite, forwarded = receive(phone, port)
+        assert invite.startswith("INVITE "), invite
+        answer = {name: forwarded[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")}
+        send(phone, port, "SIP/2.0 200 OK", {**answer, "To": answer["To"] + ";tag=answered", "Contact": contact})
+        status, reply = receive(caller, port)
+        assert status.startswith("SIP/2.0 200 "), status
+        dialog = {**headers, "To": reply["to"]}
+        send(caller, port, f"ACK {target} SIP/2.0", {**dialog, "Via": fresh_via(caller), "CSeq": "2 ACK"})
+        if hang_up:
+            send(caller, port, f"BYE {target} SIP/2.0", {**dialog, "Via": fresh_via(caller), "CSeq": "3 BYE"})
+            status, _ = receive(caller, port)
+            assert status.startswith("SIP/2.0 200 "), status
+        phone.recvfrom(4096)  # ACK
+        if hang_up:
+            phone.recvfrom(4096)  # BYE
+
+
+def wait_for_journal(path):
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        for _ in range(40):
+            registrations = db.execute("SELECT count(*) FROM console_tenant_registrations").fetchone()[0]
+            calls = db.execute("SELECT count(*) FROM console_tenant_cdrs WHERE answered_ms IS NOT NULL AND ended_ms = 0").fetchone()[0]
+            if registrations == calls == 2:
+                return
+            time.sleep(0.05)
+    raise AssertionError("registrations and active calls did not reach the journal")
+
+
+def smoke(binary):
+    with contextlib.ExitStack() as stack:
+        reserved = [stack.enter_context(socket.socket(type=kind)) for kind in (socket.SOCK_STREAM, *[socket.SOCK_DGRAM] * 3)]
+        for sock in reserved:
+            sock.bind(("127.0.0.1", 0))
+        http_port, global_port, a_port, b_port = (sock.getsockname()[1] for sock in reserved)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(path, method="GET", token=None, payload=None, expected=200):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        body = json.dumps(payload).encode() if payload is not None else None
+        query = urllib.request.Request(f"http://127.0.0.1:{http_port}{path}", method=method, data=body, headers=headers)
+        try:
+            response = http.open(query, timeout=2)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response:
+            assert response.status == expected, (path, response.status, expected)
+            return json.loads(response.read())
+
+    @contextlib.contextmanager
+    def boot(root, config, env):
+        (root / "smoke.toml").write_text(config, encoding="utf-8")
+        log_path = root / "startup.log"
+        with log_path.open("wb") as log:
+            process = subprocess.Popen([str(binary)], cwd=root, env=env, stdout=log, stderr=log)
+            try:
+                for _ in range(40):
+                    if process.poll() is not None:
+                        raise RuntimeError(log_path.read_text(errors="replace"))
+                    try:
+                        req("/ready")
+                        break
+                    except urllib.error.URLError:
+                        time.sleep(0.1)
+                else:
+                    raise RuntimeError("PBX console did not become ready")
+                yield
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+
+    operator_pw, viewer_pw, jwt_secret = (secrets.token_hex(24) for _ in range(3))
+
+    def token(user, password):
+        return req("/api/v1/auth/login", "POST", payload={"username": user, "password": password})["token"]
+
+    with tempfile.TemporaryDirectory(prefix="rusterisk-tenant-smoke-") as temporary:
+        root = Path(temporary)
+        env = {**os.environ, "RUSTERISK_CONFIG": str(root / "smoke.toml")}
+        config = f'''[sip]
+bind = "127.0.0.1:{global_port}"
+[ws]
+enabled = true
+bind_addr = "127.0.0.1:{http_port}"
+jwt_secret = "{jwt_secret}"
+[[ws.user]]
+username = "operator"
+password = "{operator_pw}"
+role = "admin"
+[[ws.user]]
+username = "tester"
+password = "{viewer_pw}"
+role = "viewer"
+[tenancy]
+state_path = "tenants.sqlite"
+platform_subjects = ["operator"]
+'''
+        labs = (("lab-a", a_port, "1002"), ("lab-b", b_port, "1003"))
+        with boot(root, config, env):
+            operator = token("operator", operator_pw)
+            for tenant, _, _ in labs:
+                req("/api/v1/tenants", "POST", operator, {"id": tenant, "name": tenant}, 201)
+            req("/api/v1/tenants/lab-a/members", "PUT", operator, {"subject": "tester", "role": "viewer"})
+        passwords = {}
+        for tenant, port, source in labs:
+            config += f'\n[[sip_lab_tenant]]\nid = "{tenant}"\nbind = "127.0.0.1:{port}"\n'
+            for ext in ("1001", source):
+                name = f"SMOKE_{tenant.replace('-', '_').upper()}_{ext}"
+                secret = secrets.token_hex(24)
+                env[name] = passwords[tenant, ext] = secret
+                config += f'[[sip_lab_tenant.account]]\nextension = "{ext}"\npassword_env = "{name}"\n'
+        with contextlib.ExitStack() as clients:
+            phones = {tenant: clients.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for tenant, _, _ in labs}
+            for phone in phones.values():
+                phone.bind(("127.0.0.1", 0))
+                phone.settimeout(3)
+            with boot(root, config, env):
+                for tenant, port, source in labs:
+                    call(port, source, passwords[tenant, source], phones[tenant], passwords[tenant, "1001"], hang_up=False)
+                wait_for_journal(root / "tenants.sqlite")
+            with boot(root, config, env):
+                operator, tester = token("operator", operator_pw), token("tester", viewer_pw)
+                for tenant, port, source in labs:
+                    path = f"/api/v1/tenants/{tenant}/cdrs"
+                    records = req(path, token=operator)["cdrs"]
+                    assert len(records) == 1 and records[0]["interrupted"] and records[0]["source"] == source, records
+                    call(port, source, passwords[tenant, source], phones[tenant])  # No REGISTER after restart.
+                    for _ in range(30):
+                        records = req(path, token=operator)["cdrs"]
+                        if len(records) == 2:
+                            break
+                        time.sleep(0.05)
+                    assert len(records) == 2 and sum(record["interrupted"] for record in records) == 1, records
+                    assert {record["call_id"] for record in records} == {"shared-call"}, records
+                    assert {record["source"] for record in records} == {source}, records
+                assert req("/api/v1/tenants/lab-a/cdrs", token=tester)["cdrs"][0]["source"] == "1002"
+                req("/api/v1/tenants/lab-b/cdrs", token=tester, expected=404)
+    print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="Path to the built pbx-server executable")
+    smoke(parser.parse_args().binary.resolve(strict=True))

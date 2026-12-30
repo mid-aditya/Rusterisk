@@ -758,11 +758,14 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         None
     };
     let drain = DrainController::new();
+    let admission = Arc::new(pbx_sip::SharedCallAdmission::default());
     let tenant_listeners = tenant_sip_lab::TenantListeners::start(
         &config.sip_lab_tenants,
-        tenancy.as_deref(),
+        tenancy.as_ref(),
+        voicemail.as_ref(),
         drain.clone(),
         license_manager.clone(),
+        admission.clone(),
     )
     .await?;
     let mut handler_builder = SipHandler::new(registry.clone(), local, media_bind_ip, advertise_ip)
@@ -770,6 +773,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
         .with_security(security)
         .with_drain(drain.clone())
         .with_license(license_manager.clone())
+        .with_shared_call_admission(admission)
         .with_dialplan_options(DialplanOptions {
             default_context: config.dialplan.default_context.clone(),
             sound_dir: config.dialplan.sound_dir.as_ref().map(PathBuf::from),

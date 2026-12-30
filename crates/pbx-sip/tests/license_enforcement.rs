@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use pbx_core::registry::Registry;
 use pbx_license::{LicenseClaims, LicenseKeypair, LicenseManager, LicensePolicy};
 use pbx_sip::message::{new_branch, parse_message, Method};
-use pbx_sip::{CallControlError, Outbound, SipHandler, SipMessage};
+use pbx_sip::{CallControlError, Outbound, SharedCallAdmission, SipHandler, SipMessage};
 
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -183,6 +183,71 @@ fn license_concurrent_call_limit_rejects_then_recovers_after_bye() {
             .any(|(addr, msg)| *addr == callee && msg.method() == Some(&Method::Invite)),
         "new call accepted after the limit slot is freed"
     );
+}
+
+#[test]
+fn shared_limit_serializes_admission_and_releases_capacity_across_scopes() {
+    let mut claims = LicenseClaims::new("lic-shared", "Acme", 1_700_000_000, None);
+    claims.limits.max_concurrent_calls = Some(1);
+    let license = signed_license(claims);
+    let admission = Arc::new(SharedCallAdmission::default());
+    let a = setup(Some(license.clone())).with_shared_call_admission(admission.clone());
+    let b = setup(Some(license)).with_shared_call_admission(admission);
+    let caller = loopback(5100);
+    let callee = loopback(5200);
+    register_user(&a, "bob", callee);
+    register_user(&b, "bob", callee);
+    let barrier = std::sync::Barrier::new(2);
+    let invoke = |handler: &SipHandler| {
+        barrier.wait();
+        parse_outbound(&handler.handle(&invite_raw(caller, "bob", "shared-call"), caller))
+    };
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| invoke(&a));
+        let second = scope.spawn(|| invoke(&b));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let forwarded = |result: &[(SocketAddr, SipMessage)]| {
+        result
+            .iter()
+            .find(|(_, message)| message.method() == Some(&Method::Invite))
+            .map(|(_, msg)| msg.clone())
+    };
+    let (winner, loser, invite, rejected) = if let Some(invite) = forwarded(&results[0]) {
+        (&a, &b, invite, &results[1])
+    } else {
+        (
+            &b,
+            &a,
+            forwarded(&results[1]).expect("exactly one winner"),
+            &results[0],
+        )
+    };
+    assert!(forwarded(rejected).is_none());
+    assert!(rejected
+        .iter()
+        .any(|(_, message)| message.status_code() == Some(503)));
+    let ok = parse_outbound(&winner.handle(&answer_from_request(&invite, "answered"), callee));
+    let (_, ok) = ok
+        .iter()
+        .find(|(_, message)| message.status_code() == Some(200))
+        .unwrap();
+    let mut bye = SipMessage::new_request(Method::Bye, "sip:bob@localhost");
+    bye.set_header(
+        "Via",
+        &format!("SIP/2.0/UDP {caller};branch={}", new_branch()),
+    );
+    bye.set_header("From", "<sip:alice@localhost>;tag=caller-tag");
+    bye.set_header("To", ok.header("To").unwrap());
+    bye.set_header("Call-ID", "shared-call");
+    bye.set_header("CSeq", "2 BYE");
+    assert!(parse_outbound(&winner.handle(&bye.into_bytes(), caller))
+        .iter()
+        .any(|(_, msg)| msg.status_code() == Some(200)));
+    assert!(forwarded(&parse_outbound(
+        &loser.handle(&invite_raw(caller, "bob", "shared-call"), caller)
+    ))
+    .is_some());
 }
 
 #[tokio::test]

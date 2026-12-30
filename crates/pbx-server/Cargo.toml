@@ -34,3 +34,6 @@ pbx-voicemail = { path = "../pbx-voicemail" }
 [dev-dependencies]
 hound = { workspace = true }
 sha2 = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }

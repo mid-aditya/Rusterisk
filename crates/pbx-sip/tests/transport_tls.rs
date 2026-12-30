@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pbx_core::registry::Registry;
-use pbx_core::Transport;
+use pbx_core::{Auth, AuthScheme, Transport};
 use pbx_sip::message::{new_branch, parse_message, Method};
+use pbx_sip::tenant::TenantSip;
 use pbx_sip::{
     split_sip_messages, ReloadableTlsAcceptor, SipHandler, TransportHub, TransportHubConfig,
 };
@@ -235,6 +236,97 @@ async fn tcp_transport_register_and_invite_forward_use_tcp() {
         .header("Via")
         .unwrap_or("")
         .starts_with("SIP/2.0/TCP "));
+}
+
+#[tokio::test]
+async fn tenant_tls_checks_peer_before_handshake_and_never_falls_back_to_udp() {
+    let dir = temp_dir();
+    let cert = dir.join("tenant.pem");
+    let key = dir.join("tenant-key.pem");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(write_cert_pair(&cert, &key, "")).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let local_bind = SocketAddr::new(local, 0);
+    let (denied, mut denied_in) = TransportHub::bind_tls_for_peers(
+        local_bind,
+        cert.clone(),
+        key.clone(),
+        ["192.0.2.5".parse().unwrap()].into(),
+    )
+    .await
+    .unwrap();
+    let tcp = TcpStream::connect(denied.tls_addr().unwrap())
+        .await
+        .unwrap();
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.connect(ServerName::try_from("localhost").unwrap(), tcp),
+    )
+    .await
+    .unwrap();
+    assert!(rejected.is_err());
+    assert!(denied_in.try_recv().is_err());
+
+    let (hub, mut inbound) =
+        TransportHub::bind_tls_for_peers(local_bind, cert, key, [local].into())
+            .await
+            .unwrap();
+    let bind = hub.tls_addr().unwrap();
+    let tcp = TcpStream::connect(bind).await.unwrap();
+    let peer = tcp.local_addr().unwrap();
+    let mut client = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let handler = TenantSip::new(
+        bind,
+        local,
+        local,
+        [(
+            "1001".into(),
+            Auth::new("1001", "1001", "test-only-password").with_scheme(AuthScheme::Sha256),
+        )],
+    )
+    .unwrap();
+    let register = register_request(peer, "TLS", "tenant-reg").replace("sip:bob@", "sip:1001@");
+    client.write_all(register.as_bytes()).await.unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.transport, Transport::Tls);
+    let out = handler.handle_tls_signaling(&packet.data, packet.peer);
+    assert_eq!(out.len(), 1);
+    hub.send(&out[0].bytes, out[0].addr).await.unwrap();
+    let response = read_sip_message(&mut client).await;
+    assert_eq!(parse_message(&response).unwrap().status_code(), Some(401));
+
+    let udp = UdpSocket::bind(local_bind).await.unwrap();
+    assert!(hub.udp_addr().is_none());
+    assert!(hub
+        .send(b"not UDP", udp.local_addr().unwrap())
+        .await
+        .is_err());
+    client
+        .write_all(b"OPTIONS sip:localhost SIP/2.0\r\nContent-Length: 65537\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = [0; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    assert!(inbound.try_recv().is_err());
+    drop(inbound);
+    drop(denied_in);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

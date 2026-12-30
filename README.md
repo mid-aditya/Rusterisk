@@ -330,7 +330,7 @@ Use exact subjects from `GET /api/v1/auth/me` (`username`), including `oidc:` or
 
 Tenant membership changes apply to subsequent requests even if the user keeps the same JWT. Non-platform accounts can use the tenant panel and `/api/v1/auth/me`, but cannot use global console APIs, WebSocket call control, or WebRTC. API keys cannot access the console in tenant mode. The separate device-authenticated `/provision/` endpoint remains unchanged. When tenant mode is off, the tenant list reports `enabled: false` and existing console access rules still apply.
 
-R-907 separates console access and the tenant registry only. SIP endpoints, calls, CDRs, voicemail, and other PBX resources are not tenant-isolated. Do not expose a shared PBX to untrusted tenants on the assumption that enabling this option isolates those resources; full isolation is tracked under R-1001.
+`[tenancy]` on its own separates console access and the tenant registry, not SIP traffic. The separate [`[[sip_lab_tenant]]` pilot](docs/configuration.md#sip_lab_tenant-experimental-loopback-only) isolates tenant SIP, media, and data within its supported configurations. It does not make the default listener tenant-aware or preserve active calls across restart.
 
 ## Docker & Release
 

@@ -6,14 +6,16 @@ use pbx_license::LicenseManager;
 
 use pbx_core::accounts::{Aor, Auth, Endpoint, EndpointStore};
 use pbx_core::registry::Registry;
-use pbx_core::CoreError;
+use pbx_core::{ContactBinding, CoreError, Event, Transport};
+use tokio::sync::broadcast;
 
-use crate::{DrainController, Outbound, SipHandler};
+use crate::{parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler};
 
 /// In-memory SIP state for an already-selected tenant. The transport must select
 /// the tenant before delivering a message and send responses in the same scope.
 pub struct TenantSip {
     handler: SipHandler,
+    registry: Registry,
 }
 
 impl TenantSip {
@@ -57,10 +59,23 @@ impl TenantSip {
         }
         let (registry, _) = Registry::new();
         Ok(Self {
-            handler: SipHandler::new(registry, bind_addr, media_bind_ip, advertise_ip)
+            handler: SipHandler::new(registry.clone(), bind_addr, media_bind_ip, advertise_ip)
                 .with_accounts(store)
                 .require_account_auth(),
+            registry,
         })
+    }
+
+    pub fn with_voicemail(
+        mut self,
+        store: Arc<pbx_voicemail::VoicemailStore>,
+        mailboxes: HashSet<String>,
+    ) -> Self {
+        self.handler = self
+            .handler
+            .with_voicemail(store)
+            .with_tenant_mailboxes(mailboxes);
+        self
     }
 
     pub fn with_call_policy(
@@ -72,11 +87,119 @@ impl TenantSip {
         self
     }
 
+    pub fn with_shared_call_admission(mut self, admission: Arc<SharedCallAdmission>) -> Self {
+        self.handler = self.handler.with_shared_call_admission(admission);
+        self
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.registry.subscribe()
+    }
+
+    pub fn registrations(&self, aor: &str) -> Vec<ContactBinding> {
+        self.registry.lookup_all(aor).unwrap_or_default()
+    }
+
+    pub fn restore_udp_registration(&self, binding: ContactBinding) {
+        if binding.transport == Transport::Udp
+            && binding.source.ip().is_loopback()
+            && !binding.is_expired()
+        {
+            self.registry.restore_registration(binding);
+        }
+    }
+
     pub fn active_calls(&self) -> usize {
         self.handler.active_calls()
     }
 
     pub fn handle_udp(&self, datagram: &[u8], peer: SocketAddr) -> Vec<Outbound> {
         self.handler.handle(datagram, peer)
+    }
+
+    /// Signaling from a tenant-scoped TLS listener. SDP is not accepted on this path.
+    pub fn handle_tls_signaling(&self, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
+        let Ok(message) = parse_message(bytes) else {
+            return Vec::new();
+        };
+        if !message.body.is_empty() {
+            return if message.method() == Some(&crate::Method::Invite) {
+                vec![Outbound {
+                    bytes: crate::message::response_to(&message, 488, "Not Acceptable Here")
+                        .into_bytes(),
+                    addr: peer,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        let method = if message.is_request() {
+            message.method().cloned()
+        } else {
+            crate::cseq_method(&message)
+        };
+        if !matches!(
+            method,
+            Some(
+                crate::Method::Register
+                    | crate::Method::Invite
+                    | crate::Method::Options
+                    | crate::Method::Ack
+                    | crate::Method::Bye
+                    | crate::Method::Cancel
+            )
+        ) || message.header("Replaces").is_some()
+            || (method == Some(crate::Method::Invite)
+                && message.is_request()
+                && message
+                    .header("To")
+                    .and_then(|to| crate::parameter(to, "tag"))
+                    .is_some())
+        {
+            return Vec::new();
+        }
+        self.handler.handle_transport(bytes, peer, Transport::Tls)
+    }
+
+    /// Use only after constraining SDP to a media address authorized for this leg.
+    pub async fn handle_validated_media_udp(
+        &self,
+        datagram: &[u8],
+        peer: SocketAddr,
+    ) -> Vec<Outbound> {
+        self.handle_validated_media(datagram, peer, Transport::Udp)
+            .await
+    }
+
+    /// Use only after validating SDES and the configured media address for this TLS peer.
+    pub async fn handle_validated_media_tls(
+        &self,
+        datagram: &[u8],
+        peer: SocketAddr,
+    ) -> Vec<Outbound> {
+        self.handle_validated_media(datagram, peer, Transport::Tls)
+            .await
+    }
+
+    async fn handle_validated_media(
+        &self,
+        datagram: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
+        let Ok(input) = parse_message(datagram) else {
+            return Vec::new();
+        };
+        let mut out = self
+            .handler
+            .handle_pinned_media(datagram, peer, transport)
+            .await;
+        // The general SIP relay may fall back to the original SDP on media errors.
+        // In this scope, never pass that direct path to either endpoint.
+        out.retain(|packet| {
+            parse_message(&packet.bytes)
+                .is_ok_and(|message| message.body.is_empty() || message.body != input.body)
+        });
+        out
     }
 }

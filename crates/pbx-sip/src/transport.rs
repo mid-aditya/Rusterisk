@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -203,6 +204,13 @@ fn find_stream_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 pub fn split_sip_messages(buffer: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, SipError> {
+    split_sip_messages_limited(buffer, usize::MAX)
+}
+
+fn split_sip_messages_limited(
+    buffer: &mut Vec<u8>,
+    frame_limit: usize,
+) -> Result<Vec<Vec<u8>>, SipError> {
     let mut messages = Vec::new();
     while let Some(header_end) = find_stream_header_end(buffer) {
         let content_length = {
@@ -229,10 +237,20 @@ pub fn split_sip_messages(buffer: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, SipError
         let total = header_end
             .checked_add(content_length)
             .ok_or_else(|| SipError::Malformed("stream message length overflows".into()))?;
+        if total > frame_limit {
+            return Err(SipError::Malformed(
+                "SIP stream frame exceeds listener limit".into(),
+            ));
+        }
         if buffer.len() < total {
             break;
         }
         messages.push(buffer.drain(..total).collect());
+    }
+    if buffer.len() > frame_limit {
+        return Err(SipError::Malformed(
+            "SIP stream header exceeds listener limit".into(),
+        ));
     }
     Ok(messages)
 }
@@ -287,6 +305,34 @@ pub struct TransportHub {
 impl TransportHub {
     pub async fn bind(
         config: TransportHubConfig,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<InboundMessage>), SipError> {
+        Self::bind_inner(config, None).await
+    }
+
+    /// A TLS-only listener with no UDP fallback and an explicit pre-handshake peer allowlist.
+    pub async fn bind_tls_for_peers(
+        bind: SocketAddr,
+        cert: PathBuf,
+        key: PathBuf,
+        peers: HashSet<IpAddr>,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<InboundMessage>), SipError> {
+        if peers.is_empty() {
+            return Err(SipError::Transport(
+                "TLS peer allowlist must not be empty".into(),
+            ));
+        }
+        let config = TransportHubConfig {
+            tls_bind: Some(bind),
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            ..Default::default()
+        };
+        Self::bind_inner(config, Some(Arc::new(peers))).await
+    }
+
+    async fn bind_inner(
+        config: TransportHubConfig,
+        tls_peers: Option<Arc<HashSet<IpAddr>>>,
     ) -> Result<(Arc<Self>, mpsc::Receiver<InboundMessage>), SipError> {
         let TransportHubConfig {
             udp_bind,
@@ -410,6 +456,7 @@ impl TransportHub {
                                 Transport::Tcp,
                                 connections.clone(),
                                 inbound_tx.clone(),
+                                None,
                             );
                         }
                         Err(error) => {
@@ -423,11 +470,15 @@ impl TransportHub {
 
         if let Some(acceptor) = tls_acceptor.clone() {
             let reload_every = tls_reload_interval.max(Duration::from_millis(100));
+            let inbound_tx = inbound_tx.clone();
             tokio::spawn(async move {
                 let mut reload = tokio::time::interval(reload_every);
                 reload.tick().await;
                 loop {
-                    reload.tick().await;
+                    tokio::select! {
+                        _ = inbound_tx.closed() => return,
+                        _ = reload.tick() => {}
+                    }
                     match acceptor.reload_if_changed() {
                         Ok(true) => tracing::info!("TLS certificate reloaded"),
                         Ok(false) => {}
@@ -442,22 +493,60 @@ impl TransportHub {
         if let (Some(listener), Some(acceptor)) = (tls_listener, tls_acceptor.clone()) {
             let connections = connections.clone();
             let inbound_tx = inbound_tx.clone();
+            let peer_slots = Arc::new(tokio::sync::Semaphore::new(32));
             tokio::spawn(async move {
                 loop {
-                    match listener.accept().await {
+                    let accepted = tokio::select! {
+                        _ = inbound_tx.closed() => return,
+                        result = listener.accept() => result,
+                    };
+                    match accepted {
                         Ok((stream, peer)) => {
+                            if tls_peers
+                                .as_ref()
+                                .is_some_and(|peers| !peers.contains(&peer.ip()))
+                            {
+                                continue;
+                            }
+                            let permit = if tls_peers.is_some() {
+                                let Ok(permit) = peer_slots.clone().try_acquire_owned() else {
+                                    continue;
+                                };
+                                Some(permit)
+                            } else {
+                                None
+                            };
                             let _ = stream.set_nodelay(true);
                             let acceptor = acceptor.clone();
                             let connections = connections.clone();
                             let inbound_tx = inbound_tx.clone();
                             tokio::spawn(async move {
-                                match acceptor.accept(stream).await {
+                                let secured = async {
+                                    if permit.is_some() {
+                                        tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            acceptor.accept(stream),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            SipError::Transport("TLS handshake timed out".into())
+                                        })?
+                                    } else {
+                                        acceptor.accept(stream).await
+                                    }
+                                };
+                                let result = tokio::select! {
+                                    _ = inbound_tx.closed() => return,
+                                    result = secured => result,
+                                };
+                                match result {
                                     Ok(tls_stream) => spawn_connection(
                                         tls_stream,
                                         peer,
                                         Transport::Tls,
                                         connections,
                                         inbound_tx,
+                                        permit,
                                     ),
                                     Err(error) => {
                                         tracing::warn!(error = %error, %peer, "TLS handshake failed");
@@ -601,6 +690,7 @@ fn spawn_connection<S>(
     transport: Transport,
     connections: ConnectionMap,
     inbound_tx: mpsc::Sender<InboundMessage>,
+    peer_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -620,14 +710,24 @@ fn spawn_connection<S>(
     });
     let reader_connections = connections;
     tokio::spawn(async move {
+        let frame_limit = if peer_slot.is_some() {
+            64 * 1024
+        } else {
+            usize::MAX
+        };
+        let _peer_slot = peer_slot;
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            match read_half.read(&mut chunk).await {
+            let read = tokio::select! {
+                _ = inbound_tx.closed() => break,
+                result = read_half.read(&mut chunk) => result,
+            };
+            match read {
                 Ok(0) => break,
                 Ok(n) => {
                     buffer.extend_from_slice(&chunk[..n]);
-                    match split_sip_messages(&mut buffer) {
+                    match split_sip_messages_limited(&mut buffer, frame_limit) {
                         Ok(messages) => {
                             for data in messages {
                                 let message = InboundMessage {

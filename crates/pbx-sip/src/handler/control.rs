@@ -403,12 +403,10 @@ impl SipHandler {
         if self.is_draining() {
             return Err(CallControlError::Draining);
         }
-        if let Some(license) = self.license.as_ref() {
-            if let Err(block) =
-                license.check_new_call(std::time::SystemTime::now(), self.active_calls())
-            {
-                return Err(CallControlError::License(block.to_string()));
-            }
+        if let Some(license) = &self.license {
+            license
+                .check_new_call(std::time::SystemTime::now(), self.active_calls())
+                .map_err(|block| CallControlError::License(block.to_string()))?;
         }
         let target = self
             .registry
@@ -420,6 +418,15 @@ impl SipHandler {
         let media_addr = relay
             .callee_addr_at(0, self.advertise_ip)
             .map_err(|error| CallControlError::RelayBind(error.to_string()))?;
+        // No await between admission and insertion of the dialog.
+        let admission = self.lock_admission();
+        if let Some(license) = self.license.as_ref() {
+            let active =
+                self.admission_active_calls(admission.as_ref().map(|guard| guard.as_slice()));
+            if let Err(block) = license.check_new_call(std::time::SystemTime::now(), active) {
+                return Err(CallControlError::License(block.to_string()));
+            }
+        }
         let offer = self.offline_offer_sdp(media_addr.port());
         let call_id = format!("ctrl-{:x}", fastrand::u64(..));
         self.attach_relay_capture(&relay, &call_id);

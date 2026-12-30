@@ -1,18 +1,25 @@
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context};
-use pbx_api::Tenancy;
-use pbx_core::{Auth, AuthScheme};
+use pbx_api::{Tenancy, TenantCdr};
+use pbx_core::model::CallState;
+use pbx_core::{Auth, AuthScheme, Event};
 use pbx_license::LicenseManager;
+use pbx_media::sdp::SdpSession;
+use pbx_media::srtp::SrtpCryptoSuite;
 use pbx_sip::message::response_to;
 use pbx_sip::tenant::TenantSip;
 use pbx_sip::{
-    cseq_method, parse_message, DrainController, Method, Outbound, TransactionLayer, UdpTransport,
+    cseq_method, parameter, parse_message, uri_user, DrainController, InboundMessage, Method,
+    Outbound, SharedCallAdmission, SipMessage, TransactionLayer, TransportHub, UdpTransport,
 };
+use pbx_voicemail::VoicemailStore;
 use serde::Deserialize;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 #[derive(Debug, Deserialize)]
@@ -21,6 +28,10 @@ pub struct TenantConfig {
     pub id: String,
     pub bind: SocketAddr,
     pub account: Vec<AccountConfig>,
+    tls: Option<TlsPilot>,
+    voicemail_dir: Option<PathBuf>,
+    #[serde(default)]
+    voicemail_extensions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,32 +39,98 @@ pub struct TenantConfig {
 pub struct AccountConfig {
     pub extension: String,
     pub password_env: String,
+    media: Option<MediaPeer>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaPeer {
+    sip_peer: SocketAddr,
+    rtp_peer: SocketAddr,
+}
+
+type MediaPeers = HashMap<String, MediaPeer>;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsPilot {
+    cert: PathBuf,
+    key: PathBuf,
+    peers: HashSet<IpAddr>,
+}
+
+impl TlsPilot {
+    fn validate(&self, cfg: &TenantConfig) -> anyhow::Result<()> {
+        fn private(ip: IpAddr) -> bool {
+            ip.is_loopback()
+                || match ip {
+                    IpAddr::V4(ip) => ip.is_private(),
+                    IpAddr::V6(ip) => ip.is_unique_local(),
+                }
+        }
+        if !private(cfg.bind.ip())
+            || self.peers.is_empty()
+            || self.peers.iter().any(|ip| !private(*ip))
+        {
+            bail!("tenant SIP TLS pilot requires a private bind IP and explicit private peer IPs");
+        }
+        if cfg.voicemail_dir.is_some() || !cfg.voicemail_extensions.is_empty() {
+            bail!("tenant SIP TLS pilot does not support voicemail");
+        }
+        let media_accounts = cfg
+            .account
+            .iter()
+            .filter(|account| account.media.is_some())
+            .count();
+        if media_accounts != 0 && media_accounts != cfg.account.len() {
+            bail!("tenant SIP TLS pilot requires media peers on every account or none");
+        }
+        Ok(())
+    }
+}
+
+enum TenantTransport {
+    LoopbackUdp(UdpTransport),
+    PrivateTls(Arc<TransportHub>, mpsc::Receiver<InboundMessage>),
 }
 
 #[derive(Default)]
 pub struct TenantListeners {
-    listeners: Vec<(Arc<TenantSip>, tokio::task::JoinHandle<()>)>,
+    listeners: Vec<TenantTasks>,
+    _writer_lock: Option<std::fs::File>,
+}
+
+struct TenantTasks {
+    handler: Arc<TenantSip>,
+    sip: tokio::task::JoinHandle<()>,
+    cdr: tokio::task::JoinHandle<()>,
 }
 
 impl TenantListeners {
     pub async fn start(
         configs: &[TenantConfig],
-        tenancy: Option<&Tenancy>,
+        tenancy: Option<&Arc<Tenancy>>,
+        global_voicemail: Option<&Arc<VoicemailStore>>,
         drain: DrainController,
         license: Arc<LicenseManager>,
+        admission: Arc<SharedCallAdmission>,
     ) -> anyhow::Result<Self> {
         if configs.is_empty() {
             return Ok(Self::default());
         }
         let tenancy = tenancy.context("SIP lab tenants require [tenancy]")?;
-        let evaluation = license.evaluation(SystemTime::now());
-        if evaluation.enforce && evaluation.limits.max_concurrent_calls.is_some() {
-            bail!("SIP lab tenants do not support a shared license call limit");
-        }
+        let writer_lock = tenancy
+            .lock_sip_writer()
+            .context("tenant SIP requires exclusive access to the state database")?;
 
         let mut ids = HashSet::new();
         let mut binds = HashSet::new();
         let mut passwords = HashSet::new();
+        let mut peer_addrs = HashSet::new();
+        let mut voicemail_dirs = HashSet::new();
+        if let Some(store) = global_voicemail {
+            voicemail_dirs.insert(store.root().canonicalize()?);
+        }
         let mut prepared = Vec::with_capacity(configs.len());
         for cfg in configs {
             if !ids.insert(&cfg.id) || !tenancy.contains_tenant(&cfg.id).await? {
@@ -62,16 +139,22 @@ impl TenantListeners {
                     cfg.id
                 );
             }
-            if !cfg.bind.ip().is_loopback() || cfg.bind.port() == 0 || !binds.insert(cfg.bind) {
+            if cfg.bind.port() == 0 || !binds.insert(cfg.bind) {
                 bail!(
-                    "SIP lab tenant '{}' requires a unique loopback IP and port",
+                    "tenant '{}' requires a unique SIP listener address with a nonzero port",
                     cfg.id
                 );
+            }
+            if let Some(pilot) = &cfg.tls {
+                pilot.validate(cfg)?;
+            } else if !cfg.bind.ip().is_loopback() {
+                bail!("tenant '{}' UDP listener must remain on loopback", cfg.id);
             }
             if cfg.account.is_empty() {
                 bail!("SIP lab tenant '{}' requires at least one account", cfg.id);
             }
             let mut accounts = Vec::with_capacity(cfg.account.len());
+            let mut media = MediaPeers::new();
             for account in &cfg.account {
                 let password = std::env::var(&account.password_env)
                     .ok()
@@ -81,50 +164,386 @@ impl TenantListeners {
                     bail!("SIP lab accounts must not reuse passwords");
                 }
                 let extension = &account.extension;
+                if let Some(peer) = account.media {
+                    for addr in [peer.sip_peer, peer.rtp_peer] {
+                        let allowed = cfg.tls.as_ref().map_or_else(
+                            || addr.ip().is_loopback(),
+                            |tls| {
+                                tls.peers.contains(&addr.ip())
+                                    && addr.is_ipv4() == cfg.bind.is_ipv4()
+                            },
+                        );
+                        if !allowed || addr.port() == 0 || !peer_addrs.insert(addr) {
+                            bail!("tenant media requires unique, allowed SIP and RTP endpoints with nonzero ports");
+                        }
+                    }
+                    if peer.sip_peer.ip() != peer.rtp_peer.ip() {
+                        bail!("SIP and RTP peer IPs must match for a SIP lab account");
+                    }
+                    media.insert(extension.clone(), peer);
+                }
                 let auth = Auth::new(extension, extension, password)
                     .with_scheme(AuthScheme::Sha256)
                     .with_realm(format!("sip-lab-{}", cfg.id));
                 accounts.push((extension.clone(), auth));
             }
-            let handler = Arc::new(
-                TenantSip::new(cfg.bind, cfg.bind.ip(), cfg.bind.ip(), accounts)?
-                    .with_call_policy(drain.clone(), license.clone()),
-            );
-            let socket = UdpTransport::bind(cfg.bind).await.with_context(|| {
-                format!("cannot bind SIP lab tenant '{}' on {}", cfg.id, cfg.bind)
-            })?;
-            prepared.push((&cfg.id, cfg.bind, handler, socket));
+            let mut handler = TenantSip::new(cfg.bind, cfg.bind.ip(), cfg.bind.ip(), accounts)?
+                .with_call_policy(drain.clone(), license.clone())
+                .with_shared_call_admission(admission.clone());
+            match (&cfg.voicemail_dir, cfg.voicemail_extensions.as_slice()) {
+                (None, []) => {}
+                (Some(dir), extensions) if !extensions.is_empty() => {
+                    let mailboxes: HashSet<_> = extensions.iter().cloned().collect();
+                    if mailboxes.len() != extensions.len()
+                        || mailboxes.iter().any(|ext| {
+                            pbx_voicemail::store::validate_mailbox_id(ext).is_err()
+                                || !ext.bytes().all(|byte| byte.is_ascii_digit())
+                                || cfg.account.iter().any(|account| account.extension == *ext)
+                        })
+                    {
+                        bail!("SIP lab voicemail requires unique numeric extensions outside the account list");
+                    }
+                    std::fs::create_dir_all(dir)?;
+                    let dir = dir.canonicalize()?;
+                    if voicemail_dirs
+                        .iter()
+                        .any(|known| dir.starts_with(known) || known.starts_with(&dir))
+                    {
+                        bail!("SIP lab voicemail directories must not overlap each other or global voicemail");
+                    }
+                    voicemail_dirs.insert(dir.clone());
+                    let store = Arc::new(VoicemailStore::open(dir)?);
+                    for mailbox in &mailboxes {
+                        store.ensure_mailbox(mailbox, None)?;
+                    }
+                    tenancy.bind_voicemail(&cfg.id, store.clone()).await?;
+                    handler = handler.with_voicemail(store, mailboxes);
+                }
+                _ => {
+                    bail!("SIP lab voicemail requires both voicemail_dir and voicemail_extensions")
+                }
+            }
+            let handler = Arc::new(handler);
+            let transport = if let Some(tls) = &cfg.tls {
+                let (hub, inbound) = TransportHub::bind_tls_for_peers(
+                    cfg.bind,
+                    tls.cert.clone(),
+                    tls.key.clone(),
+                    tls.peers.clone(),
+                )
+                .await
+                .with_context(|| format!("cannot bind tenant '{}' TLS listener", cfg.id))?;
+                TenantTransport::PrivateTls(hub, inbound)
+            } else {
+                let socket = UdpTransport::bind(cfg.bind).await.with_context(|| {
+                    format!("cannot bind SIP lab tenant '{}' on {}", cfg.id, cfg.bind)
+                })?;
+                TenantTransport::LoopbackUdp(socket)
+            };
+            if matches!(&transport, TenantTransport::LoopbackUdp(_)) {
+                for binding in tenancy.udp_registrations(&cfg.id, cfg.bind).await? {
+                    if cfg
+                        .account
+                        .iter()
+                        .any(|account| account.extension == binding.aor)
+                        && media
+                            .get(&binding.aor)
+                            .is_none_or(|peer| peer.sip_peer == binding.source)
+                    {
+                        handler.restore_udp_registration(binding);
+                    }
+                }
+            }
+            prepared.push((&cfg.id, cfg.bind, handler, transport, media));
+        }
+        if !binds.is_disjoint(&peer_addrs) {
+            bail!("SIP lab peer endpoints cannot overlap a SIP lab listener");
         }
 
+        for (id, ..) in &prepared {
+            tenancy.recover_calls(id, unix_ms()).await?;
+        }
         let listeners = prepared
             .into_iter()
-            .map(|(id, bind, handler, socket)| {
-                info!(tenant = %id, %bind, "SIP signaling lab listener started");
-                let task = tokio::spawn(serve(socket, handler.clone()));
-                (handler, task)
+            .map(|(id, bind, handler, transport, media)| {
+                let protocol = match &transport {
+                    TenantTransport::LoopbackUdp(_) => "udp-loopback",
+                    TenantTransport::PrivateTls(..) => "tls-signaling",
+                };
+                info!(tenant = %id, %bind, protocol, "SIP tenant listener started");
+                let udp = matches!(&transport, TenantTransport::LoopbackUdp(_)).then_some(bind);
+                let cdr = tokio::spawn(record_state(
+                    tenancy.clone(),
+                    id.clone(),
+                    handler.clone(),
+                    udp,
+                    handler.subscribe_events(),
+                ));
+                let sip = match transport {
+                    TenantTransport::LoopbackUdp(socket) => {
+                        tokio::spawn(serve(socket, handler.clone(), media))
+                    }
+                    TenantTransport::PrivateTls(hub, inbound) => {
+                        tokio::spawn(serve_tls(hub, inbound, handler.clone(), media))
+                    }
+                };
+                TenantTasks { handler, sip, cdr }
             })
             .collect();
-        Ok(Self { listeners })
+        Ok(Self {
+            listeners,
+            _writer_lock: Some(writer_lock),
+        })
     }
 
     pub fn active_calls(&self) -> usize {
         self.listeners
             .iter()
-            .map(|(handler, _)| handler.active_calls())
+            .map(|tasks| tasks.handler.active_calls())
             .sum()
     }
 }
 
 impl Drop for TenantListeners {
     fn drop(&mut self) {
-        for (_, task) in &self.listeners {
-            task.abort();
+        for tasks in &self.listeners {
+            tasks.sip.abort();
+            tasks.cdr.abort();
         }
     }
 }
 
-async fn serve(socket: UdpTransport, handler: Arc<TenantSip>) {
-    let mut transactions = TransactionLayer::new();
+fn unix_ms() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
+async fn record_state(
+    tenancy: Arc<Tenancy>,
+    id: String,
+    handler: Arc<TenantSip>,
+    udp: Option<SocketAddr>,
+    mut events: broadcast::Receiver<Event>,
+) {
+    let mut calls = HashMap::<String, TenantCdr>::new();
+    loop {
+        match events.recv().await {
+            Ok(Event::CallCreated(session)) => {
+                let call_id = session.call_id.clone();
+                calls.insert(
+                    session.call_id.clone(),
+                    TenantCdr {
+                        id: session.id.to_string(),
+                        call_id: session.call_id,
+                        source: session.from,
+                        destination: session.to,
+                        started_ms: unix_ms(),
+                        answered_ms: None,
+                        ended_ms: 0,
+                    },
+                );
+                if let Err(error) = tenancy.save_cdr(&id, &calls[&call_id]).await {
+                    warn!(tenant = %id, %error, "failed to journal tenant call start");
+                }
+            }
+            Ok(Event::CallStateChanged {
+                call_id,
+                state: CallState::Established,
+            }) => {
+                if let Some(cdr) = calls.get_mut(&call_id) {
+                    cdr.answered_ms
+                        .get_or_insert_with(|| unix_ms().max(cdr.started_ms));
+                    if let Err(error) = tenancy.save_cdr(&id, cdr).await {
+                        warn!(tenant = %id, %error, "failed to journal tenant call answer");
+                    }
+                }
+            }
+            Ok(Event::CallStateChanged {
+                call_id,
+                state: CallState::Terminated,
+            }) => {
+                if let Some(mut cdr) = calls.remove(&call_id) {
+                    cdr.ended_ms = unix_ms().max(cdr.answered_ms.unwrap_or(cdr.started_ms));
+                    if let Err(error) = tenancy.save_cdr(&id, &cdr).await {
+                        warn!(tenant = %id, %error, "failed to save tenant CDR");
+                    }
+                }
+            }
+            Ok(
+                Event::EndpointRegistered(pbx_core::ContactBinding { aor, .. })
+                | Event::EndpointUnregistered { aor }
+                | Event::EndpointContactRemoved { aor, .. },
+            ) => {
+                if let Some(listener) = udp {
+                    let bindings = handler.registrations(&aor);
+                    if let Err(error) = tenancy
+                        .save_udp_registrations(&id, listener, &aor, &bindings)
+                        .await
+                    {
+                        warn!(tenant = %id, %error, "failed to journal tenant registration");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                calls.clear();
+                warn!(tenant = %id, skipped, "tenant CDR event subscriber lagged");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+fn authorize_media(
+    message: &mut SipMessage,
+    peer: SocketAddr,
+    media: &MediaPeers,
+    secure: bool,
+) -> Option<()> {
+    let extension_header = if message.is_request() {
+        if message.method() != Some(&Method::Invite)
+            || message.header("Replaces").is_some()
+            || message
+                .header("To")
+                .and_then(|to| parameter(to, "tag"))
+                .is_some()
+        {
+            return None;
+        }
+        "From"
+    } else {
+        if cseq_method(message) != Some(Method::Invite)
+            || !message
+                .status_code()
+                .is_some_and(|status| (200..300).contains(&status))
+        {
+            return None;
+        }
+        "To"
+    };
+    let configured = media.get(&uri_user(message.header(extension_header)?)?)?;
+    if configured.sip_peer != peer
+        || !message
+            .header("Content-Type")?
+            .trim()
+            .eq_ignore_ascii_case("application/sdp")
+    {
+        return None;
+    }
+    let session = SdpSession::parse(&message.body)?;
+    let [stream] = session.media.as_slice() else {
+        return None;
+    };
+    let protocol = if secure { "RTP/SAVP" } else { "RTP/AVP" };
+    let mut crypto_lines = stream
+        .lines
+        .iter()
+        .chain(&session.session_lines)
+        .filter(|line| line.trim().to_ascii_lowercase().starts_with("a=crypto:"));
+    let crypto = if secure {
+        let attr = stream.crypto.as_ref()?;
+        if attr.tag == 0
+            || attr.suite != SrtpCryptoSuite::AesCm128HmacSha1_80
+            || crypto_lines.next()?.trim() != attr.to_line()
+            || crypto_lines.next().is_some()
+        {
+            return None;
+        }
+        format!("{}\r\n", attr.to_line())
+    } else {
+        if stream.crypto.is_some() || crypto_lines.next().is_some() {
+            return None;
+        }
+        String::new()
+    };
+    if stream.kind != "audio"
+        || stream.protocol != protocol
+        || stream.formats.as_slice() != ["0"]
+        || !stream.rtcp_mux
+        || stream.rtcp_port.is_some()
+        || session.audio_addr()? != configured.rtp_peer
+    {
+        return None;
+    }
+    let ip = configured.rtp_peer.ip();
+    let port = configured.rtp_peer.port();
+    let family = if ip.is_ipv4() { "IP4" } else { "IP6" };
+    // Only the approved fields cross the boundary; ICE, origin and alternate addresses do not.
+    message.body = format!("v=0\r\no=- 0 0 IN {family} {ip}\r\ns=-\r\nc=IN {family} {ip}\r\nt=0 0\r\nm=audio {port} {protocol} 0\r\na=rtcp-mux\r\n{crypto}").into_bytes();
+    message.set_header("Content-Length", &message.body.len().to_string());
+    Some(())
+}
+
+async fn serve_tls(
+    hub: Arc<TransportHub>,
+    mut inbound: mpsc::Receiver<InboundMessage>,
+    handler: Arc<TenantSip>,
+    media: MediaPeers,
+) {
+    while let Some(message) = inbound.recv().await {
+        if message.transport != pbx_core::Transport::Tls {
+            continue;
+        }
+        let peer = message.peer;
+        let out = if media.is_empty() {
+            handler.handle_tls_signaling(&message.data, peer)
+        } else {
+            secure_tls_message(&handler, message.data, peer, &media).await
+        };
+        for Outbound { bytes, addr } in out {
+            let _ = hub.send(&bytes, addr).await;
+        }
+    }
+}
+
+async fn secure_tls_message(
+    handler: &TenantSip,
+    data: Vec<u8>,
+    peer: SocketAddr,
+    media: &MediaPeers,
+) -> Vec<Outbound> {
+    let Ok(mut sip) = parse_message(&data) else {
+        return Vec::new();
+    };
+    if sip.method() == Some(&Method::Register)
+        && !sip
+            .header("To")
+            .and_then(uri_user)
+            .and_then(|ext| media.get(&ext))
+            .is_some_and(|configured| configured.sip_peer == peer)
+    {
+        return vec![Outbound {
+            bytes: response_to(&sip, 403, "Forbidden").into_bytes(),
+            addr: peer,
+        }];
+    }
+    let invite = sip.method() == Some(&Method::Invite);
+    let answer = cseq_method(&sip) == Some(Method::Invite)
+        && sip
+            .status_code()
+            .is_some_and(|status| (200..300).contains(&status));
+    if invite || answer {
+        if authorize_media(&mut sip, peer, media, true).is_none() {
+            return if invite {
+                vec![Outbound {
+                    bytes: response_to(&sip, 488, "Not Acceptable Here").into_bytes(),
+                    addr: peer,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        return handler
+            .handle_validated_media_tls(&sip.into_bytes(), peer)
+            .await;
+    }
+    handler.handle_tls_signaling(&data, peer)
+}
+
+async fn serve(socket: UdpTransport, handler: Arc<TenantSip>, media: MediaPeers) {
+    let mut transactions = TransactionLayer::new_with_pinned_peers();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -141,9 +560,17 @@ async fn serve(socket: UdpTransport, handler: Arc<TenantSip>) {
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let Ok(message) = parse_message(&data) else { continue };
+                let Ok(mut message) = parse_message(&data) else { continue };
                 let method = if message.is_request() { message.method().cloned() } else { cseq_method(&message) };
-                if !message.body.is_empty() {
+                let has_media = !message.body.is_empty();
+                if message.is_request() && method == Some(Method::Register)
+                    && message.header("To").and_then(uri_user).and_then(|ext| media.get(&ext)).is_some_and(|configured| configured.sip_peer != peer)
+                {
+                    let response = response_to(&message, 403, "Forbidden");
+                    let _ = socket.send(&response.into_bytes(), peer).await;
+                    continue;
+                }
+                if has_media && authorize_media(&mut message, peer, &media, false).is_none() {
                     if message.is_request() && method == Some(Method::Invite) {
                         let response = response_to(&message, 488, "Not Acceptable Here");
                         let _ = socket.send(&response.into_bytes(), peer).await;
@@ -153,10 +580,16 @@ async fn serve(socket: UdpTransport, handler: Arc<TenantSip>) {
                 if !matches!(method, Some(Method::Register | Method::Invite | Method::Options | Method::Ack | Method::Bye | Method::Cancel)) {
                     continue;
                 }
+                let data = if has_media { message.into_bytes() } else { data };
                 let received = transactions.receive(&data, peer, Instant::now());
                 let mut outbound = received.outbound;
                 if let Some(bytes) = received.deliver {
-                    outbound.extend(transactions.send(handler.handle_udp(&bytes, peer), Instant::now()));
+                    let handled = if has_media {
+                        handler.handle_validated_media_udp(&bytes, peer).await
+                    } else {
+                        handler.handle_udp(&bytes, peer)
+                    };
+                    outbound.extend(transactions.send(handled, Instant::now()));
                 }
                 outbound
             }
@@ -174,13 +607,17 @@ async fn serve(socket: UdpTransport, handler: Arc<TenantSip>) {
 mod tests {
     use super::*;
     use pbx_sip::message::new_branch;
-    use pbx_sip::{cseq_method, SipMessage};
+
     use sha2::{Digest, Sha256};
     use tokio::net::UdpSocket;
 
     #[tokio::test]
     async fn sip_lab_keeps_identical_transactions_on_their_own_listener() {
-        async fn listener(realm: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        async fn listener(
+            realm: &str,
+            media: MediaPeers,
+            voicemail: Arc<VoicemailStore>,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
             let socket = UdpTransport::bind("127.0.0.1:0".parse().unwrap())
                 .await
                 .unwrap();
@@ -202,8 +639,9 @@ mod tests {
                     )
                 }),
             )
-            .unwrap();
-            (addr, tokio::spawn(serve(socket, Arc::new(handler))))
+            .unwrap()
+            .with_voicemail(voicemail, HashSet::from(["700".to_string()]));
+            (addr, tokio::spawn(serve(socket, Arc::new(handler), media)))
         }
 
         async fn exchange(client: &UdpSocket, addr: SocketAddr, message: SipMessage) -> SipMessage {
@@ -225,11 +663,34 @@ mod tests {
         async fn authenticate(
             client: &UdpSocket,
             addr: SocketAddr,
-            mut request: SipMessage,
+            request: SipMessage,
             extension: &str,
             password: &str,
         ) -> SipMessage {
             let challenge = exchange(client, addr, request.clone()).await;
+            exchange(
+                client,
+                addr,
+                digest_retry(
+                    client.local_addr().unwrap(),
+                    request,
+                    challenge,
+                    extension,
+                    password,
+                    "UDP",
+                ),
+            )
+            .await
+        }
+
+        fn digest_retry(
+            client: SocketAddr,
+            mut request: SipMessage,
+            challenge: SipMessage,
+            extension: &str,
+            password: &str,
+            transport: &str,
+        ) -> SipMessage {
             assert_eq!(challenge.status_code(), Some(401));
             let challenge =
                 pbx_sip::digest::parse_challenge(challenge.header("WWW-Authenticate").unwrap())
@@ -253,9 +714,12 @@ mod tests {
                 challenge.realm, challenge.nonce,
             );
             request.set_header("CSeq", &format!("2 {method}"));
-            request.set_header("Via", &via(client));
+            request.set_header(
+                "Via",
+                &format!("SIP/2.0/{transport} {client};branch={}", new_branch()),
+            );
             request.set_header("Authorization", &authorization);
-            exchange(client, addr, request).await
+            request
         }
 
         fn via(client: &UdpSocket) -> String {
@@ -276,8 +740,61 @@ mod tests {
             registration
         }
 
-        let (a, task_a) = listener("lab-a").await;
-        let (b, task_b) = listener("lab-b").await;
+        async fn udp() -> UdpSocket {
+            UdpSocket::bind("127.0.0.1:0").await.unwrap()
+        }
+
+        fn peer(sip: &UdpSocket, rtp: &UdpSocket) -> MediaPeer {
+            MediaPeer {
+                sip_peer: sip.local_addr().unwrap(),
+                rtp_peer: rtp.local_addr().unwrap(),
+            }
+        }
+
+        fn offer(message: &mut SipMessage, rtp: &UdpSocket) {
+            let port = rtp.local_addr().unwrap().port();
+            message.set_header("Content-Type", "application/sdp");
+            message.body =
+                format!("v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio {port} RTP/AVP 0\r\na=rtcp-mux\r\n")
+                    .into_bytes();
+        }
+
+        async fn expect_rtp(socket: &UdpSocket, packet: &[u8]) {
+            let mut buffer = [0; 64];
+            let size = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..size], packet);
+        }
+
+        let (phone_a, phone_b, caller_a, caller_b) =
+            (udp().await, udp().await, udp().await, udp().await);
+        let (answer_a, answer_b, offer_a, offer_b) =
+            (udp().await, udp().await, udp().await, udp().await);
+        let dir = std::env::temp_dir().join(format!("rusterisk-sip-lab-{}", uuid::Uuid::new_v4()));
+        let voicemail_a = Arc::new(VoicemailStore::open(dir.join("alpha")).unwrap());
+        let voicemail_b = Arc::new(VoicemailStore::open(dir.join("beta")).unwrap());
+        voicemail_a.ensure_mailbox("700", None).unwrap();
+        voicemail_b.ensure_mailbox("700", None).unwrap();
+        let (a, task_a) = listener(
+            "lab-a",
+            MediaPeers::from([
+                ("1001".into(), peer(&phone_a, &answer_a)),
+                ("1002".into(), peer(&caller_a, &offer_a)),
+            ]),
+            voicemail_a.clone(),
+        )
+        .await;
+        let (b, task_b) = listener(
+            "lab-b",
+            MediaPeers::from([
+                ("1001".into(), peer(&phone_b, &answer_b)),
+                ("1002".into(), peer(&caller_b, &offer_b)),
+            ]),
+            voicemail_b.clone(),
+        )
+        .await;
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let from = client.local_addr().unwrap();
         let mut request = SipMessage::new_request(Method::Register, "sip:localhost");
@@ -286,8 +803,12 @@ mod tests {
         request.set_header("To", "<sip:1001@localhost>");
         request.set_header("Call-ID", "same-call-id");
         request.set_header("CSeq", "1 REGISTER");
-        for (addr, realm) in [(a, "lab-a"), (b, "lab-b"), (a, "lab-a")] {
-            let response = exchange(&client, addr, request.clone()).await;
+        for (addr, realm, phone) in [
+            (a, "lab-a", &phone_a),
+            (b, "lab-b", &phone_b),
+            (a, "lab-a", &phone_a),
+        ] {
+            let response = exchange(phone, addr, request.clone()).await;
             assert_eq!(response.status_code(), Some(401));
             let challenge =
                 pbx_sip::digest::parse_challenge(response.header("WWW-Authenticate").unwrap())
@@ -295,8 +816,6 @@ mod tests {
             assert_eq!(challenge.realm, realm);
         }
 
-        let phone_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let phone_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let rejected = authenticate(
             &phone_b,
             b,
@@ -316,7 +835,7 @@ mod tests {
         }
 
         let mut invite = SipMessage::new_request(Method::Invite, "sip:1001@localhost");
-        invite.headers = request.headers;
+        invite.headers = request.headers.clone();
         invite.set_header("Via", &via(&client));
         invite.set_header("From", "<sip:1002@localhost>;tag=shared-invite");
         invite.set_header("CSeq", "1 INVITE");
@@ -334,10 +853,363 @@ mod tests {
         invite.set_header("Via", &via(&client));
         invite.set_header("Content-Type", "application/sdp");
         invite.body = b"v=0\r\n".to_vec();
-        let response = exchange(&client, a, invite).await;
+        let response = exchange(&client, a, invite.clone()).await;
         assert_eq!(response.status_code(), Some(488));
         assert_eq!(cseq_method(&response), Some(Method::Invite));
+
+        let mut media_invite = invite;
+        media_invite.set_header("Call-ID", "same-media-call-id");
+        media_invite.set_header("Via", &via(&caller_a));
+        offer(&mut media_invite, &offer_b);
+        assert_eq!(
+            exchange(&caller_a, a, media_invite.clone())
+                .await
+                .status_code(),
+            Some(488)
+        );
+
+        let packet = [0x80, 0, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4, 42];
+        let mut offer_destinations = Vec::new();
+        for (addr, caller, phone, caller_rtp, callee_rtp, password) in [
+            (
+                a,
+                &caller_a,
+                &phone_a,
+                &offer_a,
+                &answer_a,
+                "lab-a-1002-test-only",
+            ),
+            (
+                b,
+                &caller_b,
+                &phone_b,
+                &offer_b,
+                &answer_b,
+                "lab-b-1002-test-only",
+            ),
+        ] {
+            let mut request = media_invite.clone();
+            request.set_header("Via", &via(caller));
+            offer(&mut request, caller_rtp);
+            let trying = authenticate(caller, addr, request, "1002", password).await;
+            assert_eq!(trying.status_code(), Some(100));
+            let delivered = receive(phone, addr).await;
+            let callee_relay = SdpSession::parse(&delivered.body)
+                .unwrap()
+                .audio_addr()
+                .unwrap();
+            assert_ne!(callee_relay, caller_rtp.local_addr().unwrap());
+
+            let mut ok = response_to(&delivered, 200, "OK");
+            ok.set_header("To", "<sip:1001@localhost>;tag=media-answer");
+            offer(&mut ok, callee_rtp);
+            ok.set_header("Content-Length", &ok.body.len().to_string());
+            phone.send_to(&ok.into_bytes(), addr).await.unwrap();
+            let answered = receive(caller, addr).await;
+            assert_eq!(answered.status_code(), Some(200));
+            let caller_relay = SdpSession::parse(&answered.body)
+                .unwrap()
+                .audio_addr()
+                .unwrap();
+            assert_ne!(caller_relay, callee_rtp.local_addr().unwrap());
+            offer_destinations.push(caller_relay);
+
+            caller_rtp.send_to(&packet, caller_relay).await.unwrap();
+            expect_rtp(callee_rtp, &packet).await;
+            callee_rtp.send_to(&packet, callee_relay).await.unwrap();
+            expect_rtp(caller_rtp, &packet).await;
+        }
+        offer_b
+            .send_to(&packet, offer_destinations[0])
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), answer_a.recv(&mut [0; 64]))
+                .await
+                .is_err()
+        );
+        let mut voicemail_invite = SipMessage::new_request(Method::Invite, "sip:700@localhost");
+        voicemail_invite.set_header("Via", &via(&caller_a));
+        voicemail_invite.set_header("From", "<sip:1002@localhost>;tag=voicemail-call");
+        voicemail_invite.set_header("To", "<sip:700@localhost>");
+        voicemail_invite.set_header("Call-ID", "same-voicemail-call");
+        voicemail_invite.set_header("CSeq", "1 INVITE");
+        offer(&mut voicemail_invite, &offer_a);
+        let trying = authenticate(
+            &caller_a,
+            a,
+            voicemail_invite,
+            "1002",
+            "lab-a-1002-test-only",
+        )
+        .await;
+        assert_eq!(trying.status_code(), Some(100));
+        let answered = receive(&caller_a, a).await;
+        assert_eq!(answered.status_code(), Some(200));
+        let relay = SdpSession::parse(&answered.body)
+            .unwrap()
+            .audio_addr()
+            .unwrap();
+        let mut rtp = packet[..12].to_vec();
+        rtp.extend_from_slice(&[0xff; 160]);
+        for seq in 1_u16..=5 {
+            rtp[2..4].copy_from_slice(&seq.to_be_bytes());
+            offer_a.send_to(&rtp, relay).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut bye = SipMessage::new_request(Method::Bye, "sip:700@localhost");
+        bye.set_header("Via", &via(&caller_a));
+        bye.set_header("From", "<sip:1002@localhost>;tag=voicemail-call");
+        bye.set_header("To", answered.header("To").unwrap());
+        bye.set_header("Call-ID", "same-voicemail-call");
+        bye.set_header("CSeq", "3 BYE");
+        assert_eq!(exchange(&caller_a, a, bye).await.status_code(), Some(200));
+        assert_eq!(voicemail_a.messages("700", false).unwrap().len(), 1);
+        assert!(voicemail_b.messages("700", false).unwrap().is_empty());
         task_a.abort();
         task_b.abort();
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        type Client = tokio_rustls::client::TlsStream<TcpStream>;
+
+        async fn tls_read(client: &mut Client) -> SipMessage {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                // Read one frame without consuming the following SIP message.
+                let mut frame = Vec::new();
+                loop {
+                    frame.push(client.read_u8().await.unwrap());
+                    let mut parsed = pbx_sip::split_sip_messages(&mut frame).unwrap();
+                    if let Some(message) = parsed.pop() {
+                        return parse_message(&message).unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("TLS SIP response")
+        }
+
+        async fn tls_exchange(client: &mut Client, sip: SipMessage) -> SipMessage {
+            client.write_all(&sip.into_bytes()).await.unwrap();
+            tls_read(client).await
+        }
+
+        async fn tls_connect(connector: &tokio_rustls::TlsConnector, addr: SocketAddr) -> Client {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    tcp,
+                )
+                .await
+                .unwrap()
+        }
+
+        fn protect_offer(
+            sip: &mut SipMessage,
+            socket: &UdpSocket,
+            key: &pbx_media::srtp::CryptoAttribute,
+        ) {
+            offer(sip, socket);
+            let sdp = String::from_utf8(sip.body.clone())
+                .unwrap()
+                .replace("RTP/AVP", "RTP/SAVP");
+            sip.body = format!("{sdp}{}\r\n", key.to_line()).into_bytes();
+            sip.set_header("Content-Length", &sip.body.len().to_string());
+        }
+
+        use pbx_media::srtp::{CryptoAttribute, SrtpContext};
+        let (answer_a, answer_b, offer_a, offer_b) =
+            (udp().await, udp().await, udp().await, udp().await);
+        let tls_dir =
+            std::env::temp_dir().join(format!("rusterisk-tenant-tls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&tls_dir).unwrap();
+        let cert = tls_dir.join("cert.pem");
+        let key = tls_dir.join("key.pem");
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(&cert, issued.cert.pem()).unwrap();
+        std::fs::write(&key, issued.signing_key.serialize_pem()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(issued.cert.der().clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let mut relay_destinations = Vec::new();
+        for (caller_rtp, callee_rtp) in [(&offer_a, &answer_a), (&offer_b, &answer_b)] {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            let (hub, inbound) = TransportHub::bind_tls_for_peers(
+                SocketAddr::new(ip, 0),
+                cert.clone(),
+                key.clone(),
+                [ip].into(),
+            )
+            .await
+            .unwrap();
+            let addr = hub.tls_addr().unwrap();
+            let mut caller = tls_connect(&connector, addr).await;
+            let mut phone = tls_connect(&connector, addr).await;
+            let caller_peer = caller.get_ref().0.local_addr().unwrap();
+            let phone_peer = phone.get_ref().0.local_addr().unwrap();
+            let handler = TenantSip::new(
+                addr,
+                addr.ip(),
+                addr.ip(),
+                ["1001", "1002"].map(|ext| {
+                    (
+                        ext.to_string(),
+                        Auth::new(ext, ext, "test-only-password").with_scheme(AuthScheme::Sha256),
+                    )
+                }),
+            )
+            .unwrap();
+            let peers = MediaPeers::from([
+                (
+                    "1001".into(),
+                    MediaPeer {
+                        sip_peer: phone_peer,
+                        rtp_peer: callee_rtp.local_addr().unwrap(),
+                    },
+                ),
+                (
+                    "1002".into(),
+                    MediaPeer {
+                        sip_peer: caller_peer,
+                        rtp_peer: caller_rtp.local_addr().unwrap(),
+                    },
+                ),
+            ]);
+            let task = tokio::spawn(serve_tls(hub, inbound, Arc::new(handler), peers));
+            let mut register = request.clone();
+            register.set_header(
+                "Via",
+                &format!("SIP/2.0/TLS {phone_peer};branch={}", new_branch()),
+            );
+            register.set_header("Contact", &format!("<sip:1001@{phone_peer};transport=tls>"));
+            let challenge = tls_exchange(&mut phone, register.clone()).await;
+            let retry = digest_retry(
+                phone_peer,
+                register,
+                challenge,
+                "1001",
+                "test-only-password",
+                "TLS",
+            );
+            assert_eq!(
+                tls_exchange(&mut phone, retry).await.status_code(),
+                Some(200)
+            );
+
+            let mut invite = media_invite.clone();
+            invite.set_header(
+                "Via",
+                &format!("SIP/2.0/TLS {caller_peer};branch={}", new_branch()),
+            );
+            offer(&mut invite, caller_rtp);
+            invite.set_header("Content-Length", &invite.body.len().to_string());
+            assert_eq!(
+                tls_exchange(&mut caller, invite.clone())
+                    .await
+                    .status_code(),
+                Some(488)
+            );
+            let suite = SrtpCryptoSuite::AesCm128HmacSha1_80;
+            let input_caller = CryptoAttribute::random(1, suite).unwrap();
+            let input_callee = CryptoAttribute::random(1, suite).unwrap();
+            protect_offer(&mut invite, caller_rtp, &input_caller);
+            let challenge = tls_exchange(&mut caller, invite.clone()).await;
+            let retry = digest_retry(
+                caller_peer,
+                invite,
+                challenge,
+                "1002",
+                "test-only-password",
+                "TLS",
+            );
+            assert_eq!(
+                tls_exchange(&mut caller, retry).await.status_code(),
+                Some(100)
+            );
+            let forwarded = tls_read(&mut phone).await;
+            assert_eq!(forwarded.method(), Some(&Method::Invite));
+            assert!(forwarded.header("Via").unwrap().starts_with("SIP/2.0/TLS"));
+            let offer_sdp = SdpSession::parse(&forwarded.body).unwrap();
+            let callee_relay = offer_sdp.audio_addr().unwrap();
+            let to_callee = offer_sdp.media[0].crypto.as_ref().unwrap();
+            assert_ne!(to_callee.key, input_caller.key);
+            let mut ok = response_to(&forwarded, 200, "OK");
+            ok.set_header("To", "<sip:1001@localhost>;tag=secure-answer");
+            offer(&mut ok, callee_rtp);
+            ok.set_header("Content-Length", &ok.body.len().to_string());
+            phone.write_all(&ok.clone().into_bytes()).await.unwrap();
+            protect_offer(&mut ok, callee_rtp, &input_callee);
+            phone.write_all(&ok.into_bytes()).await.unwrap();
+            let answered = tls_read(&mut caller).await;
+            assert_eq!(answered.status_code(), Some(200));
+            let answer_sdp = SdpSession::parse(&answered.body).unwrap();
+            let caller_relay = answer_sdp.audio_addr().unwrap();
+            let to_caller = answer_sdp.media[0].crypto.as_ref().unwrap();
+            assert_ne!(to_caller.key, input_caller.key);
+            assert_ne!(to_caller.key, input_callee.key);
+            let mut protected = SrtpContext::from_sdes(&input_caller).unwrap();
+            let ciphertext = protected.protect_rtp(&packet).unwrap();
+            caller_rtp.send_to(&packet, caller_relay).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), callee_rtp.recv(&mut [0; 64]))
+                    .await
+                    .is_err()
+            );
+            caller_rtp.send_to(&ciphertext, caller_relay).await.unwrap();
+            let mut buffer = [0; 64];
+            let len = tokio::time::timeout(Duration::from_secs(1), callee_rtp.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                SrtpContext::from_sdes(to_callee)
+                    .unwrap()
+                    .unprotect_rtp(&buffer[..len])
+                    .unwrap(),
+                packet
+            );
+            let reverse = SrtpContext::from_sdes(&input_callee)
+                .unwrap()
+                .protect_rtp(&packet)
+                .unwrap();
+            callee_rtp.send_to(&reverse, callee_relay).await.unwrap();
+            let len = tokio::time::timeout(Duration::from_secs(1), caller_rtp.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                SrtpContext::from_sdes(to_caller)
+                    .unwrap()
+                    .unprotect_rtp(&buffer[..len])
+                    .unwrap(),
+                packet
+            );
+            relay_destinations.push((task, caller_relay, ciphertext, caller, phone));
+        }
+        offer_b
+            .send_to(&relay_destinations[1].2, relay_destinations[0].1)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), answer_a.recv(&mut [0; 64]))
+                .await
+                .is_err()
+        );
+        for (task, ..) in relay_destinations {
+            task.abort();
+            let _ = task.await;
+        }
+        let _ = std::fs::remove_dir_all(tls_dir);
     }
 }

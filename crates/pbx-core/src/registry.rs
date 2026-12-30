@@ -54,8 +54,8 @@ impl Registry {
     /// Insert/replace a registration. Contacts are upserted per contact URI so
     /// one AOR can hold multiple bindings (parallel forking).
     pub fn register(&self, endpoint: ContactBinding) -> Result<(), CoreError> {
-        let _ = self.tx.send(Event::EndpointRegistered(endpoint.clone()));
-        self.restore_registration(endpoint);
+        self.restore_registration(endpoint.clone());
+        let _ = self.tx.send(Event::EndpointRegistered(endpoint));
         Ok(())
     }
 

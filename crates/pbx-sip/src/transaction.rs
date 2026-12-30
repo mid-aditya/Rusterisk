@@ -57,6 +57,7 @@ struct TxKey {
     branch: String,
     sent_by: String,
     method: String,
+    peer: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +240,7 @@ impl ClientTx {
 
 pub struct TransactionLayer {
     config: TransactionConfig,
+    pin_peer: bool,
     server: HashMap<TxKey, ServerTx>,
     client: HashMap<TxKey, ClientTx>,
 }
@@ -257,8 +259,18 @@ impl TransactionLayer {
     pub fn with_config(config: TransactionConfig) -> Self {
         Self {
             config,
+            pin_peer: false,
             server: HashMap::new(),
             client: HashMap::new(),
+        }
+    }
+
+    /// Scope cached responses, acknowledgements and client transactions to the
+    /// actual UDP peer. Use only on listeners that require a stable source tuple.
+    pub fn new_with_pinned_peers() -> Self {
+        Self {
+            pin_peer: true,
+            ..Self::new()
         }
     }
 
@@ -290,7 +302,7 @@ impl TransactionLayer {
         if msg.is_request() {
             self.receive_request(&msg, bytes, peer, now)
         } else {
-            self.receive_response(&msg, bytes, now)
+            self.receive_response(&msg, bytes, peer, now)
         }
     }
 
@@ -314,6 +326,7 @@ impl TransactionLayer {
             branch,
             sent_by,
             method: request_tx_method(method),
+            peer: self.pin_peer.then_some(peer),
         };
 
         if *method == Method::Ack {
@@ -350,7 +363,13 @@ impl TransactionLayer {
         }
     }
 
-    fn receive_response(&mut self, msg: &SipMessage, bytes: &[u8], now: Instant) -> Received {
+    fn receive_response(
+        &mut self,
+        msg: &SipMessage,
+        bytes: &[u8],
+        peer: SocketAddr,
+        now: Instant,
+    ) -> Received {
         let Some(status) = msg.status_code() else {
             return Received::default();
         };
@@ -364,6 +383,7 @@ impl TransactionLayer {
             branch,
             sent_by,
             method: cseq_method.as_str().to_string(),
+            peer: self.pin_peer.then_some(peer),
         };
 
         let (was_final, remove_now, outbound) = {
@@ -424,6 +444,7 @@ impl TransactionLayer {
                     branch,
                     sent_by,
                     method: request_tx_method(method),
+                    peer: self.pin_peer.then_some(item.addr),
                 };
                 if !self.client.contains_key(&key) {
                     let inviting = *method == Method::Invite;
@@ -440,6 +461,7 @@ impl TransactionLayer {
                     branch,
                     sent_by,
                     method: cseq.as_str().to_string(),
+                    peer: self.pin_peer.then_some(item.addr),
                 };
                 if let Some(status) = msg.status_code() {
                     if let Some(tx) = self.server.get_mut(&key) {
@@ -839,6 +861,54 @@ mod tests {
         let duplicate = layer.receive(&invite, addr(5100), t0 + Duration::from_secs(1));
         assert!(duplicate.deliver.is_none());
         assert!(duplicate.outbound.is_empty());
+    }
+
+    #[test]
+    fn pinned_transactions_keep_identical_requests_from_different_peers_separate() {
+        let mut layer = TransactionLayer::new_with_pinned_peers();
+        let now = Instant::now();
+        let branch = new_branch();
+        let register = request("REGISTER", &branch, "same-register", 1);
+        let ok = response(200, "OK", &branch, "same-register", "REGISTER", 1);
+        let first = addr(5100);
+        let other = addr(5200);
+        assert!(layer.receive(&register, first, now).deliver.is_some());
+        layer.send(
+            vec![Outbound {
+                bytes: ok.clone(),
+                addr: first,
+            }],
+            now,
+        );
+        assert!(layer.receive(&register, other, now).deliver.is_some());
+        assert!(layer.receive(&register, other, now).outbound.is_empty());
+        let duplicate = layer.receive(&register, first, now);
+        assert_eq!(duplicate.outbound[0].addr, first);
+        assert_eq!(duplicate.outbound[0].bytes, ok);
+    }
+
+    #[test]
+    fn pinned_transactions_ignore_responses_from_a_different_peer() {
+        let mut layer = TransactionLayer::new_with_pinned_peers();
+        let now = Instant::now();
+        let branch = new_branch();
+        let invite = request("INVITE", &branch, "pinned-call", 1);
+        let expected = addr(5100);
+        layer.send(
+            vec![Outbound {
+                bytes: invite,
+                addr: expected,
+            }],
+            now,
+        );
+        let busy = response(486, "Busy Here", &branch, "pinned-call", "INVITE", 1);
+        let foreign = layer.receive(&busy, addr(5200), now);
+        assert!(foreign.deliver.is_none());
+        assert!(foreign.outbound.is_empty());
+        assert_eq!(layer.transaction_count(), 1);
+        let correct = layer.receive(&busy, expected, now);
+        assert_eq!(correct.deliver.as_deref(), Some(busy.as_slice()));
+        assert_eq!(correct.outbound[0].addr, expected);
     }
 
     #[test]

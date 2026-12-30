@@ -2,7 +2,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use pbx_api::{
-    ApiKeyConfig, AuthConfig, AuthManager, Role, Tenancy, TenancyConfig, WsConfig, WsServer,
+    ApiKeyConfig, AuthConfig, AuthManager, Role, Tenancy, TenancyConfig, TenantCdr, WsConfig,
+    WsServer,
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
@@ -62,7 +63,7 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     let (base, task) = serve(
         WsServer::new(WsConfig::default())
             .with_auth(auth.clone())
-            .with_tenancy(tenancy),
+            .with_tenancy(tenancy.clone()),
     )
     .await;
     let list = format!("{base}/api/v1/tenants");
@@ -93,6 +94,38 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
         )
         .await;
     }
+    for (tenant, source) in [("alpha", "1001"), ("beta", "2001")] {
+        tenancy
+            .save_cdr(
+                tenant,
+                &TenantCdr {
+                    id: "same-record-id".into(),
+                    call_id: "same-call-id".into(),
+                    source: source.into(),
+                    destination: "1002".into(),
+                    started_ms: 1,
+                    answered_ms: Some(2),
+                    ended_ms: 3,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut voicemail_ids = Vec::new();
+    for (tenant, caller) in [("alpha", "1001"), ("beta", "2001")] {
+        let store = Arc::new(pbx_voicemail::VoicemailStore::open(dir.join(tenant)).unwrap());
+        store.ensure_mailbox("700", None).unwrap();
+        let saved = store
+            .save_message_from_samples("700", caller, None, &[0; 160])
+            .unwrap();
+        voicemail_ids.push(saved.id);
+        tenancy.bind_voicemail(tenant, store).await.unwrap();
+    }
+    let a_messages = format!("{a}/voicemail/700/messages");
+    let b_messages = format!("{b}/voicemail/700/messages");
+    let a_cdrs = format!("{a}/cdrs");
+    let b_cdrs = format!("{b}/cdrs");
+    expect(client.get(&a_cdrs).bearer_auth(&tenant_user), 404).await;
     let viewer_scope = expect(client.get(&list).bearer_auth(&observer), 200).await;
     assert_eq!(viewer_scope["scope"], "platform");
     assert_eq!(viewer_scope["can_manage"], false);
@@ -118,6 +151,31 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
             .json(&json!({"name":"Renamed"}))
     };
     expect(assign("viewer"), 200).await;
+    let calls = expect(client.get(&a_cdrs).bearer_auth(&tenant_user), 200).await;
+    assert_eq!(calls["cdrs"].as_array().unwrap().len(), 1);
+    assert_eq!(calls["cdrs"][0]["source"], "1001");
+    let messages = expect(client.get(&a_messages).bearer_auth(&tenant_user), 200).await;
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(messages["messages"][0]["caller"], "1001");
+    expect(client.get(&b_messages).bearer_auth(&tenant_user), 404).await;
+    expect(
+        client
+            .get(format!("{a_messages}/{}/recording", voicemail_ids[1]))
+            .bearer_auth(&tenant_user),
+        404,
+    )
+    .await;
+    let recording = client
+        .get(format!("{a_messages}/{}/recording", voicemail_ids[0]))
+        .bearer_auth(&tenant_user)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recording.status(), 200);
+    assert!(recording.bytes().await.unwrap().starts_with(b"RIFF"));
+    expect(client.get(&b_cdrs).bearer_auth(&tenant_user), 404).await;
+    let calls = expect(client.get(&b_cdrs).bearer_auth(&root), 200).await;
+    assert_eq!(calls["cdrs"][0]["source"], "2001");
     let scope = expect(client.get(&list).bearer_auth(&tenant_user), 200).await;
     assert_eq!(scope["scope"], "tenant");
     assert_eq!(
@@ -185,6 +243,8 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     )
     .await;
     expect(client.get(&a).bearer_auth(&tenant_user), 404).await;
+    expect(client.get(&a_cdrs).bearer_auth(&tenant_user), 404).await;
+    expect(client.get(&a_messages).bearer_auth(&tenant_user), 404).await;
     expect(rename(&a), 404).await;
     task.abort();
     let _ = task.await;

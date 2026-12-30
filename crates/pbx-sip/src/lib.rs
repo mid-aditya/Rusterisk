@@ -19,7 +19,9 @@ pub mod trunk;
 
 pub use drain::DrainController;
 pub use error::SipError;
-pub use handler::{CallControlError, DialplanOptions, OriginateOutcome, Outbound, SipHandler};
+pub use handler::{
+    CallControlError, DialplanOptions, OriginateOutcome, Outbound, SharedCallAdmission, SipHandler,
+};
 pub use message::{
     cseq_method, parameter, parse_message, uri_user, Header, Method, SipMessage, StartLine,
     SIP_VERSION,

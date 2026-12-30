@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
@@ -591,6 +591,7 @@ pub struct SipHandler {
     dialplan: Option<Dialplan>,
     ivr: Option<Arc<IvrStore>>,
     voicemail: Option<Arc<pbx_voicemail::VoicemailStore>>,
+    tenant_mailboxes: std::collections::HashSet<String>,
     voicemail_sessions: DashMap<String, voicemail::VoicemailSession>,
     mwi_subscriptions: DashMap<String, voicemail::MwiSubscription>,
     voicemail_max_secs: u64,
@@ -613,6 +614,23 @@ pub struct SipHandler {
     capture: Option<Arc<CaptureManager>>,
     drain: DrainController,
     license: Option<Arc<LicenseManager>>,
+    shared_admission: Option<Arc<SharedCallAdmission>>,
+}
+
+type CallScopes = Vec<Weak<DashMap<String, CallLeg>>>;
+
+/// Serializes call admission across the handlers of one licensed process.
+#[derive(Default)]
+pub struct SharedCallAdmission {
+    scopes: Mutex<CallScopes>,
+}
+
+fn count_active_dialogs(dialogs: &DashMap<String, CallLeg>) -> usize {
+    dialogs
+        .iter()
+        .map(|entry| entry.value().dialog.call_id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 impl SipHandler {
@@ -631,6 +649,7 @@ impl SipHandler {
             dialplan: None,
             ivr: None,
             voicemail: None,
+            tenant_mailboxes: std::collections::HashSet::new(),
             voicemail_sessions: DashMap::new(),
             mwi_subscriptions: DashMap::new(),
             voicemail_max_secs: 180,
@@ -653,12 +672,45 @@ impl SipHandler {
             capture: None,
             drain: DrainController::new(),
             license: None,
+            shared_admission: None,
         }
     }
 
     pub fn with_license(mut self, license: Arc<LicenseManager>) -> Self {
         self.license = Some(license);
         self
+    }
+
+    pub fn with_shared_call_admission(mut self, admission: Arc<SharedCallAdmission>) -> Self {
+        let scope = Arc::downgrade(&self.dialogs);
+        {
+            let mut scopes = admission.scopes.lock().expect("call admission lock");
+            scopes.retain(|existing| existing.strong_count() > 0);
+            if !scopes.iter().any(|existing| existing.ptr_eq(&scope)) {
+                scopes.push(scope);
+            }
+        }
+        self.shared_admission = Some(admission);
+        self
+    }
+
+    fn lock_admission(&self) -> Option<MutexGuard<'_, CallScopes>> {
+        self.shared_admission
+            .as_ref()
+            .map(|shared| shared.scopes.lock().expect("call admission lock"))
+    }
+
+    fn admission_active_calls(&self, scopes: Option<&[Weak<DashMap<String, CallLeg>>]>) -> usize {
+        scopes.map_or_else(
+            || self.active_calls(),
+            |scopes| {
+                scopes
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|dialogs| count_active_dialogs(&dialogs))
+                    .sum()
+            },
+        )
     }
 
     pub fn with_drain(mut self, drain: DrainController) -> Self {
@@ -680,11 +732,7 @@ impl SipHandler {
 
     /// Number of distinct calls that still have dialog legs in the handler.
     pub fn active_calls(&self) -> usize {
-        let mut calls = std::collections::HashSet::new();
-        for entry in self.dialogs.iter() {
-            calls.insert(entry.value().dialog.call_id.clone());
-        }
-        calls.len()
+        count_active_dialogs(&self.dialogs)
     }
 
     pub fn with_outbound_tx(mut self, tx: mpsc::UnboundedSender<Outbound>) -> Self {
@@ -734,6 +782,14 @@ impl SipHandler {
 
     pub fn with_accounts(mut self, accounts: EndpointStore) -> Self {
         self.accounts = Some(accounts);
+        self
+    }
+
+    pub(crate) fn with_tenant_mailboxes(
+        mut self,
+        mailboxes: std::collections::HashSet<String>,
+    ) -> Self {
+        self.tenant_mailboxes = mailboxes;
         self
     }
 
@@ -1442,6 +1498,26 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
     ) -> Vec<Outbound> {
+        self.handle_media(bytes, peer, transport, false).await
+    }
+
+    pub(crate) async fn handle_pinned_media(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Vec<Outbound> {
+        self.handle_media(bytes, peer, transport, true).await
+    }
+
+    async fn handle_media(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        transport: Transport,
+        pinned: bool,
+    ) -> Vec<Outbound> {
+        let secure = pinned && transport == Transport::Tls;
         let parsed = parse_message(bytes);
         if let Ok(msg) = &parsed {
             if let Some(out) = self.drain_rejection(msg, peer) {
@@ -1481,6 +1557,18 @@ impl SipHandler {
         if !is_offer && !is_answer {
             return out;
         }
+        if pinned
+            && !out.iter().any(|packet| {
+                parse_message(&packet.bytes).is_ok_and(|message| {
+                    (!message.body.is_empty() && message.body == msg.body)
+                        || (is_offer
+                            && message.status_code() == Some(100)
+                            && self.voicemail_sessions.contains_key(&call_id))
+                })
+            })
+        {
+            return out;
+        }
         let Some(content_type) = msg
             .header("Content-Type")
             .filter(|ct| ct.to_ascii_lowercase().starts_with("application/sdp"))
@@ -1506,7 +1594,9 @@ impl SipHandler {
             && caller_leg.relay.is_none()
         {
             let from_tag = msg.header("From").and_then(extract_tag);
-            if from_tag.as_deref() == caller_leg.dialog.remote_tag.as_deref() {
+            if from_tag.as_deref() == caller_leg.dialog.remote_tag.as_deref()
+                && (!pinned || caller_leg.remote_addr == peer)
+            {
                 out.extend(
                     self.answer_local_ivr(
                         &msg,
@@ -1516,6 +1606,7 @@ impl SipHandler {
                         &caller_leg,
                         &session,
                         &content_type,
+                        pinned,
                     )
                     .await,
                 );
@@ -1548,7 +1639,11 @@ impl SipHandler {
             });
             let relay = match existing {
                 Some(relay) => relay,
-                None => match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
+                None => match if pinned {
+                    RtpRelay::bind_pinned_streams(self.media_bind_ip, media_count).await
+                } else {
+                    RtpRelay::bind_streams(self.media_bind_ip, media_count).await
+                } {
                     Ok(relay) => {
                         let relay = Arc::new(relay);
                         self.attach_relay_capture(&relay, &call_id);
@@ -1622,8 +1717,10 @@ impl SipHandler {
             ) else {
                 return out;
             };
-            for endpoint in session.media_endpoints().unwrap_or_default() {
-                relay.set_peer_at(endpoint.index, true, endpoint.addr);
+            if !secure {
+                for endpoint in session.media_endpoints().unwrap_or_default() {
+                    relay.set_peer_at(endpoint.index, true, endpoint.addr);
+                }
             }
             let callee_addrs: Vec<SocketAddr> = callee_keys
                 .iter()
@@ -1669,9 +1766,54 @@ impl SipHandler {
                 };
                 relay_addrs.push(relay_addr);
             }
-            let crypto_overrides: Vec<Option<CryptoAttribute>> = (0..media_count)
-                .map(|index| relay.caller_crypto_at(index))
-                .collect();
+            let mut crypto_overrides = Vec::with_capacity(media_count);
+            let mut secure_caller = None;
+            for index in 0..media_count {
+                let caller_rx = relay.caller_crypto_at(index);
+                let override_attr = if secure {
+                    if media_count != 1 || relay.peer_addr_at(index, false).is_some() {
+                        return out;
+                    }
+                    let Some((caller_rx, callee_tx, callee_rx)) = caller_rx
+                        .zip(relay.callee_crypto_at(index))
+                        .zip(session.media[index].crypto.as_ref())
+                        .map(|((caller_rx, callee_tx), callee_rx)| {
+                            (caller_rx, callee_tx, callee_rx)
+                        })
+                    else {
+                        return out;
+                    };
+                    if callee_rx.tag != callee_tx.tag || callee_rx.suite != callee_tx.suite {
+                        return out;
+                    }
+                    let Some(addr) = caller_leg
+                        .dialog
+                        .remote_sdp
+                        .as_deref()
+                        .and_then(|sdp| SdpSession::parse(sdp.as_bytes()))
+                        .and_then(|session| session.audio_addr())
+                    else {
+                        return out;
+                    };
+                    let Ok(caller_tx) = CryptoAttribute::random(caller_rx.tag, caller_rx.suite)
+                    else {
+                        return out;
+                    };
+                    if relay
+                        .set_sdes_directions_at(
+                            index, &caller_rx, &caller_tx, callee_rx, &callee_tx,
+                        )
+                        .is_err()
+                    {
+                        return out;
+                    }
+                    secure_caller = Some(addr);
+                    Some(caller_tx)
+                } else {
+                    caller_rx
+                };
+                crypto_overrides.push(override_attr);
+            }
             let mut plan = caller_leg.codecs.clone();
             for (index, stream) in plan.iter_mut().enumerate() {
                 stream.callee_dtmf = negotiation::answered_dtmf_pt(&session, index);
@@ -1710,6 +1852,9 @@ impl SipHandler {
             ) else {
                 return out;
             };
+            if let Some(addr) = secure_caller {
+                relay.set_peer_at(0, true, addr);
+            }
             for endpoint in session.media_endpoints().unwrap_or_default() {
                 relay.set_peer_at(endpoint.index, false, endpoint.addr);
             }
@@ -1929,9 +2074,14 @@ impl SipHandler {
         caller_leg: &CallLeg,
         session: &SdpSession,
         content_type: &str,
+        pinned: bool,
     ) -> Vec<Outbound> {
         let media_count = session.media.len();
-        let relay = match RtpRelay::bind_streams(self.media_bind_ip, media_count).await {
+        let relay = match if pinned {
+            RtpRelay::bind_pinned_streams(self.media_bind_ip, media_count).await
+        } else {
+            RtpRelay::bind_streams(self.media_bind_ip, media_count).await
+        } {
             Ok(relay) => {
                 let relay = Arc::new(relay);
                 self.attach_relay_capture(&relay, call_id);
@@ -2033,6 +2183,10 @@ impl SipHandler {
             .await;
         }
         self.begin_voicemail_answer(call_id, &relay, audio_payload, &caller_leg.playback_handles);
+        if pinned && self.voicemail_sessions.contains_key(call_id) {
+            self.registry
+                .set_call_state(call_id.to_string(), CallState::Established);
+        }
         let mut resp = dialog_response(msg, 200, "OK", &caller_leg.dialog.local_tag);
         resp.set_header("Contact", &b2bua_contact(self.bind_addr));
         resp.set_header("Server", "Rusterisk/0.1");
@@ -2110,9 +2264,14 @@ impl SipHandler {
         })
     }
 
-    fn license_rejection(&self, msg: &SipMessage, peer: SocketAddr) -> Option<Vec<Outbound>> {
+    fn license_rejection(
+        &self,
+        msg: &SipMessage,
+        peer: SocketAddr,
+        active: usize,
+    ) -> Option<Vec<Outbound>> {
         let license = self.license.as_ref()?;
-        match license.check_new_call(SystemTime::now(), self.active_calls()) {
+        match license.check_new_call(SystemTime::now(), active) {
             Ok(_) => None,
             Err(LicenseBlock::Expired(reason)) => {
                 warn!(%reason, "new call rejected: license is not valid");
@@ -2593,8 +2752,20 @@ impl SipHandler {
         if let Err(challenge) = self.check_endpoint_auth(msg, peer, &auths) {
             return challenge;
         }
-        if let Some(out) = self.license_rejection(msg, peer) {
-            return out;
+        let admission = self.lock_admission();
+        if self.license.is_some() {
+            let active =
+                self.admission_active_calls(admission.as_ref().map(|guard| guard.as_slice()));
+            if let Some(out) = self.license_rejection(msg, peer, active) {
+                return out;
+            }
+        }
+
+        if self.require_account_auth && self.find_caller_key(call_id).is_some() {
+            return self.reject(msg, peer, 482, "Loop Detected");
+        }
+        if self.tenant_mailboxes.contains(&target) {
+            return self.route_voicemail_invite(msg, peer, call_id, &target, &target);
         }
 
         // Check for Replaces header (RFC 3891) - call pickup
@@ -2678,7 +2849,12 @@ impl SipHandler {
         };
 
         let callees = match self.registry.lookup_all(&route_target) {
-            Ok(list) if !list.is_empty() => Some(list),
+            Ok(mut list) if !list.is_empty() => {
+                if self.require_account_auth {
+                    list.truncate(1);
+                }
+                Some(list)
+            }
             Ok(_) | Err(pbx_core::CoreError::EndpointNotFound(_)) => None,
             Err(e) => {
                 if let Some(info) = &queue_info {
