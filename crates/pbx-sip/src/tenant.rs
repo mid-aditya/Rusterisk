@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use pbx_acd::wholesale_routing::RouteCandidate;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 
 use pbx_license::LicenseManager;
 
@@ -11,6 +12,7 @@ use pbx_core::registry::Registry;
 use pbx_core::{ContactBinding, CoreError, Event, Transport};
 use tokio::sync::broadcast;
 
+pub use crate::handler::{CarrierBreakerConfig, CarrierMetrics};
 use crate::{parse_message, DrainController, Outbound, SharedCallAdmission, SipHandler};
 
 /// In-memory SIP state for an already-selected tenant. The transport must select
@@ -63,7 +65,8 @@ impl TenantSip {
         Ok(Self {
             handler: SipHandler::new(registry.clone(), bind_addr, media_bind_ip, advertise_ip)
                 .with_accounts(store)
-                .require_account_auth(),
+                .require_account_auth()
+                .with_carrier_accounting(),
             registry,
         })
     }
@@ -119,6 +122,18 @@ impl TenantSip {
         self.handler.handle(datagram, peer)
     }
 
+    pub fn with_carrier_breaker(mut self, config: CarrierBreakerConfig) -> Result<Self, CoreError> {
+        let config = config
+            .validate()
+            .map_err(|err| CoreError::InvalidConfig(err.into()))?;
+        self.handler = self.handler.with_carrier_breaker(config);
+        Ok(self)
+    }
+
+    pub fn carrier_metrics(&self, carrier: &str) -> Option<CarrierMetrics> {
+        self.handler.carrier_metrics(carrier)
+    }
+
     /// Route bodyless lab calls using only the egress map provided for this tenant.
     pub fn handle_ranked_udp(
         &self,
@@ -149,6 +164,10 @@ impl TenantSip {
             })
             .collect();
         self.handler.handle_wholesale_udp(datagram, peer, hops)
+    }
+
+    pub fn handle_carrier_timeout(&self, timeout: &crate::TimedOut, now: Instant) -> Vec<Outbound> {
+        self.handler.handle_carrier_timeout(timeout, now)
     }
 
     /// Signaling from a tenant-scoped TLS listener. SDP is not accepted on this path.

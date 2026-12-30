@@ -13,7 +13,7 @@ use pbx_license::LicenseManager;
 use pbx_media::sdp::SdpSession;
 use pbx_media::srtp::SrtpCryptoSuite;
 use pbx_sip::message::response_to;
-use pbx_sip::tenant::TenantSip;
+use pbx_sip::tenant::{CarrierBreakerConfig, TenantSip};
 use pbx_sip::{
     cseq_method, parameter, parse_message, uri_user, DrainController, InboundMessage, Method,
     Outbound, SharedCallAdmission, SipMessage, TransactionLayer, TransportHub, UdpTransport,
@@ -58,6 +58,7 @@ type MediaPeers = HashMap<String, MediaPeer>;
 struct RoutingConfig {
     profile: String,
     targets: HashMap<String, SocketAddr>,
+    breaker: Option<CarrierBreakerConfig>,
 }
 
 struct UdpRouting {
@@ -250,6 +251,11 @@ impl TenantListeners {
                 _ => {
                     bail!("SIP lab voicemail requires both voicemail_dir and voicemail_extensions")
                 }
+            }
+            if let Some(breaker) = cfg.routing.as_ref().and_then(|routing| routing.breaker) {
+                handler = handler
+                    .with_carrier_breaker(breaker)
+                    .with_context(|| format!("invalid carrier breaker for tenant '{}'", cfg.id))?;
             }
             let handler = Arc::new(handler);
             let transport = if let Some(tls) = &cfg.tls {
@@ -614,12 +620,38 @@ async fn serve(
     media: MediaPeers,
     routing: Option<UdpRouting>,
 ) {
-    let mut transactions = TransactionLayer::new_with_pinned_peers();
+    serve_udp(
+        socket,
+        handler,
+        media,
+        routing,
+        TransactionLayer::new_with_pinned_peers(),
+    )
+    .await;
+}
+
+async fn serve_udp(
+    socket: UdpTransport,
+    handler: Arc<TenantSip>,
+    media: MediaPeers,
+    routing: Option<UdpRouting>,
+    mut transactions: TransactionLayer,
+) {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let outbound = tokio::select! {
-            _ = tick.tick() => transactions.tick(Instant::now()).outbound,
+            _ = tick.tick() => {
+                let now = Instant::now();
+                let mut expired = transactions.tick(now);
+                if routing.is_some() {
+                    for timeout in &expired.timed_out {
+                        let handled = handler.handle_carrier_timeout(timeout, now);
+                        expired.outbound.extend(transactions.send(handled, now));
+                    }
+                }
+                expired.outbound
+            },
             packet = socket.recv() => {
                 let (data, peer) = match packet {
                     Ok(packet) => packet,
@@ -744,6 +776,15 @@ mod tests {
             password: &str,
         ) -> SipMessage {
             let challenge = exchange(client, addr, request.clone()).await;
+            if request.method() == Some(&Method::Invite) {
+                let mut ack = SipMessage::new_request(Method::Ack, request.request_uri().unwrap());
+                for name in ["Via", "From", "Call-ID"] {
+                    ack.set_header(name, request.header(name).unwrap());
+                }
+                ack.set_header("To", challenge.header("To").unwrap());
+                ack.set_header("CSeq", "1 ACK");
+                client.send_to(&ack.into_bytes(), addr).await.unwrap();
+            }
             exchange(
                 client,
                 addr,
@@ -1337,10 +1378,20 @@ mod tests {
                 Auth::new("1002", "1002", "test-only-password").with_scheme(AuthScheme::Sha256),
             )],
         )
+        .unwrap()
+        .with_carrier_breaker(CarrierBreakerConfig {
+            sample_window: 2,
+            min_samples: 1,
+            cooldown_secs: 60,
+            max_failure_percent: Some(0),
+            min_asr_percent: None,
+            min_acd_secs: None,
+        })
         .unwrap();
+        let handler = Arc::new(handler);
         let task = tokio::spawn(serve(
             socket,
-            Arc::new(handler),
+            handler.clone(),
             MediaPeers::new(),
             Some(routing),
         ));
@@ -1352,7 +1403,7 @@ mod tests {
         invite.set_header("CSeq", "1 INVITE");
         invite.set_header("X-Rusterisk-Route-Carrier", "untrusted");
         assert_eq!(
-            authenticate(&caller, bind, invite, "1002", "test-only-password")
+            authenticate(&caller, bind, invite.clone(), "1002", "test-only-password")
                 .await
                 .status_code(),
             Some(100)
@@ -1365,7 +1416,10 @@ mod tests {
         assert_eq!(first.header("X-Rusterisk-Route-Carrier"), Some("cheap"));
         let mut busy = response_to(&first, 503, "Service Unavailable");
         busy.set_header("To", "<sip:1234@localhost>;tag=cheap");
-        cheap.send_to(&busy.into_bytes(), bind).await.unwrap();
+        let busy = busy.into_bytes();
+        cheap.send_to(&busy, bind).await.unwrap();
+        assert_eq!(receive(&cheap, bind).await.method(), Some(&Method::Ack));
+        cheap.send_to(&busy, bind).await.unwrap();
         assert_eq!(receive(&cheap, bind).await.method(), Some(&Method::Ack));
         let second = receive(&alternate, bind).await;
         assert_eq!(
@@ -1384,7 +1438,182 @@ mod tests {
         let mut answer = response_to(&second, 200, "OK");
         answer.set_header("To", "<sip:1234@localhost>;tag=alternate");
         alternate.send_to(&answer.into_bytes(), bind).await.unwrap();
+        let answered = receive(&caller, bind).await;
+        assert_eq!(answered.status_code(), Some(200));
+        let failed = handler.carrier_metrics("cheap").unwrap();
+        assert_eq!(
+            (failed.attempts, failed.completed, failed.carrier_failures),
+            (1, 1, 1)
+        );
+        assert_eq!(failed.asr(), Some(0.0));
+        let successful = handler.carrier_metrics("alternate").unwrap();
+        assert_eq!((successful.attempts, successful.answered), (1, 1));
+        assert_eq!(successful.asr(), Some(1.0));
+        assert_eq!(successful.average_call_duration_secs(), None);
+        assert!(handler.carrier_metrics("other").is_none());
+
+        for (method, cseq) in [(Method::Ack, "2 ACK"), (Method::Bye, "3 BYE")] {
+            let mut request = SipMessage::new_request(method.clone(), "sip:1234@localhost");
+            request.set_header("Via", &via(&caller));
+            for header in ["From", "To", "Call-ID"] {
+                request.set_header(header, answered.header(header).unwrap());
+            }
+            request.set_header("CSeq", cseq);
+            caller.send_to(&request.into_bytes(), bind).await.unwrap();
+            assert_eq!(receive(&alternate, bind).await.method(), Some(&method));
+        }
         assert_eq!(receive(&caller, bind).await.status_code(), Some(200));
+        assert_eq!(
+            handler.carrier_metrics("alternate").unwrap().ended_answered,
+            1
+        );
+
+        invite.set_header("Via", &via(&caller));
+        invite.set_header("Call-ID", "skip-open-carrier");
+        let trying =
+            authenticate(&caller, bind, invite.clone(), "1002", "test-only-password").await;
+        assert_eq!(trying.status_code(), Some(100));
+        let forwarded = receive(&alternate, bind).await;
+        assert_eq!(forwarded.header("Call-ID"), Some("skip-open-carrier"));
+        let mut failure = response_to(&forwarded, 503, "Service Unavailable");
+        failure.set_header("To", "<sip:1234@localhost>;tag=unavailable");
+        alternate
+            .send_to(&failure.into_bytes(), bind)
+            .await
+            .unwrap();
+        assert_eq!(receive(&alternate, bind).await.method(), Some(&Method::Ack));
+        assert_eq!(receive(&caller, bind).await.status_code(), Some(503));
+
+        invite.set_header("Via", &via(&caller));
+        invite.set_header("Call-ID", "all-carriers-open");
+        let rejected = authenticate(&caller, bind, invite, "1002", "test-only-password").await;
+        assert_eq!(rejected.status_code(), Some(503));
+        assert_eq!(handler.carrier_metrics("cheap").unwrap().attempts, 1);
+        assert_eq!(handler.carrier_metrics("alternate").unwrap().attempts, 2);
+        task.abort();
+        let _ = task.await;
+
+        let (caller, cheap, alternate) = (udp().await, udp().await, udp().await);
+        let socket = UdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let bind = socket.local_addr().unwrap();
+        let routing = UdpRouting {
+            profile: RoutingProfile::new(
+                "USD",
+                vec![route("cheap", 2, "55"), route("alternate", 3, "66")],
+            )
+            .unwrap(),
+            targets: HashMap::from([
+                ("cheap".into(), cheap.local_addr().unwrap()),
+                ("alternate".into(), alternate.local_addr().unwrap()),
+            ]),
+        };
+        let handler = Arc::new(
+            TenantSip::new(
+                bind,
+                bind.ip(),
+                bind.ip(),
+                [(
+                    "1002".into(),
+                    Auth::new("1002", "1002", "test-only-password").with_scheme(AuthScheme::Sha256),
+                )],
+            )
+            .unwrap(),
+        );
+        let transactions =
+            TransactionLayer::with_config_and_pinned_peers(pbx_sip::TransactionConfig {
+                t1: Duration::from_millis(20),
+                ..Default::default()
+            });
+        let task = tokio::spawn(serve_udp(
+            socket,
+            handler.clone(),
+            MediaPeers::new(),
+            Some(routing),
+            transactions,
+        ));
+        let mut invite = SipMessage::new_request(Method::Invite, "sip:1234@localhost");
+        invite.set_header("From", "<sip:1002@localhost>;tag=timer");
+        invite.set_header("To", "<sip:1234@localhost>");
+        invite.set_header("CSeq", "1 INVITE");
+        for call_id in ["timer-failover", "timer-exhausted"] {
+            invite.set_header("Via", &via(&caller));
+            invite.set_header("Call-ID", call_id);
+            let trying =
+                authenticate(&caller, bind, invite.clone(), "1002", "test-only-password").await;
+            assert_eq!(trying.status_code(), Some(100));
+            let first = receive(&cheap, bind).await;
+            let mut ringing = response_to(&first, 180, "Ringing");
+            ringing.set_header("To", "<sip:1234@localhost>;tag=first");
+            cheap.send_to(&ringing.into_bytes(), bind).await.unwrap();
+            assert_eq!(receive(&caller, bind).await.status_code(), Some(180));
+            let second = receive(&alternate, bind).await;
+            assert_eq!(second.header("Call-ID"), Some(call_id));
+            assert_eq!(
+                second.request_uri().and_then(uri_user).as_deref(),
+                Some("66234")
+            );
+            if call_id == "timer-failover" {
+                let mut ringing = response_to(&second, 180, "Ringing");
+                ringing.set_header("To", "<sip:1234@localhost>;tag=second");
+                alternate
+                    .send_to(&ringing.into_bytes(), bind)
+                    .await
+                    .unwrap();
+                assert_eq!(receive(&caller, bind).await.status_code(), Some(180));
+                let mut late = response_to(&first, 200, "OK");
+                late.set_header("To", "<sip:1234@localhost>;tag=first");
+                cheap.send_to(&late.into_bytes(), bind).await.unwrap();
+                assert!(tokio::time::timeout(
+                    Duration::from_millis(100),
+                    caller.recv(&mut [0; 2048])
+                )
+                .await
+                .is_err());
+                let mut answer = response_to(&second, 200, "OK");
+                answer.set_header("To", "<sip:1234@localhost>;tag=second");
+                answer.set_header("X-Rusterisk-Route-Carrier", "alternate");
+                alternate.send_to(&answer.into_bytes(), bind).await.unwrap();
+                let forwarded = receive(&caller, bind).await;
+                assert_eq!(forwarded.status_code(), Some(200));
+                assert_eq!(
+                    forwarded.header("X-Rusterisk-Route-Carrier"),
+                    Some("alternate")
+                );
+            } else {
+                let mut buffer = [0; 2048];
+                let (len, peer) =
+                    tokio::time::timeout(Duration::from_secs(2), caller.recv_from(&mut buffer))
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "missing 504; active={}, alternate={:?}",
+                                handler.active_calls(),
+                                handler.carrier_metrics("alternate")
+                            )
+                        })
+                        .unwrap();
+                assert_eq!(peer, bind);
+                assert_eq!(
+                    parse_message(&buffer[..len]).unwrap().status_code(),
+                    Some(504)
+                );
+                assert_eq!(handler.active_calls(), 1);
+            }
+        }
+        assert_eq!(
+            handler.carrier_metrics("cheap").unwrap().carrier_failures,
+            2
+        );
+        let alternate_metrics = handler.carrier_metrics("alternate").unwrap();
+        assert_eq!(
+            (
+                alternate_metrics.answered,
+                alternate_metrics.carrier_failures
+            ),
+            (1, 1)
+        );
         task.abort();
         let _ = task.await;
     }

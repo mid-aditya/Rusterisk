@@ -75,6 +75,13 @@
 
 ---
 
+## Wholesale: R-1004
+
+- [x] Record per-tenant carrier attempt outcomes and answered durations; verify ASR/ACD accounting, retry attribution, and isolation.
+- [x] Add the breaker policy and apply it to initial and retry selection; verify cooldown, a single recovery probe, and exhaustion without global fallback.
+- [x] Connect outbound INVITE timeouts to failover; verify late responses and call-admission release.
+- [x] Run targeted tests and the binary loopback smoke test; document the lab configuration and limitations.
+
 ## Roadmap 3: Advanced Features & Operations
 
 ### Phase 3.1: Voicemail (`pbx-voicemail` — new crate)

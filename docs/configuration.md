@@ -360,7 +360,23 @@ profile = "wholesale"
 targets = { carrier-a = "127.0.0.1:15610", carrier-b = "127.0.0.1:15620" }
 ```
 
-Map every carrier in the profile to exactly one distinct loopback IP and explicit UDP port of the same address family as the tenant listener. Targets must not overlap the default SIP listener, another lab listener, or another configured lab peer. The server takes a snapshot of the saved profile and rate decks at startup; restart to pick up edits. Registered local destinations take precedence. For an unmatched bodyless INVITE, the lab tries the cheapest active rate first and applies that carrier's number rewrite and allowed header edits. An explicit SIP `5xx` from the active carrier can advance to the next carrier. There is no global trunk fallback, no timeout-based failover, and no support for SDP/media, TLS carrier routing, or external trunks on this path.
+Map every carrier in the profile to exactly one distinct loopback IP and explicit UDP port of the same address family as the tenant listener. Targets must not overlap the default SIP listener, another lab listener, or another configured lab peer. The server takes a snapshot of the saved profile and rate decks at startup; restart to pick up edits. Registered local destinations take precedence. For an unmatched bodyless INVITE, the lab tries the cheapest active rate first and applies that carrier's number rewrite and allowed header edits. An explicit SIP `5xx` or an outbound INVITE that reaches its 32-second deadline without a final response can advance to the next carrier. If the last eligible attempt times out, the lab returns `504`. Late responses to an expired attempt are dropped, not forwarded to the caller. The lab does not tear down a late answered leg on the carrier side. There is no global trunk fallback or support for SDP/media, TLS carrier routing, or external trunks on this path.
+
+To enable the optional circuit breaker, add a table under the same routing configuration:
+
+```toml
+[sip_lab_tenant.routing.breaker]
+sample_window = 20
+min_samples = 10
+cooldown_secs = 30
+max_failure_percent = 30
+# min_asr_percent = 50
+# min_acd_secs = 10
+```
+
+Set at least one threshold. `sample_window` is the maximum number of recent observations per carrier per metric (1–1024); `min_samples` must be between 1 and that limit. The breaker opens when the percentage of attempts ending in `5xx` or a local INVITE timeout exceeds `max_failure_percent` (0–99), when ASR falls below `min_asr_percent` (1–100), or when average duration of ended answered calls falls below `min_acd_secs` (1–86400). ASR uses answered attempts over attempts completed by a final response (including busy) or a local timeout. Unfinished or cancelled attempts do not enter that denominator. Start with `max_failure_percent` alone if call mix makes ASR or duration unreliable as health signals.
+
+The lab skips open carriers on the first attempt and on retry. After `cooldown_secs` (1–3600), the next eligible call can probe the carrier. A final response other than `5xx` closes the breaker. A `5xx`, INVITE timeout, or cancellation during a probe restarts the cooldown. If all matching carriers are blocked, the lab returns `503`. Breaker state is local to the tenant listener and resets on restart.
 
 To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, and carrier routing from the profile and rate decks saved before startup.
 

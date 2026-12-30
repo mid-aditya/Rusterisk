@@ -151,6 +151,16 @@ Build a pure-IP, Rust-native IP-PBX with full feature parity to Asterisk 20+ (SI
 
 ---
 
+## Wholesale: R-1004 Carrier health and failover
+
+Scope: extend R-1003's bodyless UDP loopback routing. Keep health in-process and isolated per tenant and carrier. Do not add a global trunk fallback, external trunks, or a media path.
+
+1. **Measure actual attempts.** Count each sent carrier INVITE once, record one terminal outcome, and measure answered duration from `2xx` to dialog end. Compute ASR from answered attempts over eligible completed attempts and ACD from completed answered calls. Document which outcomes enter the denominator. Keep caller cancellation separate from carrier failures. Verify duplicate finals, failed attempts before a successful retry, and overlapping carrier IDs across tenants.
+2. **Gate candidates by health.** Use bounded samples and a minimum sample count before applying configurable health thresholds and cooldown. Preserve LCR order among eligible candidates, skip open carriers both on first selection and during retry, and allow one half-open probe after cooldown. A healthy probe closes the breaker; a carrier failure reopens it. If no candidate is eligible, fail the call without taking a global route. Verify state transitions with a fake clock and exercise skip/recovery over UDP.
+3. **Handle no response.** The lab timer currently sends retransmissions but discards timeout events. Distinguish outbound INVITE expiry from inbound ACK expiry, then correlate branch and peer to the current carrier attempt before retrying. Retire the old attempt so a late final cannot answer the replacement leg. Verify timeout to next carrier, exhaustion and call-admission release, late responses, explicit `5xx`, and caller cancellation.
+
+Checkpoints: targeted policy and SIP tests after each slice; finish with the binary smoke test using loopback carrier sockets. Treat thresholds as lab policy, not production defaults. ASR and ACD are affected by traffic mix; busy, no-answer and short answered calls are not individually evidence of a carrier outage.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |

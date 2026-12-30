@@ -243,6 +243,7 @@ platform_subjects = ["operator"]
                 if tenant == "lab-a":
                     targets = ", ".join(f'{key} = "127.0.0.1:{sock.getsockname()[1]}"' for key, sock in carriers.items())
                     config += f'[sip_lab_tenant.routing]\nprofile = "wholesale"\ntargets = {{ {targets} }}\n'
+                    config += '[sip_lab_tenant.routing.breaker]\nsample_window = 2\nmin_samples = 2\ncooldown_secs = 30\nmax_failure_percent = 30\n'
                 for ext in ("1001", source):
                     name = f"SMOKE_{tenant.replace('-', '_').upper()}_{ext}"
                     secret = secrets.token_hex(24)

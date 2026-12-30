@@ -45,10 +45,16 @@ use crate::message::{
 use crate::negotiation::{self, StreamPlan};
 use crate::router::{RouteWebhookRequest, RouteWebhookResponse, WebhookRouter};
 use crate::security::{RequestDecision, SecurityEvent, SecurityPolicy};
+use crate::transaction::TimedOut;
 use crate::trunk::{TrunkLimitError, TrunkLimits};
 
+mod carrier_breaker;
+mod carrier_metrics;
 mod control;
 mod voicemail;
+pub use carrier_breaker::CarrierBreakerConfig;
+use carrier_metrics::CarrierAccounting;
+pub use carrier_metrics::CarrierMetrics;
 pub use control::{CallControlError, OriginateOutcome};
 
 const NONCE_LIFETIME: Duration = Duration::from_secs(300);
@@ -636,6 +642,7 @@ pub struct SipHandler {
     nonces: DashMap<String, NonceEntry>,
     trunk_limits: TrunkLimits,
     trunk_routes: DashMap<String, PendingTrunkRoute>,
+    carrier_accounting: Option<Mutex<CarrierAccounting>>,
     bind_addr: SocketAddr,
     media_bind_ip: IpAddr,
     advertise_ip: IpAddr,
@@ -694,6 +701,7 @@ impl SipHandler {
             nonces: DashMap::new(),
             trunk_limits: TrunkLimits::new(),
             trunk_routes: DashMap::new(),
+            carrier_accounting: None,
             bind_addr,
             media_bind_ip,
             advertise_ip,
@@ -1204,6 +1212,85 @@ impl SipHandler {
         fwd
     }
 
+    pub(crate) fn with_carrier_accounting(mut self) -> Self {
+        self.carrier_accounting = Some(Mutex::default());
+        self
+    }
+
+    pub(crate) fn with_carrier_breaker(mut self, config: CarrierBreakerConfig) -> Self {
+        self.carrier_accounting = Some(Mutex::new(CarrierAccounting::with_breaker(config)));
+        self
+    }
+
+    fn next_wholesale_hop(&self, hops: &mut VecDeque<WholesaleHop>) -> Option<WholesaleHop> {
+        let accounting = self.carrier_accounting();
+        let now = Instant::now();
+        while let Some(hop) = hops.pop_front() {
+            if accounting
+                .as_ref()
+                .is_none_or(|state| state.allows(&hop.carrier, now))
+            {
+                return Some(hop);
+            }
+        }
+        None
+    }
+
+    fn carrier_accounting(&self) -> Option<MutexGuard<'_, CarrierAccounting>> {
+        self.carrier_accounting
+            .as_ref()
+            .map(|state| state.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+
+    pub(crate) fn carrier_metrics(&self, carrier: &str) -> Option<CarrierMetrics> {
+        self.carrier_accounting()?.snapshot(carrier)
+    }
+
+    pub(crate) fn handle_carrier_timeout(&self, timeout: &TimedOut, now: Instant) -> Vec<Outbound> {
+        let Some(expired) = &timeout.pending_invite else {
+            return Vec::new();
+        };
+        let key = dialog_key(&expired.call_id, &expired.from_tag);
+        let Some(leg) = self.dialogs.get(&key).map(|leg| leg.clone()) else {
+            return Vec::new();
+        };
+        let Some(invite) = leg.invite_request.as_ref() else {
+            return Vec::new();
+        };
+        if leg.remote_addr != timeout.peer
+            || invite
+                .header("Via")
+                .and_then(|via| parameter(via, "branch"))
+                .as_deref()
+                != Some(timeout.branch.as_str())
+        {
+            return Vec::new();
+        }
+        let caller_key = &leg.peer_key;
+        let Some(caller) = self.dialogs.get(caller_key).map(|leg| leg.clone()) else {
+            return Vec::new();
+        };
+        if caller.peer_key != key
+            || !self
+                .carrier_accounting()
+                .is_some_and(|mut accounting| accounting.timeout(&key, now))
+        {
+            return Vec::new();
+        }
+        if let Some(outbound) = self.try_trunk_failover(&expired.call_id, &key, caller_key) {
+            return outbound;
+        }
+
+        let response = response_to(invite, 504, "Server Time-out");
+        let outbound = self.forward_response_to_peer(&response, &caller);
+        self.registry
+            .set_call_state(expired.call_id.clone(), CallState::Terminated);
+        self.remove_dialog(&key);
+        self.remove_dialog(caller_key);
+        self.trunk_limits.release_call(&expired.call_id);
+        vec![outbound]
+    }
+
     fn try_trunk_failover(
         &self,
         call_id: &str,
@@ -1212,7 +1299,7 @@ impl SipHandler {
     ) -> Option<Vec<Outbound>> {
         let (target, trunk, original_invite, hop) = {
             let mut pending = self.trunk_routes.get_mut(call_id)?;
-            let hop = pending.wholesale.pop_front();
+            let hop = self.next_wholesale_hop(&mut pending.wholesale);
             if pending.targets.is_empty() && hop.is_none() {
                 drop(pending);
                 self.trunk_routes.remove(call_id);
@@ -1304,6 +1391,9 @@ impl SipHandler {
                 playback_handles: empty_playback_handles(),
             },
         );
+        if let (Some(hop), Some(mut accounting)) = (&hop, self.carrier_accounting()) {
+            accounting.start(&new_key, &hop.carrier, Instant::now());
+        }
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
             caller_leg.peer_key = new_key;
         }
@@ -2462,6 +2552,9 @@ impl SipHandler {
     fn remove_dialog(&self, key: &str) -> Option<(String, CallLeg)> {
         let removed = self.dialogs.remove(key);
         if let Some((_, leg)) = &removed {
+            if let Some(mut accounting) = self.carrier_accounting() {
+                accounting.end(key, Instant::now());
+            }
             self.registry.send_event(Event::DialogRemoved {
                 call_id: leg.dialog.call_id.clone(),
                 local_tag: leg.dialog.local_tag.clone(),
@@ -2926,11 +3019,12 @@ impl SipHandler {
             }
         };
         let inbound_trunk = self.inbound_trunk(peer, transport);
+        let have_ranked_routes = wholesale.as_ref().is_some_and(|hops| !hops.is_empty());
         let mut hop = None;
         let outbound_trunk = if callees.is_none() && queue_info.is_none() {
             match wholesale.as_mut() {
                 Some(hops) => {
-                    hop = hops.pop_front();
+                    hop = self.next_wholesale_hop(hops);
                     hop.as_ref().map(WholesaleHop::trunk)
                 }
                 None => self.outbound_trunk(&route_target),
@@ -2942,6 +3036,9 @@ impl SipHandler {
             if let Some(info) = &queue_info {
                 self.release_queue_call(info, true);
                 debug!(target = %route_target, "queue agent not registered");
+                return self.reject(msg, peer, 503, "Service Unavailable");
+            }
+            if have_ranked_routes {
                 return self.reject(msg, peer, 503, "Service Unavailable");
             }
             debug!(target = %route_target, "callee not registered and no trunk route");
@@ -3101,6 +3198,9 @@ impl SipHandler {
                     playback_handles: empty_playback_handles(),
                 },
             );
+            if let (Some(hop), Some(mut accounting)) = (&hop, self.carrier_accounting()) {
+                accounting.start(&callee_key, &hop.carrier, Instant::now());
+            }
             let wholesale = wholesale.unwrap_or_default();
             if trunk.targets.len() > 1 || !wholesale.is_empty() {
                 let mut original_invite = msg.clone();
@@ -3610,6 +3710,12 @@ impl SipHandler {
         let Some(peer_leg) = self.dialogs.get(&peer_key).map(|leg| leg.clone()) else {
             return Vec::new();
         };
+
+        if status_code >= 200 && cseq_method == Some("INVITE") {
+            if let Some(mut accounting) = self.carrier_accounting() {
+                accounting.final_response(&source_key, status_code, Instant::now());
+            }
+        }
 
         if status_code >= 300 {
             let ranked = self

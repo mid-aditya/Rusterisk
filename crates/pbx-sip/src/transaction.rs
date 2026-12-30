@@ -65,6 +65,21 @@ pub struct TimedOut {
     pub branch: String,
     pub method: String,
     pub peer: SocketAddr,
+    pub(crate) pending_invite: Option<ExpiredInvite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpiredInvite {
+    pub(crate) call_id: String,
+    pub(crate) from_tag: String,
+}
+
+fn expired_invite(request: &[u8]) -> Option<ExpiredInvite> {
+    let invite = parse_message(request).ok()?;
+    Some(ExpiredInvite {
+        call_id: invite.header("Call-ID")?.to_owned(),
+        from_tag: parameter(invite.header("From")?, "tag")?,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -268,9 +283,13 @@ impl TransactionLayer {
     /// Scope cached responses, acknowledgements and client transactions to the
     /// actual UDP peer. Use only on listeners that require a stable source tuple.
     pub fn new_with_pinned_peers() -> Self {
+        Self::with_config_and_pinned_peers(TransactionConfig::default())
+    }
+
+    pub fn with_config_and_pinned_peers(config: TransactionConfig) -> Self {
         Self {
             pin_peer: true,
-            ..Self::new()
+            ..Self::with_config(config)
         }
     }
 
@@ -489,6 +508,7 @@ impl TransactionLayer {
                                 branch: key.branch.clone(),
                                 method: key.method.clone(),
                                 peer: tx.peer,
+                                pending_invite: None,
                             });
                         }
                         remove = true;
@@ -527,6 +547,11 @@ impl TransactionLayer {
                             branch: key.branch.clone(),
                             method: key.method.clone(),
                             peer: tx.peer,
+                            pending_invite: if tx.inviting && tx.final_status.is_none() {
+                                expired_invite(&tx.request)
+                            } else {
+                                None
+                            },
                         });
                         remove = true;
                     }
@@ -706,6 +731,10 @@ mod tests {
         let result = layer.tick(t0 + Duration::from_secs(32));
         assert_eq!(result.timed_out.len(), 1);
         assert_eq!(result.timed_out[0].method, "INVITE");
+        assert_eq!(
+            result.timed_out[0].pending_invite.as_ref().unwrap().call_id,
+            "c2"
+        );
         assert_eq!(layer.transaction_count(), 0);
     }
 
@@ -848,6 +877,7 @@ mod tests {
         assert_eq!(duplicate.outbound.len(), 1);
         let expired = layer.tick(t0 + Duration::from_secs(32));
         assert_eq!(expired.timed_out.len(), 1);
+        assert!(expired.timed_out[0].pending_invite.is_none());
         assert_eq!(layer.transaction_count(), 0);
     }
 
