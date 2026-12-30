@@ -267,6 +267,8 @@ Use a disposable PBX instance and a test extension. Do not change production DHC
 
 Rusterisk serves profiles; it does not run a DHCP discovery service. A profile download or a simulated SIP registration alone does not prove that a physical phone discovered and applied the profile at boot.
 
+The [Yealink lab kit](labs/yealink/README.md) includes PBX and HTTPS proxy templates and a record sheet for a physical boot test.
+
 ## Voicemail Pro (MWI, transcription, email)
 
 Enable `[voicemail] enabled = true` and declare owner mailboxes in

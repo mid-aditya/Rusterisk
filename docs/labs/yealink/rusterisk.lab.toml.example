@@ -1,0 +1,40 @@
+# Isolated lab only. Replace the TEST-NET IP, example MAC and password before use.
+[sip]
+bind = "192.0.2.10:5060"
+
+[media]
+bind = "192.0.2.10"
+advertise_ip = "192.0.2.10"
+
+[logging]
+level = "debug"
+
+[ws]
+enabled = true
+bind_addr = "127.0.0.1:8081"
+
+[provisioning]
+sip_host = "192.0.2.10"
+sip_port = 5060
+transport = "udp"
+
+[[provisioning.device]]
+mac = "02:00:00:00:10:01"
+vendor = "yealink"
+endpoint = "lab-yealink"
+token_env = "RUSTERISK_PROVISION_LAB_YEALINK"
+label = "Yealink lab"
+
+[[auth]]
+id = "lab-yealink-auth"
+username = "7101"
+password = "REPLACE_WITH_RANDOM_LAB_SIP_PASSWORD"
+
+[[endpoint]]
+id = "lab-yealink"
+aors = ["7101"]
+auths = ["lab-yealink-auth"]
+
+[[aor]]
+id = "7101"
+endpoint = "lab-yealink"

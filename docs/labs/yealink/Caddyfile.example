@@ -1,0 +1,29 @@
+{
+	auto_https disable_redirects
+}
+
+https://prov.pbx.test:8443 {
+	# Replace with the IPv4 address on the isolated lab network.
+	bind 192.0.2.10
+	tls internal
+
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+
+	handle /provision/* {
+		header Cache-Control "no-store"
+		reverse_proxy 127.0.0.1:8081
+	}
+
+	handle {
+		respond 404
+	}
+}
