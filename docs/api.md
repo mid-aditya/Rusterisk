@@ -53,6 +53,8 @@ Missing/invalid credentials return `401`; insufficient permission returns
 | GET | `/api/v1/agents` | `agents:read` | Placeholder list |
 | GET | `/api/v1/cdrs`, `/api/v1/cel` | `cdrs:read` | Placeholder lists |
 | GET | `/api/v1/tenants/:id/cdrs` | `cdrs:read` plus tenant membership or platform access | Latest 100 closed lab calls; `interrupted` identifies a call closed during restart recovery |
+| GET | `/api/v1/tenants/:id/billing/balance` | `billing:read` plus tenant membership or platform access | Prepaid balance and postpaid credit exposure |
+| GET | `/api/v1/tenants/:id/billing/cdrs` | `billing:read` and `cdrs:read` plus tenant membership or platform access | Closed billed CDRs with retail charges and cursor pagination |
 | GET | `/api/v1/tenants/:id/voicemail/:mailbox/messages` | `voicemail:read` plus tenant membership or platform access | Latest 100 non-deleted messages in the tenant mailbox |
 | GET | `/api/v1/tenants/:id/voicemail/:mailbox/messages/:message/recording` | `voicemail:read` plus tenant membership or platform access | Tenant recording as `audio/wav`; returns `404` for deleted messages |
 | GET | `/api/v1/transcripts` | `transcripts:read` | Stored live+offline transcripts; query `call_id` (call ref or UUID), `final_only=true`, `limit` (1-500) |
@@ -102,6 +104,16 @@ Provisioning routes:
 |---|---|---|---|
 | GET | `/provision/:filename` | Device HTTP Basic credentials | One generated profile, with `Cache-Control: no-store` |
 | GET | `/api/v1/provisioning/devices` | Console `config:read` | Array of `mac`, `vendor`, `endpoint`, and `filename`, with no credentials |
+
+## Tenant billing reads
+
+These reads require a console session with `billing:read`. The built-in `admin` role has it through `*`; tenant membership alone does not grant it. A tenant member sees only their own tenant. Platform users also need the required permissions. Missing or inaccessible tenants return `404` once the permission check passes.
+
+- `GET /api/v1/tenants/:id/billing/balance` returns `{ "prepaid": ..., "postpaid": ... }`. An unconfigured account is `null`. Prepaid returns `currency`, `balance_micros`, `reserved_micros`, and `available_micros`. Postpaid returns `currency`, `minor_digits`, `tax_basis_points`, `limit_minor`, `reserved_minor`, `unbilled_micros`, `unbilled_minor`, `unpaid_minor`, `exposure_minor`, and `available_minor`.
+- `GET /api/v1/tenants/:id/billing/cdrs?from_ms=1780000000000&until_ms=1780086400000&limit=50` requires `cdrs:read` as well. The end-time range is start-inclusive and end-exclusive. `limit` is 1–100 (default 100). Results are newest first. To fetch another page, add both `before_ended_ms` and `before_id` from `next_cursor` and retain the original range. `next_cursor` is `null` on the last page. Invalid ranges, limits, or cursor combinations are rejected.
+- `retail_micros` is the settled charge before invoice tax, or `null` if there is no settled charge yet. `duration` contains `seconds`, `nanos`, and `from_checkpoint` when a billed duration was recorded. The endpoint does not expose carrier costs or margin. Money amounts are decimal strings to preserve exact integers in JSON clients; time and pagination fields are numbers.
+
+These endpoints are read-only. Carrier rate lookup and quote previews keep the existing endpoints below.
 
 ## Tenant rate decks
 

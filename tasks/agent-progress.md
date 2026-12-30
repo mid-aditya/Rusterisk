@@ -541,9 +541,12 @@ Gerbang Epic 8: hasil load test bisa direproduksi pihak lain.
   - Tes MSVC `pbx-api --lib wholesale_cost_basis`, `pbx-sip --lib carrier_metrics`, dan smoke test binary lulus. Smoke test mencocokkan prepaid setelah failover ke `carrier-b` dengan tarifnya, dan pemakaian postpaid ke `carrier-a`.
   - Durasi disimpan saat finalisasi billing atau recovery dan dibedakan dari selisih timestamp CDR. Laporan internal mencocokkan CDR tenant, tagihan retail neto, dan tarif carrier terpilih; total dikelompokkan per mata uang. Baris belum settled, tanpa fakta biaya/durasi, atau beda mata uang tidak masuk total. Permintaan yang melewati limit baris ditolak agar hasil parsial tidak dianggap total.
   - Sembilan tes tenant API dan smoke test MSVC lulus. Tes memastikan pajak invoice tidak ikut revenue, checkpoint bisa dibedakan dari durasi final, UUID sama pada tenant lain tidak membocorkan data, serta tarif dan durasi failover/settlement cocok dengan CDR. Belum ada endpoint HTTP untuk laporan.
-- [ ] **R-1009** API wholesale saldo/CDR/rate
+- [x] **R-1009** API wholesale saldo/CDR/rate (read-only, lab)
+  - Endpoint `/api/v1/tenants/:id/billing/balance` dan `/api/v1/tenants/:id/billing/cdrs` memakai `billing:read` (CDR juga `cdrs:read`) dan pemeriksaan tenant di snapshot yang sama. Nominal dikirim sebagai string desimal; CDR bertagihan memakai cursor dan tidak membuka biaya carrier atau margin. API rate deck dan preview yang sudah ada dipakai ulang.
+  - Tiga tes HTTP `tenant_rbac` lulus, termasuk penolakan token tanpa izin, API key dan tenant lain, pencabutan akses pada token yang sama, timestamp CDR yang sama di batas halaman, dan preservasi nominal besar.
 
-Gerbang L3: dua tenant dua carrier, LCR benar, prepaid berhenti tepat saat saldo habis, invoice cocok CDR sampai sen terakhir.
+- [x] **Gerbang Wholesale L3 (lab UDP loopback)**: dua tenant, dua carrier simulasi, rute termurah dipilih dan `503` memicu failover. Saat kredit prepaid habis, kedua leg ditutup dan panggilan baru ditolak.
+  - Validasi Windows MSVC: `cargo +stable-x86_64-pc-windows-msvc test --offline -p pbx-server --test wholesale_lab -- --ignored --nocapture` lulus (1 tes). Item, subtotal, pajak, dan total invoice postpaid cocok dengan CDR dari binary yang dibangun Cargo hingga satu sen USD, termasuk panggilan yang dipulihkan dari checkpoint. Penerbitan ulang idempoten dan tidak melepas eksposur kredit. Trunk produksi, pembayaran, dan perangkat fisik tidak diuji.
 
 ## Epic 11 — Contact Center (L4)
 

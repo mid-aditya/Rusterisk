@@ -136,7 +136,7 @@ pub(super) async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     calls::migrate(db).await
 }
 
-async fn account<'e>(
+pub(super) async fn account<'e>(
     db: impl sqlx::SqliteExecutor<'e>,
     tenant: &str,
 ) -> Result<Option<PostpaidCredit>, PostpaidError> {

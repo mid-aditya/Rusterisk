@@ -111,6 +111,11 @@
 - [x] Reconcile retail charge, measured duration, and wholesale cost by tenant and CDR UUID; retain recovery and missing-data states.
 - [x] Verify margin totals and reconciliation across multiple carriers and tenants; document the lab scope.
 
+## Wholesale: R-1009
+
+- [x] Expose read-only tenant balance and billed CDRs with explicit billing permission, membership checks, integer-safe money fields, and bounded cursor pagination.
+- [x] Reuse the existing tenant rate deck and routing preview APIs; verify authorization, revocation, tenant isolation, and pagination over HTTP.
+
 ## Roadmap 3: Advanced Features & Operations
 
 ### Phase 3.1: Voicemail (`pbx-voicemail` — new crate)

@@ -180,7 +180,7 @@ def wait_for_journal(path):
     raise AssertionError("registrations and active calls did not reach the journal")
 
 
-def smoke(binary):
+def smoke(binary, snapshot=None):
     with contextlib.ExitStack() as stack:
         reserved = [stack.enter_context(socket.socket(type=kind)) for kind in (socket.SOCK_STREAM, *[socket.SOCK_DGRAM] * 3)]
         for sock in reserved:
@@ -391,10 +391,10 @@ targets = {{ carrier-a = "127.0.0.1:{postpaid_carrier.getsockname()[1]}" }}
 carrier-a = {{ max_cps = 20, max_concurrent = 1 }}
 [sip_lab_tenant.routing.postpaid]
 currency = "USD"
-minor_digits = 6
+minor_digits = 2
 tax_basis_points = 1000
 limit_minor = 660
-rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_from = "1970-01-01T00:00:00Z" }}]
+rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 600000000, effective_from = "1970-01-01T00:00:00Z" }}]
 '''
             with boot(root, postpaid_config, env):
                 ranked_call(b_port, "1003", passwords["lab-b", "1003"], postpaid, single=True, cutoff=True)
@@ -409,7 +409,7 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
                         if usage:
                             break
                         time.sleep(0.05)
-                    assert usage and usage[:2] == (600, 600) and usage[2] is not None, usage
+                    assert usage and usage[:2] == (6_000_000, 600) and usage[2] is not None, usage
                     cost = db.execute('''SELECT w.carrier, w.currency, w.micros_per_minute
                         FROM console_wholesale_cost_basis w
                         JOIN console_postpaid_items i ON i.tenant_id = w.tenant_id AND i.cdr_id = w.reference
@@ -437,10 +437,26 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
                     item = db.execute('''SELECT u.net_micros FROM console_postpaid_items u
                         JOIN console_tenant_interrupted_calls i ON i.tenant_id = u.tenant_id AND i.id = u.cdr_id
                         WHERE u.tenant_id = ? AND u.cdr_id = ?''', ("lab-b", reference)).fetchone()
-                    assert item == (checkpoint_ms,), item
+                    assert item == (checkpoint_ms * 10_000,), item
                     duration = db.execute("SELECT seconds, nanos, from_checkpoint FROM console_wholesale_billed_duration WHERE tenant_id = ? AND reference = ?", ("lab-b", reference)).fetchone()
                     assert duration == (checkpoint_ms // 1000, (checkpoint_ms % 1000) * 1_000_000, 1), duration
                     assert db.execute("SELECT reserved_minor FROM console_postpaid_accounts WHERE tenant_id = ?", ("lab-b",)).fetchone() == (0,)
+                operator = token("operator", operator_pw)
+                tester = token("tester", viewer_pw)
+                bill_path = "/api/v1/tenants/lab-b/billing"
+                balance = req(f"{bill_path}/balance", token=operator)
+                assert balance["prepaid"] is None and balance["postpaid"]["reserved_minor"] == "0", balance
+                end = time.time_ns() // 1_000_000 + 1000
+                cdrs = req(f"{bill_path}/cdrs?from_ms=0&until_ms={end}", token=operator)["cdrs"]
+                assert len(cdrs) == 2 and all(cdr["billing_mode"] == "postpaid" for cdr in cdrs), cdrs
+                recovered = next(cdr for cdr in cdrs if cdr["id"] == reference)
+                assert recovered["interrupted"] and recovered["duration"]["from_checkpoint"], recovered
+                assert recovered["retail_micros"] == str(checkpoint_ms * 10_000), recovered
+                req(f"{bill_path}/balance", token=tester, expected=403)
+            if snapshot is not None:
+                snapshot.touch(exist_ok=False)
+                with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as source, contextlib.closing(sqlite3.connect(snapshot)) as destination:
+                    source.backup(destination)
     print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
     print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")
     print("PASS: prepaid released unanswered credit, ended both legs at the credit limit, blocked new outbound calls, and settled only saved usage after restart")
@@ -452,4 +468,6 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="Path to the built pbx-server executable")
-    smoke(parser.parse_args().binary.resolve(strict=True))
+    parser.add_argument("--snapshot", type=Path, help="Write only the disposable tenant SQLite database to a new file for reconciliation tests")
+    args = parser.parse_args()
+    smoke(args.binary.resolve(strict=True), args.snapshot)

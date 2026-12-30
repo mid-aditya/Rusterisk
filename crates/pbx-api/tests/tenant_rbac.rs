@@ -2,8 +2,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use pbx_api::{
-    ApiKeyConfig, AuthConfig, AuthManager, Role, Tenancy, TenancyConfig, TenantCdr, WsConfig,
-    WsServer,
+    ApiKeyConfig, AuthConfig, AuthManager, PostpaidPolicy, Role, Tenancy, TenancyConfig, TenantCdr,
+    WholesaleCostBasis, WsConfig, WsServer,
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
@@ -22,6 +22,253 @@ async fn expect(request: RequestBuilder, status: u16) -> Value {
     let body = response.text().await.unwrap();
     assert_eq!(actual, status, "{}: {body}", url.path());
     serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn wholesale_billing_reads_are_tenant_scoped_and_page_only_retail_cdr_fields() {
+    let mut auth_config = AuthConfig::default();
+    auth_config.api_keys.insert(
+        "billing-test-key".into(),
+        ApiKeyConfig {
+            name: "operator".into(),
+            permissions: vec!["*".into()],
+            rate_limit: None,
+        },
+    );
+    let auth = Arc::new(AuthManager::new(auth_config));
+    let root = auth
+        .create_role_token("operator", "operator", Role::Admin)
+        .unwrap();
+    let member = auth
+        .create_role_token("member", "member", Role::Admin)
+        .unwrap();
+    let member_without_billing = auth
+        .create_role_token("member", "member", Role::Viewer)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("rusterisk-billing-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let tenancy = Arc::new(
+        Tenancy::open(&TenancyConfig {
+            state_path: dir.join("tenants.sqlite"),
+            platform_subjects: vec!["operator".into()],
+        })
+        .await
+        .unwrap(),
+    );
+    let (base, task) = serve(
+        WsServer::new(WsConfig::default())
+            .with_auth(auth)
+            .with_tenancy(tenancy.clone()),
+    )
+    .await;
+    let client = Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let tenants = format!("{base}/api/v1/tenants");
+    let alpha = format!("{tenants}/alpha/billing");
+    let beta = format!("{tenants}/beta/billing");
+    let members = format!("{tenants}/alpha/members");
+    for id in ["alpha", "beta"] {
+        expect(
+            client
+                .post(&tenants)
+                .bearer_auth(&root)
+                .json(&json!({"id": id, "name": id})),
+            201,
+        )
+        .await;
+    }
+    expect(client.get(format!("{alpha}/balance")), 401).await;
+    expect(
+        client
+            .get(format!("{alpha}/balance"))
+            .header("X-API-Key", "billing-test-key"),
+        403,
+    )
+    .await;
+    expect(
+        client.get(format!("{alpha}/balance")).bearer_auth(&member),
+        404,
+    )
+    .await;
+    expect(
+        client
+            .put(&members)
+            .bearer_auth(&root)
+            .json(&json!({"subject": "member", "role": "viewer"})),
+        200,
+    )
+    .await;
+    expect(
+        client
+            .get(format!("{alpha}/balance"))
+            .bearer_auth(&member_without_billing),
+        403,
+    )
+    .await;
+    expect(
+        client.get(format!("{beta}/balance")).bearer_auth(&member),
+        404,
+    )
+    .await;
+    assert_eq!(
+        expect(
+            client.get(format!("{beta}/balance")).bearer_auth(&root),
+            200
+        )
+        .await,
+        json!({"prepaid": null, "postpaid": null})
+    );
+
+    let amount = 9_007_199_254_741_003_i64;
+    tenancy
+        .credit_prepaid("alpha", "USD", uuid::Uuid::new_v4(), amount)
+        .await
+        .unwrap();
+    let policy = PostpaidPolicy::new(6, 1000).unwrap();
+    let timestamp = 1_780_000_000_000_i64;
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for tenant in ["alpha", "beta"] {
+        tenancy
+            .configure_postpaid(tenant, "USD", policy, 1000)
+            .await
+            .unwrap();
+        for (reference, elapsed) in [(first, 20), (second, 40)] {
+            tenancy
+                .reserve_postpaid_call(tenant, "USD", reference, 60_000)
+                .await
+                .unwrap();
+            tenancy
+                .advance_postpaid_call(tenant, reference, 0, 50)
+                .await
+                .unwrap();
+            tenancy
+                .pin_wholesale_cost_basis(
+                    tenant,
+                    reference,
+                    &WholesaleCostBasis {
+                        carrier: "private-carrier".into(),
+                        currency: "USD".into(),
+                        micros_per_minute: 75,
+                    },
+                )
+                .await
+                .unwrap();
+            tenancy
+                .save_cdr(
+                    tenant,
+                    &TenantCdr {
+                        id: reference.to_string(),
+                        call_id: tenant.into(),
+                        source: "1002".into(),
+                        destination: "1234".into(),
+                        started_ms: timestamp - 100,
+                        answered_ms: Some(timestamp - 80),
+                        ended_ms: timestamp,
+                    },
+                )
+                .await
+                .unwrap();
+            tenancy
+                .finish_postpaid_call(tenant, reference, elapsed)
+                .await
+                .unwrap();
+        }
+    }
+    let response = client
+        .get(format!("{alpha}/balance"))
+        .bearer_auth(&member)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let balance: Value = response.json().await.unwrap();
+    assert_eq!(balance["prepaid"]["available_micros"], amount.to_string());
+    assert_eq!(balance["postpaid"]["exposure_minor"], "66");
+    assert_eq!(balance["postpaid"]["available_minor"], "934");
+
+    let cdrs = |scope: &str| {
+        client.get(format!("{scope}/cdrs")).query(&[
+            ("from_ms", timestamp),
+            ("until_ms", timestamp + 1),
+            ("limit", 1),
+        ])
+    };
+    expect(cdrs(&beta).bearer_auth(&member), 404).await;
+    expect(cdrs(&alpha).bearer_auth(&member_without_billing), 403).await;
+    let page = expect(cdrs(&alpha).bearer_auth(&member), 200).await;
+    let row = &page["cdrs"][0];
+    assert_eq!(row["call_id"], "alpha");
+    assert_eq!(row["billing_mode"], "postpaid");
+    assert!(
+        row.get("carrier").is_none()
+            && row.get("wholesale_micros").is_none()
+            && row.get("margin_micros").is_none()
+    );
+    let cursor = &page["next_cursor"];
+    let next = expect(
+        cdrs(&alpha)
+            .query(&[
+                (
+                    "before_ended_ms",
+                    cursor["before_ended_ms"].as_i64().unwrap().to_string(),
+                ),
+                (
+                    "before_id",
+                    cursor["before_id"].as_str().unwrap().to_owned(),
+                ),
+            ])
+            .bearer_auth(&member),
+        200,
+    )
+    .await;
+    assert_eq!(next["next_cursor"], Value::Null);
+    assert_ne!(row["id"], next["cdrs"][0]["id"]);
+    assert_eq!(next["cdrs"][0]["call_id"], "alpha");
+    let mut charges = [
+        row["retail_micros"].as_str().unwrap(),
+        next["cdrs"][0]["retail_micros"].as_str().unwrap(),
+    ];
+    charges.sort();
+    assert_eq!(charges, ["20", "40"]);
+    expect(
+        cdrs(&alpha)
+            .query(&[("before_id", first.to_string())])
+            .bearer_auth(&member),
+        422,
+    )
+    .await;
+    expect(
+        client
+            .delete(&members)
+            .bearer_auth(&root)
+            .json(&json!({"subject": "member"})),
+        200,
+    )
+    .await;
+    expect(
+        client.get(format!("{alpha}/balance")).bearer_auth(&member),
+        404,
+    )
+    .await;
+    expect(cdrs(&alpha).bearer_auth(&member), 404).await;
+    drop(client);
+    task.abort();
+    let _ = task.await;
+    drop(tenancy);
+    for attempt in 0..10 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) && attempt < 9 => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("failed to remove billing test database: {error}"),
+        }
+    }
 }
 
 #[tokio::test]

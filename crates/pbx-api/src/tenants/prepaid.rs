@@ -124,7 +124,7 @@ fn validate(currency: &str, reference: Uuid, micros: i64) -> Result<(), PrepaidE
     Ok(())
 }
 
-async fn balance<'e>(
+pub(super) async fn balance<'e>(
     db: impl sqlx::SqliteExecutor<'e>,
     tenant: &str,
 ) -> Result<Option<PrepaidBalance>, sqlx::Error> {

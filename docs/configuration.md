@@ -421,6 +421,8 @@ For reconciliation, the internal `Tenancy::wholesale_margin_report` reads closed
 
 To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, reuse of carrier slots after CANCEL, prepaid and postpaid cutoff, and recovery from saved usage checkpoints.
 
+To run the full Wholesale L3 lab gate, use `cargo test --offline -p pbx-server --test wholesale_lab -- --ignored --nocapture`. On Windows with MSVC, run it from a VS 2022 Build Tools developer shell with `CC=cl.exe` and `CXX=cl.exe`. The test needs Python 3 (`python` on Windows, `python3` elsewhere; set `PYTHON` to override) and local UDP/HTTP sockets. The Windows MSVC run passed with two lab tenants and two simulated carriers: it verified least-cost routing and `503` failover, prepaid cutoff, and reconciliation of postpaid invoice items, subtotal, tax, and total in USD cents against CDRs from the Cargo-built server. It does not validate production trunks or payments.
+
 ## `[provisioning]`
 
 The optional endpoint inventory serves one SIP line per phone. Configure `sip_host` (hostname or IPv4), `sip_port` (default `5060`), and `transport` (`udp`, `tcp`, or `tls`; default `udp`). These are the SIP settings delivered to the phone, not the HTTPS provisioning listener. Match the target endpoint and the PBX transport listener. Use SIP TLS when the device and deployment support it.

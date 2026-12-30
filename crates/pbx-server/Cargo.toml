@@ -32,6 +32,7 @@ pbx-api = { path = "../pbx-api" }
 pbx-voicemail = { path = "../pbx-voicemail" }
 
 [dev-dependencies]
+chrono = { workspace = true }
 hound = { workspace = true }
 sha2 = { workspace = true }
 rcgen = { workspace = true }

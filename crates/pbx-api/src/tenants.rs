@@ -20,6 +20,7 @@ use sqlx::SqlitePool;
 use crate::auth::Claims;
 use crate::ws::WsState;
 
+mod billing_api;
 mod margin;
 mod postpaid;
 mod prepaid;
@@ -355,6 +356,7 @@ pub(crate) fn routes() -> Router<WsState> {
         .route(MESSAGES, get(voicemail_messages))
         .route(RECORDING, get(voicemail_recording))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .merge(billing_api::routes())
         .merge(rates::routes())
         .merge(routing::routes())
 }
@@ -368,6 +370,8 @@ pub(crate) fn is_tenant_route(matched: &str) -> bool {
             | CDRS
             | MESSAGES
             | RECORDING
+            | billing_api::BALANCE
+            | billing_api::CDRS
             | rates::DECK
             | rates::QUOTE
             | routing::PROFILE
@@ -394,7 +398,11 @@ pub(crate) fn metric_path(path: &str) -> Option<&'static str> {
             rates::DECK
         });
     }
-    Some(if rest.ends_with("/members") {
+    Some(if rest.ends_with("/billing/balance") {
+        billing_api::BALANCE
+    } else if rest.ends_with("/billing/cdrs") {
+        billing_api::CDRS
+    } else if rest.ends_with("/members") {
         MEMBERS
     } else if rest.ends_with("/cdrs") {
         CDRS
