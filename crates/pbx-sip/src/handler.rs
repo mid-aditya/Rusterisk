@@ -1234,18 +1234,36 @@ impl SipHandler {
     }
 
     pub(crate) fn with_carrier_breaker(mut self, config: CarrierBreakerConfig) -> Self {
-        self.carrier_accounting = Some(Mutex::new(CarrierAccounting::with_breaker(config)));
+        self.carrier_accounting
+            .get_or_insert_with(Mutex::default)
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner())
+            .set_breaker(config);
         self
     }
 
-    fn next_wholesale_hop(&self, hops: &mut VecDeque<WholesaleHop>) -> Option<WholesaleHop> {
-        let accounting = self.carrier_accounting();
+    pub(crate) fn with_carrier_limits(mut self, limits: HashMap<String, TenantLimits>) -> Self {
+        self.carrier_accounting
+            .get_or_insert_with(Mutex::default)
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner())
+            .set_limits(limits);
+        self
+    }
+
+    fn next_wholesale_hop(
+        &self,
+        hops: &mut VecDeque<WholesaleHop>,
+        attempt_key: Option<&str>,
+    ) -> Option<WholesaleHop> {
+        let mut accounting = self.carrier_accounting();
         let now = Instant::now();
         while let Some(hop) = hops.pop_front() {
-            if accounting
-                .as_ref()
-                .is_none_or(|state| state.allows(&hop.carrier, now))
-            {
+            let allowed = accounting.as_mut().is_none_or(|state| match attempt_key {
+                Some(key) => state.start(key, &hop.carrier, now),
+                None => state.allows(&hop.carrier, now),
+            });
+            if allowed {
                 return Some(hop);
             }
         }
@@ -1382,9 +1400,11 @@ impl SipHandler {
         failed_key: &str,
         caller_key: &str,
     ) -> Option<Vec<Outbound>> {
+        let callee_tag = new_local_tag();
+        let new_key = dialog_key(call_id, &callee_tag);
         let (target, trunk, original_invite, hop) = {
             let mut pending = self.trunk_routes.get_mut(call_id)?;
-            let hop = self.next_wholesale_hop(&mut pending.wholesale);
+            let hop = self.next_wholesale_hop(&mut pending.wholesale, Some(&new_key));
             if pending.targets.is_empty() && hop.is_none() {
                 drop(pending);
                 self.trunk_routes.remove(call_id);
@@ -1407,8 +1427,6 @@ impl SipHandler {
             .request_uri()
             .and_then(uri_user)
             .unwrap_or_default();
-        let callee_tag = new_local_tag();
-        let new_key = dialog_key(call_id, &callee_tag);
         let number = hop
             .as_ref()
             .map_or(target_user.as_str(), |hop| hop.number.as_str());
@@ -1476,9 +1494,6 @@ impl SipHandler {
                 playback_handles: empty_playback_handles(),
             },
         );
-        if let (Some(hop), Some(mut accounting)) = (&hop, self.carrier_accounting()) {
-            accounting.start(&new_key, &hop.carrier, Instant::now());
-        }
         if let Some(mut caller_leg) = self.dialogs.get_mut(caller_key) {
             caller_leg.peer_key = new_key;
         }
@@ -3143,10 +3158,15 @@ impl SipHandler {
         let inbound_trunk = self.inbound_trunk(peer, transport);
         let have_ranked_routes = wholesale.as_ref().is_some_and(|hops| !hops.is_empty());
         let mut hop = None;
+        let mut ranked_tag = None;
         let outbound_trunk = if callees.is_none() && queue_info.is_none() {
             match wholesale.as_mut() {
                 Some(hops) => {
-                    hop = self.next_wholesale_hop(hops);
+                    let tag = new_local_tag();
+                    let key = (!matches!(&gate, WholesaleAdmission::Check(_)))
+                        .then(|| dialog_key(call_id, &tag));
+                    hop = self.next_wholesale_hop(hops, key.as_deref());
+                    ranked_tag = Some(tag);
                     hop.as_ref().map(WholesaleHop::trunk)
                 }
                 None => self.outbound_trunk(&route_target),
@@ -3171,7 +3191,7 @@ impl SipHandler {
             return Vec::new();
         }
         let active_trunk = outbound_trunk.as_ref().or(inbound_trunk.as_ref());
-        if let Some(trunk) = active_trunk {
+        if let Some(trunk) = active_trunk.filter(|_| hop.is_none()) {
             if let Err(error) = self.trunk_limits.reserve(trunk, call_id, Instant::now()) {
                 let mut resp = response_to(msg, 503, "Service Unavailable");
                 resp.set_header("Server", "Rusterisk/0.1");
@@ -3195,7 +3215,9 @@ impl SipHandler {
         let caller_tag = new_local_tag();
         let caller_key = dialog_key(call_id, &caller_tag);
         let branch_count = callees.as_ref().map_or(1, Vec::len);
-        let callee_tags: Vec<String> = (0..branch_count).map(|_| new_local_tag()).collect();
+        let callee_tags: Vec<String> = (0..branch_count)
+            .map(|_| ranked_tag.take().unwrap_or_else(new_local_tag))
+            .collect();
         let first_callee_peer = callee_tags
             .first()
             .map(|tag| dialog_key(call_id, tag))
@@ -3327,9 +3349,6 @@ impl SipHandler {
                     playback_handles: empty_playback_handles(),
                 },
             );
-            if let (Some(hop), Some(mut accounting)) = (&hop, self.carrier_accounting()) {
-                accounting.start(&callee_key, &hop.carrier, Instant::now());
-            }
             let wholesale = wholesale.unwrap_or_default();
             if trunk.targets.len() > 1 || !wholesale.is_empty() {
                 let mut original_invite = msg.clone();

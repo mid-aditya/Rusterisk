@@ -173,6 +173,19 @@ impl TenantSip {
         Ok(self)
     }
 
+    pub fn with_carrier_limits(
+        mut self,
+        limits: HashMap<String, TenantLimits>,
+    ) -> Result<Self, CoreError> {
+        for (carrier, config) in &limits {
+            config.validate().map_err(|error| {
+                CoreError::InvalidConfig(format!("carrier '{carrier}': {error}"))
+            })?;
+        }
+        self.handler = self.handler.with_carrier_limits(limits);
+        Ok(self)
+    }
+
     pub fn with_carrier_breaker(mut self, config: CarrierBreakerConfig) -> Result<Self, CoreError> {
         let config = config
             .validate()

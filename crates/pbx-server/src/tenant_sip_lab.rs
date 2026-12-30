@@ -63,6 +63,8 @@ struct RoutingConfig {
     profile: String,
     targets: HashMap<String, SocketAddr>,
     breaker: Option<CarrierBreakerConfig>,
+    #[serde(default)]
+    carrier_limits: HashMap<String, TenantLimits>,
     prepaid: Option<PrepaidConfig>,
     postpaid: Option<PostpaidConfig>,
 }
@@ -288,6 +290,21 @@ impl TenantListeners {
                 handler = handler
                     .with_carrier_breaker(breaker)
                     .with_context(|| format!("invalid carrier breaker for tenant '{}'", cfg.id))?;
+            }
+            if let Some(routing) = &cfg.routing {
+                if routing
+                    .carrier_limits
+                    .keys()
+                    .any(|carrier| !routing.targets.contains_key(carrier))
+                {
+                    bail!(
+                        "tenant '{}' carrier limits require a matching carrier target",
+                        cfg.id
+                    );
+                }
+                handler = handler
+                    .with_carrier_limits(routing.carrier_limits.clone())
+                    .with_context(|| format!("invalid carrier limits for tenant '{}'", cfg.id))?;
             }
             let handler = Arc::new(handler);
             let transport = if let Some(tls) = &cfg.tls {
@@ -1476,6 +1493,14 @@ mod tests {
             min_asr_percent: None,
             min_acd_secs: None,
         })
+        .unwrap()
+        .with_carrier_limits(HashMap::from([(
+            "alternate".into(),
+            TenantLimits {
+                max_cps: None,
+                max_concurrent: Some(1),
+            },
+        )]))
         .unwrap();
         let handler = Arc::new(handler);
         let task = tokio::spawn(serve(
@@ -1711,6 +1736,91 @@ mod tests {
                 alternate_metrics.carrier_failures
             ),
             (1, 1)
+        );
+        task.abort();
+        let _ = task.await;
+
+        let socket = UdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let bind = socket.local_addr().unwrap();
+        let (cheap, alternate) = (udp().await, udp().await);
+        let routing = UdpRouting {
+            profile: RoutingProfile::new(
+                "USD",
+                vec![route("cheap", 2, "55"), route("alternate", 3, "66")],
+            )
+            .unwrap(),
+            targets: HashMap::from([
+                ("cheap".into(), cheap.local_addr().unwrap()),
+                ("alternate".into(), alternate.local_addr().unwrap()),
+            ]),
+            billing: None,
+        };
+        let quota = TenantLimits {
+            max_cps: None,
+            max_concurrent: Some(1),
+        };
+        let handler = Arc::new(
+            TenantSip::new(
+                bind,
+                bind.ip(),
+                bind.ip(),
+                [(
+                    "1002".into(),
+                    Auth::new("1002", "1002", "test-only-password").with_scheme(AuthScheme::Sha256),
+                )],
+            )
+            .unwrap()
+            .with_carrier_limits(HashMap::from([
+                ("cheap".into(), quota),
+                ("alternate".into(), quota),
+            ]))
+            .unwrap(),
+        );
+        let task = tokio::spawn(serve(
+            socket,
+            handler.clone(),
+            MediaPeers::new(),
+            Some(routing),
+        ));
+        let (first, second, third) = (udp().await, udp().await, udp().await);
+        let mut pending_cheap = None;
+        for (caller, id, carrier, expected) in [
+            (&first, "hold-cheap", &cheap, 100),
+            (&second, "skip-full-cheap", &alternate, 100),
+            (&third, "all-full", &cheap, 503),
+        ] {
+            invite.set_header("Via", &via(caller));
+            invite.set_header("Call-ID", id);
+            let response =
+                authenticate(caller, bind, invite.clone(), "1002", "test-only-password").await;
+            assert_eq!(response.status_code(), Some(expected));
+            if expected == 100 {
+                let outbound = receive(carrier, bind).await;
+                assert_eq!(outbound.header("Call-ID"), Some(id));
+                if id == "hold-cheap" {
+                    pending_cheap = Some(outbound);
+                }
+            }
+        }
+        let mut unavailable = response_to(&pending_cheap.unwrap(), 503, "Service Unavailable");
+        unavailable.set_header("To", "<sip:1234@localhost>;tag=failed");
+        cheap
+            .send_to(&unavailable.into_bytes(), bind)
+            .await
+            .unwrap();
+        assert_eq!(receive(&cheap, bind).await.method(), Some(&Method::Ack));
+        assert_eq!(receive(&first, bind).await.status_code(), Some(503));
+        assert_eq!(handler.carrier_metrics("alternate").unwrap().attempts, 1);
+
+        invite.set_header("Via", &via(&third));
+        invite.set_header("Call-ID", "reuse-released-slot");
+        let response = authenticate(&third, bind, invite, "1002", "test-only-password").await;
+        assert_eq!(response.status_code(), Some(100));
+        assert_eq!(
+            receive(&cheap, bind).await.header("Call-ID"),
+            Some("reuse-released-slot")
         );
         task.abort();
         let _ = task.await;

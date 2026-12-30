@@ -364,6 +364,16 @@ targets = { carrier-a = "127.0.0.1:15610", carrier-b = "127.0.0.1:15620" }
 
 Map every carrier in the profile to exactly one distinct loopback IP and explicit UDP port of the same address family as the tenant listener. Targets must not overlap the default SIP listener, another lab listener, or another configured lab peer. The server takes a snapshot of the saved profile and rate decks at startup; restart to pick up edits. Registered local destinations take precedence. For an unmatched bodyless INVITE, the lab tries the cheapest active rate first and applies that carrier's number rewrite and allowed header edits. An explicit SIP `5xx` or an outbound INVITE that reaches its 32-second deadline without a final response can advance to the next carrier. If the last eligible attempt times out, the lab returns `504`. Late responses to an expired attempt are dropped, not forwarded to the caller. The lab does not tear down a late answered leg on the carrier side. There is no global trunk fallback or support for SDP/media, TLS carrier routing, or external trunks on this path.
 
+For optional per-carrier limits, add a table under the same routing configuration:
+
+```toml
+[sip_lab_tenant.routing.carrier_limits]
+carrier-a = { max_cps = 5, max_concurrent = 2 }
+carrier-b = { max_concurrent = 1 }
+```
+
+Each key must name a carrier in this tenant's target map. The limits count outbound attempts, not inbound INVITEs or UDP retransmissions. A new attempt on failover counts against the next carrier's CPS and occupies its slot while it is ringing or connected. A final failure, timeout, CANCEL, BYE, or billing cutoff releases the slot without refunding the CPS attempt. Carriers at their limits are skipped in the existing LCR order; when all are blocked on initial selection, the listener returns `503`. State is local to the listener and resets on restart. Global trunk limits are unchanged.
+
 To enable the optional circuit breaker, add a table under the same routing configuration:
 
 ```toml
@@ -407,7 +417,7 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
 
 With `minor_digits = 2`, `limit_minor = 10000` is USD 100.00. The tax rate is exclusive and explicit, in basis points (`0` is 0%; `1000` is 10%). Choose only one billing mode per tenant listener. Postpaid reserves against the gross credit limit before carrier egress, pins the matched retail rate for the call, and uses the same SIP cutoff and `402` behavior as prepaid. Settled usage is linked to the closed tenant CDR; interrupted calls use the last durable usage checkpoint. The account currency and tax policy cannot be changed through this lab configuration once provisioned. Monthly invoice issuance and full settlement are internal APIs, not public HTTP or payment integrations. These are test invoices, not production tax documents.
 
-To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, prepaid and postpaid cutoff, and recovery from saved usage checkpoints.
+To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, carrier routing from saved rate decks, reuse of carrier slots after CANCEL, prepaid and postpaid cutoff, and recovery from saved usage checkpoints.
 
 ## `[provisioning]`
 

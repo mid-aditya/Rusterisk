@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::carrier_breaker::{CarrierBreaker, CarrierBreakerConfig, Outcome};
+use super::tenant_admission::{TenantAdmission, TenantLimits};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CarrierMetrics {
@@ -35,34 +36,72 @@ pub(super) struct CarrierAccounting {
     active: HashMap<String, Attempt>,
     metrics: HashMap<String, CarrierMetrics>,
     breaker: Option<CarrierBreaker>,
+    limits: HashMap<String, TenantAdmission>,
 }
 
 impl CarrierAccounting {
-    pub(super) fn with_breaker(config: CarrierBreakerConfig) -> Self {
-        Self {
-            breaker: Some(CarrierBreaker::new(config)),
-            ..Self::default()
+    pub(super) fn set_breaker(&mut self, config: CarrierBreakerConfig) {
+        self.breaker = Some(CarrierBreaker::new(config));
+    }
+
+    pub(super) fn set_limits(&mut self, limits: HashMap<String, TenantLimits>) {
+        self.limits = limits
+            .into_iter()
+            .map(|(carrier, limit)| (carrier, TenantAdmission::new(limit)))
+            .collect();
+    }
+
+    fn admit(&mut self, carrier: &str, now: Instant, start: bool) -> bool {
+        if self
+            .breaker
+            .as_ref()
+            .is_some_and(|breaker| !breaker.allows(carrier, now))
+        {
+            return false;
+        }
+        let Some(limits) = self.limits.get_mut(carrier) else {
+            return true;
+        };
+        let active = if limits.config.max_concurrent.is_some() {
+            self.active
+                .values()
+                .filter(|attempt| attempt.carrier == carrier)
+                .count()
+        } else {
+            0
+        };
+        if start {
+            limits.check(active, true, now).is_ok()
+        } else {
+            limits.preview(active, now).is_ok()
         }
     }
 
-    pub(super) fn allows(&self, carrier: &str, now: Instant) -> bool {
-        self.breaker
-            .as_ref()
-            .is_none_or(|breaker| breaker.allows(carrier, now))
+    pub(super) fn allows(&mut self, carrier: &str, now: Instant) -> bool {
+        self.admit(carrier, now, false)
     }
 
-    pub(super) fn start(&mut self, key: &str, carrier: &str, now: Instant) {
-        self.active.entry(key.to_owned()).or_insert_with(|| {
-            self.metrics.entry(carrier.to_owned()).or_default().attempts += 1;
+    pub(super) fn start(&mut self, key: &str, carrier: &str, now: Instant) -> bool {
+        if let Some(existing) = self.active.get(key) {
+            return existing.carrier == carrier;
+        }
+        if !self.admit(carrier, now, true) {
+            return false;
+        }
+        self.metrics.entry(carrier.to_owned()).or_default().attempts += 1;
+        let generation = self
+            .breaker
+            .as_mut()
+            .and_then(|breaker| breaker.start(carrier, now));
+        self.active.insert(
+            key.to_owned(),
             Attempt {
                 carrier: carrier.to_owned(),
                 answered_at: None,
-                generation: self
-                    .breaker
-                    .as_mut()
-                    .and_then(|breaker| breaker.start(carrier, now)),
-            }
-        });
+                generation,
+            },
+        );
+        true
     }
 
     pub(super) fn final_response(&mut self, key: &str, status: u16, now: Instant) {
@@ -134,6 +173,43 @@ impl CarrierAccounting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carrier_limits_count_emitted_attempts_and_release_slots_on_final_timeout_or_end() {
+        let now = Instant::now();
+        let limits = TenantLimits {
+            max_cps: Some(2),
+            max_concurrent: Some(1),
+        };
+        let mut tenant = CarrierAccounting::default();
+        let mut other = CarrierAccounting::default();
+        tenant.set_limits(HashMap::from([
+            ("cheap".into(), limits),
+            ("alternate".into(), limits),
+        ]));
+        other.set_limits(HashMap::from([("cheap".into(), limits)]));
+        assert!(tenant.allows("cheap", now));
+        assert!(tenant.allows("cheap", now));
+        assert!(tenant.start("first", "cheap", now));
+        assert!(tenant.start("first", "cheap", now));
+        tenant.final_response("first", 180, now);
+        assert!(!tenant.start("blocked", "cheap", now));
+        assert!(other.start("blocked", "cheap", now));
+        assert!(tenant.start("other-call", "alternate", now));
+        tenant.final_response("first", 503, now);
+        assert!(tenant.start("second", "cheap", now));
+        assert!(tenant.timeout("second", now));
+        assert!(!tenant.allows("cheap", now));
+        assert_eq!(tenant.snapshot("cheap").unwrap().attempts, 2);
+        tenant.final_response("other-call", 200, now);
+        assert!(!tenant.allows("alternate", now));
+        tenant.end("other-call", now);
+        assert!(tenant.start("third", "alternate", now));
+        tenant.end("third", now);
+        assert!(!tenant.allows("alternate", now));
+        assert!(tenant.start("fourth", "alternate", now + Duration::from_secs(1)));
+        assert!(tenant.start("fifth", "cheap", now + Duration::from_secs(1)));
+    }
 
     #[test]
     fn carrier_metrics_count_attempts_and_finals_once_and_exclude_abandoned_calls_from_asr() {

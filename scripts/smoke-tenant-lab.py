@@ -99,7 +99,7 @@ def call(port, source, password, phone, phone_password=None, hang_up=True):
             phone.recvfrom(4096)  # BYE
 
 
-def ranked_call(port, source, password, carriers, expected=100, cutoff=False, busy=False, single=False):
+def ranked_call(port, source, password, carriers, expected=100, cutoff=False, busy=False, single=False, cancel=False):
     with socket.socket(type=socket.SOCK_DGRAM) as caller:
         caller.bind(("127.0.0.1", 0))
         caller.settimeout(3)
@@ -107,7 +107,7 @@ def ranked_call(port, source, password, carriers, expected=100, cutoff=False, bu
         headers = {
             "From": f"<sip:{source}@localhost>;tag=caller",
             "To": f"<{target}>",
-            "Call-ID": "ranked-busy" if busy else "ranked-smoke",
+            "Call-ID": "ranked-cancel" if cancel else "ranked-busy" if busy else "ranked-smoke",
             "Max-Forwards": "70",
             "X-Rusterisk-Route-Carrier": "caller-supplied",
         }
@@ -116,7 +116,7 @@ def ranked_call(port, source, password, carriers, expected=100, cutoff=False, bu
             return
         if busy:
             attempts = [("carrier-a", "55234", "486 Busy Here")]
-        elif single:
+        elif single or cancel:
             attempts = [("carrier-a", "55234", "200 OK")]
         else:
             attempts = [("carrier-a", "55234", "503 Service Unavailable"), ("carrier-b", "66234", "200 OK")]
@@ -130,6 +130,20 @@ def ranked_call(port, source, password, carriers, expected=100, cutoff=False, bu
             assert forwarded["x-rusterisk-route-carrier"] == carrier, forwarded
             answer = {name: forwarded[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")}
             answer["To"] += f";tag={carrier}"
+            if cancel:
+                send(sock, port, "SIP/2.0 180 Ringing", answer)
+                assert receive(caller, port)[0].startswith("SIP/2.0 180 ")
+                send(caller, port, f"CANCEL {target} SIP/2.0", {**headers, "Via": via, "CSeq": "2 CANCEL"})
+                assert receive(caller, port)[0].startswith("SIP/2.0 200 ")
+                terminated, reply = receive(caller, port)
+                assert terminated.startswith("SIP/2.0 487 "), terminated
+                send(caller, port, f"ACK {target} SIP/2.0", {**headers, "Via": via, "To": reply["to"], "CSeq": "2 ACK"})
+                cancelled, cancel_headers = receive(sock, port)
+                assert cancelled.startswith("CANCEL "), cancelled
+                send(sock, port, "SIP/2.0 200 OK", {
+                    name: cancel_headers[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")
+                })
+                return
             send(sock, port, f"SIP/2.0 {status}", answer)
             if not status.startswith("200"):
                 ack, _ = receive(sock, port)
@@ -277,6 +291,7 @@ platform_subjects = ["operator"]
                 if tenant == "lab-a":
                     targets = ", ".join(f'{key} = "127.0.0.1:{sock.getsockname()[1]}"' for key, sock in carriers.items())
                     config += f'[sip_lab_tenant.routing]\nprofile = "wholesale"\ntargets = {{ {targets} }}\n'
+                    config += '[sip_lab_tenant.routing.carrier_limits]\ncarrier-a = { max_cps = 20, max_concurrent = 1 }\ncarrier-b = { max_concurrent = 1 }\n'
                     config += '[sip_lab_tenant.routing.breaker]\nsample_window = 2\nmin_samples = 2\ncooldown_secs = 30\nmax_failure_percent = 30\n'
                     config += '''[sip_lab_tenant.routing.prepaid]
 currency = "USD"
@@ -315,6 +330,7 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
                 assert req("/api/v1/tenants/lab-a/cdrs", token=tester)["cdrs"][0]["source"] == "1002"
                 req("/api/v1/tenants/lab-b/cdrs", token=tester, expected=404)
                 ranked_call(b_port, "1003", passwords["lab-b", "1003"], carriers, expected=404)
+                ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, cancel=True)
                 ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers, busy=True)
                 with contextlib.closing(sqlite3.connect(root / "tenants.sqlite")) as db:
                     def wait_balance(expected):
@@ -360,6 +376,8 @@ rates = [{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective_
 [sip_lab_tenant.routing]
 profile = "wholesale"
 targets = {{ carrier-a = "127.0.0.1:{postpaid_carrier.getsockname()[1]}" }}
+[sip_lab_tenant.routing.carrier_limits]
+carrier-a = {{ max_cps = 20, max_concurrent = 1 }}
 [sip_lab_tenant.routing.postpaid]
 currency = "USD"
 minor_digits = 6
@@ -409,6 +427,7 @@ rates = [{{ prefix = "1", currency = "USD", micros_per_minute = 60000, effective
     print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")
     print("PASS: prepaid released unanswered credit, ended both legs at the credit limit, blocked new outbound calls, and settled only saved usage after restart")
     print("PASS: postpaid enforced the tax-inclusive limit, linked usage to its tenant CDR, and recovered the interrupted charge")
+    print("PASS: configured carrier limits allowed slot reuse after CANCEL and final failure")
 
 
 if __name__ == "__main__":

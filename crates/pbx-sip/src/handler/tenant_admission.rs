@@ -52,7 +52,20 @@ impl TenantAdmission {
         {
             return Err(TenantLimitError::Concurrency);
         }
-        if let Some(max) = self.config.max_cps.filter(|_| count_attempt) {
+        if count_attempt && self.config.max_cps.is_some() {
+            self.check_cps(now)?;
+            self.arrivals.push_back(now);
+        }
+        Ok(())
+    }
+
+    pub(super) fn preview(&mut self, active: usize, now: Instant) -> Result<(), TenantLimitError> {
+        self.check(active, false, now)?;
+        self.check_cps(now)
+    }
+
+    fn check_cps(&mut self, now: Instant) -> Result<(), TenantLimitError> {
+        if let Some(max) = self.config.max_cps {
             while self.arrivals.front().is_some_and(|arrival| {
                 now.saturating_duration_since(*arrival) >= Duration::from_secs(1)
             }) {
@@ -61,7 +74,6 @@ impl TenantAdmission {
             if self.arrivals.len() >= max as usize {
                 return Err(TenantLimitError::Cps);
             }
-            self.arrivals.push_back(now);
         }
         Ok(())
     }

@@ -102,8 +102,8 @@
 ## Wholesale: R-1007
 
 - [x] Bound authenticated INVITEs per tenant by CPS and concurrent calls; verify rolling-window behavior and slot release after BYE.
-- [ ] Apply optional limits per mapped tenant carrier to initial selection and failover without changing global trunk policy.
-- [ ] Verify carrier slot transfer and release on final failure, CANCEL, timeout, billing cutoff, and BYE using targeted SIP tests and the binary smoke test.
+- [x] Apply optional limits per mapped tenant carrier to initial selection and failover without changing global trunk policy.
+- [x] Verify carrier slot transfer and release on final failure, CANCEL, timeout, billing cutoff, and BYE using targeted SIP tests and the binary smoke test.
 
 ## Roadmap 3: Advanced Features & Operations
 
