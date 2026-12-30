@@ -21,8 +21,8 @@ const MAX_RATES: usize = 4096;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Deck {
-    rates: Vec<Rate>,
+pub(super) struct Deck {
+    pub(super) rates: Vec<Rate>,
 }
 
 #[derive(Deserialize)]

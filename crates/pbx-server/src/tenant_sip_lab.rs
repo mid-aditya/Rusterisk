@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context};
+use pbx_acd::wholesale_routing::RoutingProfile;
 use pbx_api::{Tenancy, TenantCdr};
 use pbx_core::model::CallState;
 use pbx_core::{Auth, AuthScheme, Event};
@@ -29,6 +30,7 @@ pub struct TenantConfig {
     pub bind: SocketAddr,
     pub account: Vec<AccountConfig>,
     tls: Option<TlsPilot>,
+    routing: Option<RoutingConfig>,
     voicemail_dir: Option<PathBuf>,
     #[serde(default)]
     voicemail_extensions: Vec<String>,
@@ -50,6 +52,31 @@ struct MediaPeer {
 }
 
 type MediaPeers = HashMap<String, MediaPeer>;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingConfig {
+    profile: String,
+    targets: HashMap<String, SocketAddr>,
+}
+
+struct UdpRouting {
+    profile: RoutingProfile,
+    targets: HashMap<String, SocketAddr>,
+}
+
+impl UdpRouting {
+    fn handle(&self, handler: &TenantSip, bytes: &[u8], peer: SocketAddr) -> Vec<Outbound> {
+        let number = parse_message(bytes)
+            .ok()
+            .filter(|message| message.method() == Some(&Method::Invite))
+            .and_then(|message| message.request_uri().and_then(uri_user));
+        let routes = number
+            .and_then(|number| self.profile.rank(&number, SystemTime::now().into()).ok())
+            .unwrap_or_default();
+        handler.handle_ranked_udp(bytes, peer, &routes, &self.targets)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +136,7 @@ struct TenantTasks {
 impl TenantListeners {
     pub async fn start(
         configs: &[TenantConfig],
+        global_udp: SocketAddr,
         tenancy: Option<&Arc<Tenancy>>,
         global_voicemail: Option<&Arc<VoicemailStore>>,
         drain: DrainController,
@@ -254,7 +282,45 @@ impl TenantListeners {
                     }
                 }
             }
-            prepared.push((&cfg.id, cfg.bind, handler, transport, media));
+            let routing = if let Some(config) = &cfg.routing {
+                if cfg.tls.is_some() {
+                    bail!("ranked tenant trunks are only available on UDP loopback listeners");
+                }
+                let profile = tenancy
+                    .load_outbound_profile(&cfg.id, &config.profile)
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "outbound routing profile '{}' not found for tenant '{}'",
+                            config.profile, cfg.id
+                        )
+                    })?;
+                if profile.carrier_ids().count() != config.targets.len()
+                    || profile
+                        .carrier_ids()
+                        .any(|id| !config.targets.contains_key(id))
+                {
+                    bail!("tenant routing requires exactly one target for each carrier in the profile");
+                }
+                for target in config.targets.values() {
+                    if !target.ip().is_loopback()
+                        || target.port() == 0
+                        || target.is_ipv4() != cfg.bind.is_ipv4()
+                        || (target.port() == global_udp.port()
+                            && (global_udp.ip().is_unspecified() || global_udp.ip() == target.ip()))
+                        || !peer_addrs.insert(*target)
+                    {
+                        bail!("tenant trunk targets must be unique loopback endpoints outside the default SIP listener");
+                    }
+                }
+                Some(UdpRouting {
+                    profile,
+                    targets: config.targets.clone(),
+                })
+            } else {
+                None
+            };
+            prepared.push((&cfg.id, cfg.bind, handler, transport, media, routing));
         }
         if !binds.is_disjoint(&peer_addrs) {
             bail!("SIP lab peer endpoints cannot overlap a SIP lab listener");
@@ -265,7 +331,7 @@ impl TenantListeners {
         }
         let listeners = prepared
             .into_iter()
-            .map(|(id, bind, handler, transport, media)| {
+            .map(|(id, bind, handler, transport, media, routing)| {
                 let protocol = match &transport {
                     TenantTransport::LoopbackUdp(_) => "udp-loopback",
                     TenantTransport::PrivateTls(..) => "tls-signaling",
@@ -281,7 +347,7 @@ impl TenantListeners {
                 ));
                 let sip = match transport {
                     TenantTransport::LoopbackUdp(socket) => {
-                        tokio::spawn(serve(socket, handler.clone(), media))
+                        tokio::spawn(serve(socket, handler.clone(), media, routing))
                     }
                     TenantTransport::PrivateTls(hub, inbound) => {
                         tokio::spawn(serve_tls(hub, inbound, handler.clone(), media))
@@ -542,7 +608,12 @@ async fn secure_tls_message(
     handler.handle_tls_signaling(&data, peer)
 }
 
-async fn serve(socket: UdpTransport, handler: Arc<TenantSip>, media: MediaPeers) {
+async fn serve(
+    socket: UdpTransport,
+    handler: Arc<TenantSip>,
+    media: MediaPeers,
+    routing: Option<UdpRouting>,
+) {
     let mut transactions = TransactionLayer::new_with_pinned_peers();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -586,6 +657,8 @@ async fn serve(socket: UdpTransport, handler: Arc<TenantSip>, media: MediaPeers)
                 if let Some(bytes) = received.deliver {
                     let handled = if has_media {
                         handler.handle_validated_media_udp(&bytes, peer).await
+                    } else if let Some(routing) = &routing {
+                        routing.handle(&handler, &bytes, peer)
                     } else {
                         handler.handle_udp(&bytes, peer)
                     };
@@ -641,7 +714,10 @@ mod tests {
             )
             .unwrap()
             .with_voicemail(voicemail, HashSet::from(["700".to_string()]));
-            (addr, tokio::spawn(serve(socket, Arc::new(handler), media)))
+            (
+                addr,
+                tokio::spawn(serve(socket, Arc::new(handler), media, None)),
+            )
         }
 
         async fn exchange(client: &UdpSocket, addr: SocketAddr, message: SipMessage) -> SipMessage {
@@ -1211,5 +1287,105 @@ mod tests {
             let _ = task.await;
         }
         let _ = std::fs::remove_dir_all(tls_dir);
+
+        use pbx_acd::rate_deck::{Rate, RateDeck};
+        use pbx_acd::wholesale_routing::{CarrierRoute, HeaderEdit, NumberRewrite};
+        let (caller, cheap, alternate, other_tenant) =
+            (udp().await, udp().await, udp().await, udp().await);
+        let socket = UdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let bind = socket.local_addr().unwrap();
+        let route = |id: &str, rate, replacement: &str| CarrierRoute {
+            id: id.into(),
+            priority: 0,
+            deck: RateDeck::new([Rate {
+                prefix: "1".into(),
+                currency: "USD".into(),
+                micros_per_minute: rate,
+                effective_from: SystemTime::UNIX_EPOCH.into(),
+                effective_until: None,
+            }])
+            .unwrap(),
+            rewrite: Some(NumberRewrite::new("1", replacement).unwrap()),
+            headers: vec![HeaderEdit::Set {
+                name: "X-Rusterisk-Route-Carrier".into(),
+                value: id.into(),
+            }],
+        };
+        let routing = UdpRouting {
+            profile: RoutingProfile::new(
+                "USD",
+                vec![
+                    route("other", 1, "99"),
+                    route("cheap", 2, "55"),
+                    route("alternate", 3, "66"),
+                ],
+            )
+            .unwrap(),
+            targets: HashMap::from([
+                ("cheap".into(), cheap.local_addr().unwrap()),
+                ("alternate".into(), alternate.local_addr().unwrap()),
+            ]),
+        };
+        let handler = TenantSip::new(
+            bind,
+            bind.ip(),
+            bind.ip(),
+            [(
+                "1002".into(),
+                Auth::new("1002", "1002", "test-only-password").with_scheme(AuthScheme::Sha256),
+            )],
+        )
+        .unwrap();
+        let task = tokio::spawn(serve(
+            socket,
+            Arc::new(handler),
+            MediaPeers::new(),
+            Some(routing),
+        ));
+        let mut invite = SipMessage::new_request(Method::Invite, "sip:1234@localhost");
+        invite.set_header("Via", &via(&caller));
+        invite.set_header("From", "<sip:1002@localhost>;tag=ranked");
+        invite.set_header("To", "<sip:1234@localhost>");
+        invite.set_header("Call-ID", "ranked-failover");
+        invite.set_header("CSeq", "1 INVITE");
+        invite.set_header("X-Rusterisk-Route-Carrier", "untrusted");
+        assert_eq!(
+            authenticate(&caller, bind, invite, "1002", "test-only-password")
+                .await
+                .status_code(),
+            Some(100)
+        );
+        let first = receive(&cheap, bind).await;
+        assert_eq!(
+            first.request_uri().and_then(uri_user).as_deref(),
+            Some("55234")
+        );
+        assert_eq!(first.header("X-Rusterisk-Route-Carrier"), Some("cheap"));
+        let mut busy = response_to(&first, 503, "Service Unavailable");
+        busy.set_header("To", "<sip:1234@localhost>;tag=cheap");
+        cheap.send_to(&busy.into_bytes(), bind).await.unwrap();
+        assert_eq!(receive(&cheap, bind).await.method(), Some(&Method::Ack));
+        let second = receive(&alternate, bind).await;
+        assert_eq!(
+            second.request_uri().and_then(uri_user).as_deref(),
+            Some("66234")
+        );
+        assert_eq!(
+            second.header("X-Rusterisk-Route-Carrier"),
+            Some("alternate")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), other_tenant.recv(&mut [0; 2048]))
+                .await
+                .is_err()
+        );
+        let mut answer = response_to(&second, 200, "OK");
+        answer.set_header("To", "<sip:1234@localhost>;tag=alternate");
+        alternate.send_to(&answer.into_bytes(), bind).await.unwrap();
+        assert_eq!(receive(&caller, bind).await.status_code(), Some(200));
+        task.abort();
+        let _ = task.await;
     }
 }

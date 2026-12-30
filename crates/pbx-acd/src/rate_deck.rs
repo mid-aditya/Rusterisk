@@ -97,7 +97,7 @@ impl RateDeck {
     }
 }
 
-fn currency(code: &str) -> Result<String, RateDeckError> {
+pub(crate) fn currency(code: &str) -> Result<String, RateDeckError> {
     if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         Ok(code.to_ascii_uppercase())
     } else {
@@ -105,7 +105,7 @@ fn currency(code: &str) -> Result<String, RateDeckError> {
     }
 }
 
-fn digits(value: &str) -> Option<&str> {
+pub(crate) fn digits(value: &str) -> Option<&str> {
     let value = value.strip_prefix('+').unwrap_or(value);
     ((1..=15).contains(&value.len()) && value.bytes().all(|digit| digit.is_ascii_digit()))
         .then_some(value)

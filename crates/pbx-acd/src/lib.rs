@@ -15,6 +15,7 @@ pub mod queue;
 pub mod rate_deck;
 pub mod router;
 pub mod store;
+pub mod wholesale_routing;
 
 pub use agent::{Agent, AgentConfig, AgentId, AgentSkills, AgentState};
 pub use cdr::{

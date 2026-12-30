@@ -109,6 +109,48 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     }
     expect(client.get(&a_deck).bearer_auth(&tenant_user), 404).await;
     expect(client.get(&a_deck), 401).await;
+    let a_profile = format!("{a}/routing-profiles/main");
+    let b_profile = format!("{b}/routing-profiles/main");
+    let alt_deck = format!("{a}/rate-decks/alternate");
+    expect(
+        client
+            .put(&alt_deck)
+            .bearer_auth(&root)
+            .json(&json!({"rates": [rate("62", "USD", 4000, default_start)]})),
+        200,
+    )
+    .await;
+    let settings = json!({"currency": "USD", "carriers": [
+        {"id":"carrier", "priority":0},
+        {"id":"alternate", "priority":10,
+         "rewrite":{"prefix":"62", "replacement":"0062"},
+         "headers":[{"action":"set", "name":"X-Rusterisk-Route-Tier", "value":"wholesale"}]}
+    ]});
+    expect(
+        client.put(&a_profile).bearer_auth(&root).json(&settings),
+        200,
+    )
+    .await;
+    expect(
+        client.put(&b_profile).bearer_auth(&root).json(&settings),
+        422,
+    )
+    .await;
+    expect(
+        client
+            .put(&b_profile)
+            .bearer_auth(&root)
+            .json(&json!({"currency":"USD","carriers":[{"id":"carrier","priority":0}]})),
+        200,
+    )
+    .await;
+    let preview = |profile: &str, token: &str| {
+        client
+            .post(format!("{profile}/preview"))
+            .bearer_auth(token)
+            .json(&json!({"number":"+6221234", "at": default_start}))
+    };
+    expect(preview(&a_profile, &tenant_user), 404).await;
     let duplicate = json!({"rates":[rate("+62", "usd", 10, default_start), rate("62", "USD", 20, default_start)]});
     expect(client.put(&a_deck).bearer_auth(&root).json(&duplicate), 422).await;
     assert_eq!(
@@ -175,6 +217,20 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
             .json(&json!({"name":"Renamed"}))
     };
     expect(assign("viewer"), 200).await;
+    let ranked = expect(preview(&a_profile, &tenant_user), 200).await;
+    assert_eq!(ranked["candidates"][0]["carrier"], "alternate");
+    assert_eq!(ranked["candidates"][0]["outgoing_number"], "006221234");
+    assert_eq!(ranked["candidates"][0]["headers"][0]["value"], "wholesale");
+    assert_eq!(ranked["candidates"][1]["rate"]["micros_per_minute"], 7500);
+    expect(preview(&b_profile, &tenant_user), 404).await;
+    expect(
+        client
+            .put(&a_profile)
+            .bearer_auth(&tenant_user)
+            .json(&settings),
+        403,
+    )
+    .await;
     let quote = |deck: &str, token: &str, currency: &str, at: &str| {
         client
             .post(format!("{deck}/quote"))
@@ -300,6 +356,7 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     expect(client.get(&a_messages).bearer_auth(&tenant_user), 404).await;
     expect(rename(&a), 404).await;
     expect(quote(&a_deck, &tenant_user, "USD", default_start), 404).await;
+    expect(preview(&a_profile, &tenant_user), 404).await;
     task.abort();
     let _ = task.await;
 
@@ -311,6 +368,14 @@ async fn tenant_memberships_scope_existing_sessions_and_never_grant_global_acces
     )
     .await;
     let list = format!("{base}/api/v1/tenants");
+    for (tenant, amount) in [("alpha", 4000), ("beta", 1000)] {
+        let profile = format!("{list}/{tenant}/routing-profiles/main");
+        assert_eq!(
+            expect(preview(&profile, &root), 200).await["candidates"][0]["rate"]
+                ["micros_per_minute"],
+            amount
+        );
+    }
     for (tenant, amount) in [("alpha", 7500), ("beta", 1000)] {
         let deck = format!("{list}/{tenant}/rate-decks/carrier");
         assert_eq!(

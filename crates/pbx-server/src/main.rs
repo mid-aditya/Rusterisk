@@ -761,6 +761,7 @@ async fn run(config: config::Config) -> Result<(), BoxError> {
     let admission = Arc::new(pbx_sip::SharedCallAdmission::default());
     let tenant_listeners = tenant_sip_lab::TenantListeners::start(
         &config.sip_lab_tenants,
+        udp_bind,
         tenancy.as_ref(),
         voicemail.as_ref(),
         drain.clone(),

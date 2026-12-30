@@ -95,6 +95,39 @@ def call(port, source, password, phone, phone_password=None, hang_up=True):
             phone.recvfrom(4096)  # BYE
 
 
+def ranked_call(port, source, password, carriers, expected=100):
+    with socket.socket(type=socket.SOCK_DGRAM) as caller:
+        caller.bind(("127.0.0.1", 0))
+        caller.settimeout(3)
+        target = "sip:1234@localhost"
+        headers = {
+            "From": f"<sip:{source}@localhost>;tag=caller",
+            "To": f"<{target}>",
+            "Call-ID": "ranked-smoke",
+            "Max-Forwards": "70",
+            "X-Rusterisk-Route-Carrier": "caller-supplied",
+        }
+        authenticated(caller, port, "INVITE", target, headers, source, password, expected)
+        if expected != 100:
+            return
+        for carrier, rewrite, status in [
+            ("carrier-a", "55234", "503 Service Unavailable"),
+            ("carrier-b", "66234", "200 OK"),
+        ]:
+            sock = carriers[carrier]
+            invite, forwarded = receive(sock, port)
+            assert invite.startswith(f"INVITE sip:{rewrite}@"), invite
+            assert forwarded["x-rusterisk-route-carrier"] == carrier, forwarded
+            answer = {name: forwarded[name.lower()] for name in ("Via", "From", "To", "Call-ID", "CSeq")}
+            answer["To"] += f";tag={carrier}"
+            send(sock, port, f"SIP/2.0 {status}", answer)
+            if status.startswith("503"):
+                ack, _ = receive(sock, port)
+                assert ack.startswith(f"ACK sip:{rewrite}@"), ack
+        result, _ = receive(caller, port)
+        assert result.startswith("SIP/2.0 200 "), result
+
+
 def wait_for_journal(path):
     with contextlib.closing(sqlite3.connect(path)) as db:
         for _ in range(40):
@@ -187,15 +220,34 @@ platform_subjects = ["operator"]
             for tenant, _, _ in labs:
                 req("/api/v1/tenants", "POST", operator, {"id": tenant, "name": tenant}, 201)
             req("/api/v1/tenants/lab-a/members", "PUT", operator, {"subject": "tester", "role": "viewer"})
+            profile = {"currency": "USD", "carriers": []}
+            for carrier, rate, rewrite, priority in [("carrier-b", 300, "66", 0), ("carrier-a", 200, "55", 1)]:
+                req(f"/api/v1/tenants/lab-a/rate-decks/{carrier}", "PUT", operator, {"rates": [{
+                    "prefix": "1", "currency": "USD", "micros_per_minute": rate,
+                    "effective_from": "1970-01-01T00:00:00Z",
+                }]})
+                profile["carriers"].append({
+                    "id": carrier, "priority": priority,
+                    "rewrite": {"prefix": "1", "replacement": rewrite},
+                    "headers": [{"action": "set", "name": "X-Rusterisk-Route-Carrier", "value": carrier}],
+                })
+            req("/api/v1/tenants/lab-a/routing-profiles/wholesale", "PUT", operator, profile)
         passwords = {}
-        for tenant, port, source in labs:
-            config += f'\n[[sip_lab_tenant]]\nid = "{tenant}"\nbind = "127.0.0.1:{port}"\n'
-            for ext in ("1001", source):
-                name = f"SMOKE_{tenant.replace('-', '_').upper()}_{ext}"
-                secret = secrets.token_hex(24)
-                env[name] = passwords[tenant, ext] = secret
-                config += f'[[sip_lab_tenant.account]]\nextension = "{ext}"\npassword_env = "{name}"\n'
         with contextlib.ExitStack() as clients:
+            carriers = {key: clients.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for key in ("carrier-a", "carrier-b")}
+            for carrier in carriers.values():
+                carrier.bind(("127.0.0.1", 0))
+                carrier.settimeout(3)
+            for tenant, port, source in labs:
+                config += f'\n[[sip_lab_tenant]]\nid = "{tenant}"\nbind = "127.0.0.1:{port}"\n'
+                if tenant == "lab-a":
+                    targets = ", ".join(f'{key} = "127.0.0.1:{sock.getsockname()[1]}"' for key, sock in carriers.items())
+                    config += f'[sip_lab_tenant.routing]\nprofile = "wholesale"\ntargets = {{ {targets} }}\n'
+                for ext in ("1001", source):
+                    name = f"SMOKE_{tenant.replace('-', '_').upper()}_{ext}"
+                    secret = secrets.token_hex(24)
+                    env[name] = passwords[tenant, ext] = secret
+                    config += f'[[sip_lab_tenant.account]]\nextension = "{ext}"\npassword_env = "{name}"\n'
             phones = {tenant: clients.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for tenant, _, _ in labs}
             for phone in phones.values():
                 phone.bind(("127.0.0.1", 0))
@@ -221,7 +273,10 @@ platform_subjects = ["operator"]
                     assert {record["source"] for record in records} == {source}, records
                 assert req("/api/v1/tenants/lab-a/cdrs", token=tester)["cdrs"][0]["source"] == "1002"
                 req("/api/v1/tenants/lab-b/cdrs", token=tester, expected=404)
+                ranked_call(b_port, "1003", passwords["lab-b", "1003"], carriers, expected=404)
+                ranked_call(a_port, "1002", passwords["lab-a", "1002"], carriers)
     print("PASS: same extension and Call-ID across tenants, restored UDP contacts, interrupted CDRs, fresh calls, denied cross-tenant read")
+    print("PASS: persisted tenant profile and rates drove loopback INVITE ranking, rewrite, header edits, and 503 failover")
 
 
 if __name__ == "__main__":

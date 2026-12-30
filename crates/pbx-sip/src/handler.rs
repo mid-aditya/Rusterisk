@@ -4,7 +4,9 @@
 //! separate dialogs for each call leg (caller and callee) with proper state
 //! transitions per RFC 3261.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+use pbx_acd::wholesale_routing::HeaderEdit;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -67,6 +69,36 @@ struct PendingTrunkRoute {
     trunk: Trunk,
     targets: Vec<SocketAddr>,
     original_invite: SipMessage,
+    wholesale: VecDeque<WholesaleHop>,
+}
+
+/// A carrier selected from a tenant's configured egress targets.
+#[derive(Clone)]
+pub(crate) struct WholesaleHop {
+    pub(crate) carrier: String,
+    pub(crate) target: SocketAddr,
+    pub(crate) number: String,
+    pub(crate) headers: Vec<HeaderEdit>,
+}
+
+impl WholesaleHop {
+    fn trunk(&self) -> Trunk {
+        Trunk::new(&self.carrier, &self.carrier).with_target(self.target)
+    }
+
+    fn edit(&self, msg: &mut SipMessage) {
+        msg.headers.retain(|header| {
+            !header
+                .name
+                .to_ascii_lowercase()
+                .starts_with("x-rusterisk-route-")
+        });
+        for edit in &self.headers {
+            if let HeaderEdit::Set { name, value } = edit {
+                msg.set_header(name, value);
+            }
+        }
+    }
 }
 
 /// A datagram to emit in response to a handled message.
@@ -1178,22 +1210,26 @@ impl SipHandler {
         failed_key: &str,
         caller_key: &str,
     ) -> Option<Vec<Outbound>> {
-        let (target, trunk, original_invite) = {
+        let (target, trunk, original_invite, hop) = {
             let mut pending = self.trunk_routes.get_mut(call_id)?;
-            if pending.targets.is_empty() {
+            let hop = pending.wholesale.pop_front();
+            if pending.targets.is_empty() && hop.is_none() {
                 drop(pending);
                 self.trunk_routes.remove(call_id);
                 return None;
             }
-            let target = pending.targets.remove(0);
-            let trunk = pending.trunk.clone();
+            let (target, trunk) = if let Some(hop) = &hop {
+                (hop.target, hop.trunk())
+            } else {
+                (pending.targets.remove(0), pending.trunk.clone())
+            };
             let original_invite = pending.original_invite.clone();
-            let empty = pending.targets.is_empty();
+            let empty = pending.targets.is_empty() && pending.wholesale.is_empty();
             drop(pending);
             if empty {
                 self.trunk_routes.remove(call_id);
             }
-            (target, trunk, original_invite)
+            (target, trunk, original_invite, hop)
         };
         let target_user = original_invite
             .request_uri()
@@ -1201,8 +1237,14 @@ impl SipHandler {
             .unwrap_or_default();
         let callee_tag = new_local_tag();
         let new_key = dialog_key(call_id, &callee_tag);
+        let number = hop
+            .as_ref()
+            .map_or(target_user.as_str(), |hop| hop.number.as_str());
         let mut fwd =
-            self.build_trunk_invite(&original_invite, &target_user, &trunk, &callee_tag, target);
+            self.build_trunk_invite(&original_invite, number, &trunk, &callee_tag, target);
+        if let Some(hop) = &hop {
+            hop.edit(&mut fwd);
+        }
         let failed_relay = self
             .dialogs
             .get(failed_key)
@@ -1536,7 +1578,7 @@ impl SipHandler {
                     self.pending_routes.insert(call_id.clone(), route);
                 }
                 let out = apply_nat_to_responses(
-                    self.handle_transport_inner_checked(bytes, peer, transport, false),
+                    self.handle_transport_inner_checked(bytes, peer, transport, false, None),
                 );
                 self.pending_routes.remove(&call_id);
                 out
@@ -2515,7 +2557,24 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
     ) -> Vec<Outbound> {
-        apply_nat_to_responses(self.handle_transport_inner_checked(bytes, peer, transport, true))
+        apply_nat_to_responses(
+            self.handle_transport_inner_checked(bytes, peer, transport, true, None),
+        )
+    }
+
+    pub(crate) fn handle_wholesale_udp(
+        &self,
+        bytes: &[u8],
+        peer: SocketAddr,
+        hops: VecDeque<WholesaleHop>,
+    ) -> Vec<Outbound> {
+        apply_nat_to_responses(self.handle_transport_inner_checked(
+            bytes,
+            peer,
+            Transport::Udp,
+            true,
+            Some(hops),
+        ))
     }
 
     fn check_security_request(
@@ -2561,6 +2620,7 @@ impl SipHandler {
         peer: SocketAddr,
         transport: Transport,
         check_security: bool,
+        wholesale: Option<VecDeque<WholesaleHop>>,
     ) -> Vec<Outbound> {
         let msg = match parse_message(bytes) {
             Ok(m) => m,
@@ -2616,7 +2676,7 @@ impl SipHandler {
                 if self.invite_is_in_dialog(&msg) {
                     self.handle_in_dialog_request(&msg, peer)
                 } else {
-                    self.handle_invite(&msg, peer, transport)
+                    self.handle_invite(&msg, peer, transport, wholesale)
                 }
             }
             Method::Ack
@@ -2735,6 +2795,7 @@ impl SipHandler {
         msg: &SipMessage,
         peer: SocketAddr,
         transport: Transport,
+        mut wholesale: Option<VecDeque<WholesaleHop>>,
     ) -> Vec<Outbound> {
         let Some(call_id) = msg.header("Call-ID") else {
             return self.reject(msg, peer, 400, "Bad Request");
@@ -2865,8 +2926,15 @@ impl SipHandler {
             }
         };
         let inbound_trunk = self.inbound_trunk(peer, transport);
+        let mut hop = None;
         let outbound_trunk = if callees.is_none() && queue_info.is_none() {
-            self.outbound_trunk(&route_target)
+            match wholesale.as_mut() {
+                Some(hops) => {
+                    hop = hops.pop_front();
+                    hop.as_ref().map(WholesaleHop::trunk)
+                }
+                None => self.outbound_trunk(&route_target),
+            }
         } else {
             None
         };
@@ -3004,7 +3072,13 @@ impl SipHandler {
                 return self.reject(msg, peer, 500, "Server Internal Error");
             };
             let callee_key = dialog_key(call_id, callee_tag);
-            let fwd = self.build_trunk_invite(msg, &route_target, trunk, callee_tag, first_target);
+            let number = hop
+                .as_ref()
+                .map_or(route_target.as_str(), |hop| hop.number.as_str());
+            let mut fwd = self.build_trunk_invite(msg, number, trunk, callee_tag, first_target);
+            if let Some(hop) = &hop {
+                hop.edit(&mut fwd);
+            }
             let mut uac_dialog = Dialog::new_uac(call_id.to_string(), callee_tag.clone(), 1);
             uac_dialog.target = fwd.request_uri().map(str::to_owned);
             self.insert_dialog(
@@ -3027,7 +3101,8 @@ impl SipHandler {
                     playback_handles: empty_playback_handles(),
                 },
             );
-            if trunk.targets.len() > 1 {
+            let wholesale = wholesale.unwrap_or_default();
+            if trunk.targets.len() > 1 || !wholesale.is_empty() {
                 let mut original_invite = msg.clone();
                 if route_target != target {
                     rewrite_request_user(&mut original_invite, &route_target);
@@ -3038,6 +3113,7 @@ impl SipHandler {
                         trunk: trunk.clone(),
                         targets: trunk.targets[1..].to_vec(),
                         original_invite,
+                        wholesale,
                     },
                 );
             }
@@ -3536,7 +3612,16 @@ impl SipHandler {
         };
 
         if status_code >= 300 {
-            if let Some(out) = self.try_trunk_failover(call_id, &source_key, &peer_key) {
+            let ranked = self
+                .trunk_routes
+                .get(call_id)
+                .is_some_and(|pending| !pending.wholesale.is_empty());
+            let failover = if !ranked || (500..600).contains(&status_code) {
+                self.try_trunk_failover(call_id, &source_key, &peer_key)
+            } else {
+                None
+            };
+            if let Some(out) = failover {
                 debug!(
                     call_id = %call_id,
                     status = status_code,

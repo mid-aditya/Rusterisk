@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use pbx_acd::wholesale_routing::RouteCandidate;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -115,6 +117,38 @@ impl TenantSip {
 
     pub fn handle_udp(&self, datagram: &[u8], peer: SocketAddr) -> Vec<Outbound> {
         self.handler.handle(datagram, peer)
+    }
+
+    /// Route bodyless lab calls using only the egress map provided for this tenant.
+    pub fn handle_ranked_udp(
+        &self,
+        datagram: &[u8],
+        peer: SocketAddr,
+        candidates: &[RouteCandidate<'_>],
+        targets: &HashMap<String, SocketAddr>,
+    ) -> Vec<Outbound> {
+        let Ok(message) = parse_message(datagram) else {
+            return Vec::new();
+        };
+        if !message.body.is_empty() || !peer.ip().is_loopback() {
+            return Vec::new();
+        }
+        let hops = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let target = *targets.get(candidate.carrier)?;
+                if !target.ip().is_loopback() || target.port() == 0 {
+                    return None;
+                }
+                Some(crate::handler::WholesaleHop {
+                    carrier: candidate.carrier.to_owned(),
+                    target,
+                    number: candidate.outgoing_number.clone(),
+                    headers: candidate.headers.to_vec(),
+                })
+            })
+            .collect();
+        self.handler.handle_wholesale_udp(datagram, peer, hops)
     }
 
     /// Signaling from a tenant-scoped TLS listener. SDP is not accepted on this path.

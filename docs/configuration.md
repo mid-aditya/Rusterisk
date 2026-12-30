@@ -352,7 +352,17 @@ An enforced license concurrency limit is shared across the tenant listeners and 
 
 A tenant can instead opt into the **private TLS signaling pilot** by adding `tls = { cert = "server.pem", key = "server-key.pem", peers = ["192.168.50.20"] }` to its `[[sip_lab_tenant]]` block and binding to a private IP and explicit TCP port. The bind IP and each peer must be loopback, RFC 1918, or IPv6 ULA. Use a certificate the SIP client trusts and permit only authorized endpoints at the network boundary. The listener rejects other IPs before the handshake, allows up to 32 simultaneous connections (including handshakes), and caps each SIP frame at 64 KiB. It still requires SIP Digest for registration and initial calls. It sends only over the original TLS connection and never falls back to UDP. With no `media` entries, the pilot accepts bodyless signaling only. To require encrypted audio, configure `media` on every account in the tenant. Both addresses must be in the TLS IP allowlist. `sip_peer` is the actual client TCP source IP and port, not the server address; use clients that can bind a fixed source port. The initial offer and successful answer must use one PCMU `RTP/SAVP` stream with `a=rtcp-mux` and one canonical `AES_CM_128_HMAC_SHA1_80` SDES attribute (no extra parameters). Plain RTP offers and answers are rejected; the relay uses separate send and receive keys. NAT, TLS voicemail, early media, and renegotiation are unsupported. This remains a private-network pilot.
 
-To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It stops the PBX with two calls active, then verifies tenant-scoped CDR recovery, calls using restored UDP registrations without re-registering, and cross-tenant read denial.
+For outbound routing in the UDP lab, save the tenant's rate decks and named profile through the [console API](api.md#tenant-routing-profiles), then add this table under that tenant's `[[sip_lab_tenant]]` block:
+
+```toml
+[sip_lab_tenant.routing]
+profile = "wholesale"
+targets = { carrier-a = "127.0.0.1:15610", carrier-b = "127.0.0.1:15620" }
+```
+
+Map every carrier in the profile to exactly one distinct loopback IP and explicit UDP port of the same address family as the tenant listener. Targets must not overlap the default SIP listener, another lab listener, or another configured lab peer. The server takes a snapshot of the saved profile and rate decks at startup; restart to pick up edits. Registered local destinations take precedence. For an unmatched bodyless INVITE, the lab tries the cheapest active rate first and applies that carrier's number rewrite and allowed header edits. An explicit SIP `5xx` from the active carrier can advance to the next carrier. There is no global trunk fallback, no timeout-based failover, and no support for SDP/media, TLS carrier routing, or external trunks on this path.
+
+To check a built binary without changing your active configuration, run `python scripts/smoke-tenant-lab.py target/debug/pbx-server.exe` (use `target/debug/pbx-server` on Linux). The smoke test uses a disposable database and loopback ports. It checks tenant-scoped CDR recovery, restored UDP registrations, cross-tenant read denial, and carrier routing from the profile and rate decks saved before startup.
 
 ## `[provisioning]`
 

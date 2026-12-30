@@ -21,6 +21,7 @@ use crate::auth::Claims;
 use crate::ws::WsState;
 
 mod rates;
+mod routing;
 
 pub(crate) const COLLECTION: &str = "/api/v1/tenants";
 const DETAIL: &str = "/api/v1/tenants/:id";
@@ -44,6 +45,8 @@ pub enum TenancyConfigError {
     Database(#[from] sqlx::Error),
     #[error("invalid stored tenant registration")]
     Registration,
+    #[error("invalid stored tenant routing profile or rate deck")]
+    RoutingProfile,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +125,7 @@ impl Tenancy {
         .execute(&db)
         .await?;
         rates::migrate(&db).await?;
+        routing::migrate(&db).await?;
         Ok(Self {
             platform,
             db,
@@ -337,12 +341,22 @@ pub(crate) fn routes() -> Router<WsState> {
         .route(RECORDING, get(voicemail_recording))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .merge(rates::routes())
+        .merge(routing::routes())
 }
 
 pub(crate) fn is_tenant_route(matched: &str) -> bool {
     matches!(
         matched,
-        COLLECTION | DETAIL | MEMBERS | CDRS | MESSAGES | RECORDING | rates::DECK | rates::QUOTE
+        COLLECTION
+            | DETAIL
+            | MEMBERS
+            | CDRS
+            | MESSAGES
+            | RECORDING
+            | rates::DECK
+            | rates::QUOTE
+            | routing::PROFILE
+            | routing::PREVIEW
     )
 }
 
@@ -351,6 +365,13 @@ pub(crate) fn metric_path(path: &str) -> Option<&'static str> {
         return Some(COLLECTION);
     }
     let rest = path.strip_prefix("/api/v1/tenants/")?;
+    if let Some((_, profile_path)) = rest.split_once("/routing-profiles/") {
+        return Some(if profile_path.ends_with("/preview") {
+            routing::PREVIEW
+        } else {
+            routing::PROFILE
+        });
+    }
     if let Some((_, carrier_path)) = rest.split_once("/rate-decks/") {
         return Some(if carrier_path.ends_with("/quote") {
             rates::QUOTE

@@ -131,6 +131,30 @@ Example replacement:
 
 Rates are integers in millionths of the named currency per minute. Lookup picks the longest active prefix for the requested currency, then the most recent effective start at that prefix. The start is inclusive and the end is exclusive. The engine does not convert currencies or fall back to a different currency. Carrier selection is handled separately from rate lookup.
 
+## Tenant routing profiles
+
+`GET` and `PUT /api/v1/tenants/:id/routing-profiles/:profile` read or replace a named profile. Use the same key format as carrier IDs. Members can read their tenant's profiles; only platform users with `config:write` can replace them. Platform reads require `config:read`.
+
+```json
+{
+  "currency": "IDR",
+  "carriers": [
+    {
+      "id": "carrier-a",
+      "priority": 10,
+      "rewrite": { "prefix": "62", "replacement": "0062" },
+      "headers": [
+        { "action": "set", "name": "X-Rusterisk-Route-Tier", "value": "wholesale" }
+      ]
+    }
+  ]
+}
+```
+
+Every carrier must already have a deck in this tenant. A profile may contain up to eight carriers and 16 header edits per carrier. `rewrite` and `headers` are optional. Header actions are `set` (with `value`) and `remove`, limited to the `X-Rusterisk-Route-*` namespace.
+
+`POST /api/v1/tenants/:id/routing-profiles/:profile/preview` accepts `{ "number": "+6221234", "at": "2026-02-01T00:00:00Z" }`. It returns `candidates` ordered by active rate, priority (lowest first), and carrier key. Each candidate includes `carrier`, `outgoing_number`, `rate`, and `headers`. Rates match the original normalized number, before any carrier rewrite. This endpoint reads the saved decks for the selected tenant; it does not place a call or modify SIP traffic. To use a saved profile for actual INVITEs in the UDP loopback lab, configure the tenant's [routing table](configuration.md#sip_lab_tenant-experimental-loopback-only) and restart the server.
+
 ## WebSocket call control (`/ws`)
 
 Connect to `ws://host:8081/ws?token=<jwt>`. Send one JSON object per message;
